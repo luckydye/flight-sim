@@ -1,0 +1,8 @@
+[package]
+name = "flight-core"
+version = "0.1.0"
+edition = "2021"
+description = "Fixed-timestep 6DoF flight dynamics and aircraft systems in SI units"
+
+[dependencies]
+glam.workspace = true

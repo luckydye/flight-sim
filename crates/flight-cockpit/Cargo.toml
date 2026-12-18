@@ -1,0 +1,13 @@
+[package]
+name = "flight-cockpit"
+version = "0.1.0"
+edition = "2021"
+description = "Cockpit interaction primitives, instrument readouts, and greybox geometry"
+
+[dependencies]
+flight-core = { path = "../flight-core" }
+cheet-renderer.workspace = true
+cheet-scene.workspace = true
+glam.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

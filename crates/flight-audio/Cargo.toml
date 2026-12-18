@@ -1,0 +1,8 @@
+[package]
+name = "flight-audio"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time procedural Cessna 172S cockpit and engine audio"
+
+[dependencies]
+cpal = "0.18"

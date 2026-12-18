@@ -1,0 +1,19 @@
+{
+  "cockpit_shell": null,
+  "exterior": null,
+  "yoke_l": null,
+  "yoke_r": null,
+  "throttle": null,
+  "mixture": null,
+  "flaps": null,
+  "trim_wheel": null,
+  "pedals_l": null,
+  "pedals_r": null,
+  "needle_asi": null,
+  "needle_alt": null,
+  "needle_vsi": null,
+  "needle_tach": null,
+  "needle_hdg": null,
+  "att_ball": null,
+  "turn_plane": null
+}

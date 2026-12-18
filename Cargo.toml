@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/flight-core",
+    "crates/flight-cockpit",
+    "crates/flight-audio",
+    "crates/flight-app",
+]
+resolver = "2"
+
+[workspace.dependencies]
+glam = "0.29"
+cheet-renderer = { path = "../cheet/packages/renderer" }
+cheet-scene = { path = "../cheet/packages/scene" }
+winit = "0.30"
+pollster = "0.4"
+
+[profile.dev.package.cheet-renderer]
+opt-level = 2
+
+[profile.dev.package.flight-core]
+opt-level = 2

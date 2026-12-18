@@ -1,0 +1,14 @@
+[package]
+name = "flight-app"
+version = "0.1.0"
+edition = "2021"
+description = "Native desktop + OpenXR host for the greybox Cessna 172 flight simulator"
+
+[dependencies]
+flight-core = { path = "../flight-core" }
+flight-cockpit = { path = "../flight-cockpit" }
+flight-audio = { path = "../flight-audio" }
+cheet-renderer.workspace = true
+glam.workspace = true
+winit.workspace = true
+pollster.workspace = true
