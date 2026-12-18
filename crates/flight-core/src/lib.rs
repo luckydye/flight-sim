@@ -20,7 +20,7 @@ const GRAVITY: f32 = aero::GRAVITY;
 const MASS: f32 = 1050.0;
 
 /// Fixed rigging trim on the ailerons and rudder tabs.
-const AILERON_RIGGING: f32 = 0.0075;
+const AILERON_RIGGING: f32 = 0.0018;
 const RUDDER_RIGGING: f32 = -0.11;
 
 const INERTIA: Vec3 = Vec3::new(1800.0, 2500.0, 3200.0);
@@ -345,6 +345,11 @@ impl FlightSim {
             let contact_force = Vec3::Y * normal + friction;
             force_world += contact_force;
             torque_world += arm.cross(contact_force);
+        }
+
+        if contact && self.state.velocity.length() < 0.35 && self.controls.throttle < 0.08 {
+            // Static tire patch friction prevents slow yaw/roll creep while parked.
+            torque_world -= omega_world * 4_500.0;
         }
 
         (

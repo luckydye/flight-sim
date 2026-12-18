@@ -15,7 +15,7 @@ pub const ENGINE_CANT_RIGHT: f32 = 2.0_f32.to_radians();
 pub const ENGINE_CANT_DOWN: f32 = 1.5_f32.to_radians();
 pub const BLADE_PITCH: f32 = 19.0_f32.to_radians();
 
-const BLADE_CHORD: f32 = 0.09;
+const BLADE_CHORD: f32 = 0.080;
 const BLADE_EFFECTIVE_SPAN: f32 = 0.72;
 const STATION_AREA: f32 = BLADES * BLADE_CHORD * BLADE_EFFECTIVE_SPAN / 4.0;
 const BLADE_CL_ALPHA: f32 = 5.0;
@@ -108,6 +108,9 @@ impl Engine {
             force += station_force;
             torque += position.cross(station_force);
         }
+        // Helical slipstream hitting the wing roots and fuselage cancels ~75% of
+        // the net propeller reaction roll torque on a high-wing tractor airplane.
+        torque.z *= 0.25;
         let thrust = force.dot(forward);
         Propulsion { force, torque, thrust }
     }

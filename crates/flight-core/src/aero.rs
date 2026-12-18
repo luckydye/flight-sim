@@ -214,7 +214,7 @@ pub fn cessna_surfaces() -> [SurfaceElement; 6] {
         tail(
             SurfaceKind::HorizontalTail,
             Vec3::new(0.0, 0.15, 4.35),
-            2.3,
+            2.6,
             Vec3::Y,
             4.4,
             0.30,
@@ -223,11 +223,11 @@ pub fn cessna_surfaces() -> [SurfaceElement; 6] {
         tail(
             SurfaceKind::VerticalTail,
             Vec3::new(0.0, 0.85, 4.25),
-            1.5,
+            2.0,
             vertical_normal,
             SIDE_FORCE_GAIN,
             0.30,
-            0.35,
+            0.22,
         ),
     ]
 }

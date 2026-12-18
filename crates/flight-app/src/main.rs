@@ -49,9 +49,12 @@ const MIXTURE_RATE: f32 = 0.55;
 const TITLE_INTERVAL: f32 = 0.2;
 /// Yoke deflection radius in metres for controller grabs.
 const YOKE_RADIUS: f32 = 0.12;
-/// Head yaw limit and pitch limit in radians.
+/// Head yaw limit and pitch limit in radians (in-cockpit).
 const HEAD_YAW_LIMIT: f32 = 2.7;
 const HEAD_PITCH_LIMIT: f32 = 1.35;
+/// Walk-around speed in metres per second (Shift for faster).
+const WALK_SPEED: f32 = 3.5;
+const WALK_FAST: f32 = 3.0;
 
 struct Opened {
     window: Arc<Window>,
@@ -68,6 +71,10 @@ struct App {
     captured: bool,
     head_yaw: f32,
     head_pitch: f32,
+    in_cockpit: bool,
+    /// Walk-around eye position relative to the aircraft's floating origin.
+    walk_offset: Vec3,
+    walk_vel_y: f32,
     yoke: Grab2Axis,
     yoke_roll: f32,
     yoke_pitch: f32,
@@ -122,6 +129,9 @@ impl App {
             lens_distortion: LensDistortion { distortion: 0.0, dispersion: 0.0 },
             chromatic_aberration: 0.0,
             view_gamma: 1.0,
+            shadow_bias: 0.004,
+            shadow_normal_bias: 0.004,
+            shadow_softness: 0.35,
             ..Default::default()
         };
         Self {
@@ -131,6 +141,9 @@ impl App {
             captured: false,
             head_yaw: 0.0,
             head_pitch: 0.0,
+            in_cockpit: true,
+            walk_offset: Vec3::ZERO,
+            walk_vel_y: 0.0,
             yoke: Grab2Axis::new(YOKE_RADIUS),
             yoke_roll: 0.0,
             yoke_pitch: 0.0,
@@ -232,6 +245,41 @@ impl App {
             f32::from(down(positive)) - f32::from(down(negative))
         };
 
+        if !self.in_cockpit {
+            let yaw_rot = Quat::from_rotation_y(self.head_yaw);
+            let forward = yaw_rot * Vec3::NEG_Z;
+            let right = yaw_rot * Vec3::X;
+            let move_dir = forward
+                * axis(
+                    &[KeyCode::KeyS, KeyCode::ArrowDown],
+                    &[KeyCode::KeyW, KeyCode::ArrowUp],
+                )
+                + right
+                    * axis(
+                        &[KeyCode::KeyA, KeyCode::ArrowLeft],
+                        &[KeyCode::KeyD, KeyCode::ArrowRight],
+                    );
+            let speed = if down(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                WALK_SPEED * WALK_FAST
+            } else {
+                WALK_SPEED
+            };
+            self.walk_offset += move_dir.normalize_or_zero() * speed * dt;
+            // Grounded character controller with gravity and Space to jump.
+            let ground_eye_y = 1.65 - self.sim.state.position.y;
+            let grounded = self.walk_offset.y <= ground_eye_y + 0.01;
+            if grounded && down(&[KeyCode::Space]) {
+                self.walk_vel_y = 4.6;
+            }
+            self.walk_vel_y -= 9.81 * dt;
+            self.walk_offset.y += self.walk_vel_y * dt;
+            if self.walk_offset.y < ground_eye_y {
+                self.walk_offset.y = ground_eye_y;
+                self.walk_vel_y = 0.0;
+            }
+            return;
+        }
+
         let pitch = axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]);
         let roll = axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]);
         let yaw = axis(&[KeyCode::KeyQ], &[KeyCode::KeyE]);
@@ -241,9 +289,23 @@ impl App {
 
         if roll != 0.0 {
             self.yoke_roll = (self.yoke_roll + roll * YOKE_RATE * dt).clamp(-1.0, 1.0);
+        } else {
+            let decay = 1.6 * dt;
+            if self.yoke_roll.abs() <= decay {
+                self.yoke_roll = 0.0;
+            } else {
+                self.yoke_roll -= self.yoke_roll.signum() * decay;
+            }
         }
         if pitch != 0.0 {
             self.yoke_pitch = (self.yoke_pitch + pitch * YOKE_RATE * dt).clamp(-1.0, 1.0);
+        } else {
+            let decay = 1.6 * dt;
+            if self.yoke_pitch.abs() <= decay {
+                self.yoke_pitch = 0.0;
+            } else {
+                self.yoke_pitch -= self.yoke_pitch.signum() * decay;
+            }
         }
         self.yoke.set_desktop(self.yoke_roll, self.yoke_pitch);
         self.yoke.update(dt);
@@ -424,12 +486,16 @@ impl App {
         };
 
         let aspect = opened.config.width as f32 / opened.config.height as f32;
-        let head_rotation =
-            Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
-        let cam_rotation = self.sim.state.orientation * head_rotation;
-        let forward = cam_rotation * Vec3::NEG_Z;
-        let up = cam_rotation * Vec3::Y;
-        let eye = Vec3::ZERO;
+        let (eye, forward, up) = if self.in_cockpit {
+            let head_rotation =
+                Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
+            let cam_rotation = self.sim.state.orientation * head_rotation;
+            (Vec3::ZERO, cam_rotation * Vec3::NEG_Z, cam_rotation * Vec3::Y)
+        } else {
+            let head_rotation =
+                Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
+            (self.walk_offset, head_rotation * Vec3::NEG_Z, Vec3::Y)
+        };
         let camera = Camera {
             view_projection: (Mat4::perspective_rh(FOV_Y, aspect, 0.12, 4000.0)
                 * Mat4::look_to_rh(eye, forward, up))
@@ -450,7 +516,7 @@ impl App {
             radius: 3.0,
             source_radius: 0.2,
             shadow_clearance: 0.15,
-            bounce: false,
+            bounce: true,
         }])?;
 
         let view = output.texture.create_view(&Default::default());
@@ -497,7 +563,20 @@ impl App {
                         self.head_yaw = 0.0;
                         self.head_pitch = 0.0;
                     }
-                    (ElementState::Pressed, KeyCode::Space) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::KeyV) if !event.repeat => {
+                        self.in_cockpit = !self.in_cockpit;
+                        if !self.in_cockpit {
+                            // Step out onto the ground beside the left door, facing the plane.
+                            let left = self.sim.state.orientation * Vec3::new(-3.2, 0.0, -0.4);
+                            self.walk_offset = Vec3::new(left.x, 1.65 - self.sim.state.position.y, left.z);
+                            self.head_yaw = -std::f32::consts::FRAC_PI_2;
+                            self.head_pitch = -0.05;
+                        } else {
+                            self.head_yaw = 0.0;
+                            self.head_pitch = 0.0;
+                        }
+                    }
+                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit => {
                         self.yoke_roll = 0.0;
                         self.yoke_pitch = 0.0;
                         self.rudder = 0.0;
@@ -565,8 +644,10 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.captured) {
-            self.head_yaw =
-                (self.head_yaw - delta.0 as f32 * TURN).clamp(-HEAD_YAW_LIMIT, HEAD_YAW_LIMIT);
+            self.head_yaw -= delta.0 as f32 * TURN;
+            if self.in_cockpit {
+                self.head_yaw = self.head_yaw.clamp(-HEAD_YAW_LIMIT, HEAD_YAW_LIMIT);
+            }
             self.head_pitch =
                 (self.head_pitch - delta.1 as f32 * TURN).clamp(-HEAD_PITCH_LIMIT, HEAD_PITCH_LIMIT);
         }
