@@ -30,6 +30,7 @@ pub struct PartSpec {
 pub struct AircraftManifest {
     pub cockpit_shell: Option<PartSpec>,
     pub exterior: Option<PartSpec>,
+    pub propeller: Option<PartSpec>,
     pub yoke_l: Option<PartSpec>,
     pub yoke_r: Option<PartSpec>,
     pub throttle: Option<PartSpec>,
@@ -62,6 +63,7 @@ static NEXT_MESH_ID: AtomicU32 = AtomicU32::new(1);
 enum PartKind {
     CockpitShell,
     Exterior,
+    Propeller,
     YokeL,
     YokeR,
     Throttle,
@@ -108,6 +110,7 @@ impl AircraftModelSet {
         let slots = [
             (PartKind::CockpitShell, &manifest.cockpit_shell),
             (PartKind::Exterior, &manifest.exterior),
+            (PartKind::Propeller, &manifest.propeller),
             (PartKind::YokeL, &manifest.yoke_l),
             (PartKind::YokeR, &manifest.yoke_r),
             (PartKind::Throttle, &manifest.throttle),
@@ -187,6 +190,10 @@ impl AircraftModelSet {
         for part in &self.parts {
             let local = match part.kind {
                 PartKind::CockpitShell | PartKind::Exterior => Mat4::from_translation(part.pivot),
+                PartKind::Propeller => {
+                    let angle = elapsed_s * (rpm.max(0.0) / 60.0) * std::f32::consts::TAU;
+                    Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(angle))
+                }
                 PartKind::YokeL | PartKind::YokeR => {
                     let placed = part.pivot + Vec3::new(0.0, 0.0, pitch * YOKE_PITCH_TRAVEL);
                     Mat4::from_translation(placed)

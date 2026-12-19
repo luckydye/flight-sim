@@ -2520,10 +2520,10 @@ def build_exterior_gear(p):
                0.015, M("steel"), sides=16)
 
 
-def build_exterior_propeller(p):
-    cx = CABIN_CX
-    cy = -0.405
-    axis_base_z = -1.992
+def build_propeller():
+    p = Part("propeller")
+    # Built around local origin (hub pivot at [CABIN_CX, -0.405, -1.992]).
+    cx, cy, axis_base_z = 0.0, 0.0, 0.0
     # Polished spinner cone.
     spinner_profile = [
         (0.132, 0.000), (0.130, 0.022), (0.121, 0.055),
@@ -2569,13 +2569,15 @@ def build_exterior_propeller(p):
                (cx, cy, axis_base_z - 0.196), 0.020, M("dark_metal"), sides=20)
 
 
+    return p
+
+
 def build_exterior():
     p = Part("exterior")
     build_exterior_fuselage(p)
     build_exterior_wing(p)
     build_exterior_tail(p)
     build_exterior_gear(p)
-    build_exterior_propeller(p)
     return p
 
 
@@ -2588,6 +2590,7 @@ def build_exterior():
 MANIFEST_PARTS = [
     ("cockpit_shell", "cockpit-shell", [0.0, 0.0, 0.0]),
     ("exterior", "exterior", [0.0, 0.0, 0.0]),
+    ("propeller", "propeller", [CABIN_CX, -0.405, -1.992]),
     ("yoke_l", "yoke-l", [YOKE_X_L, YOKE_Y, YOKE_Z]),
     ("yoke_r", "yoke-r", [YOKE_X_R, YOKE_Y, YOKE_Z]),
     ("throttle", "throttle", [THROTTLE_XY[0], THROTTLE_XY[1], PANEL_Z]),
@@ -2608,6 +2611,7 @@ MANIFEST_PARTS = [
 PART_BUILDERS = [
     ("cockpit-shell", build_cockpit_shell),
     ("exterior", build_exterior),
+    ("propeller", build_propeller),
     ("yoke-l", lambda: build_yoke("yoke-l")),
     ("yoke-r", lambda: build_yoke("yoke-r")),
     ("throttle", lambda: build_plunger("throttle", M("plastic_black"))),

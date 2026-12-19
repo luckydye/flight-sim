@@ -15,6 +15,14 @@
       0.0
     ]
   },
+  "propeller": {
+    "mesh": "propeller",
+    "pivot": [
+      0.23,
+      -0.405,
+      -1.992
+    ]
+  },
   "yoke_l": {
     "mesh": "yoke-l",
     "pivot": [
