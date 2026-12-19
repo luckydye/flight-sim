@@ -6,12 +6,14 @@
 
 mod aero;
 mod propulsion;
+mod weather;
 
 use aero::{Flow, PanelControls, SurfaceElement, SurfaceKind};
 use glam::{Quat, Vec3};
 use propulsion::Engine;
 
 pub use propulsion::IDLE_RPM;
+pub use weather::Weather;
 
 /// Physics is integrated at a fixed 120 Hz.
 pub const FIXED_DT: f32 = 1.0 / 120.0;
@@ -131,6 +133,8 @@ pub struct FlightSim {
     pub state: AircraftState,
     pub controls: ControlInput,
     pub instruments: Instruments,
+    pub weather: Weather,
+    pub sim_time_s: f32,
     engine: Engine,
     panels: [SurfaceElement; 6],
 }
@@ -169,6 +173,8 @@ impl FlightSim {
                 slip_ball: 0.0,
                 rpm: IDLE_RPM,
             },
+            weather: Weather::calm(),
+            sim_time_s: 0.0,
             engine: Engine::new(),
             panels: aero::cessna_surfaces(),
         };
@@ -192,7 +198,9 @@ impl FlightSim {
 
     /// Restore the initial runway configuration.
     pub fn reset_on_runway(&mut self) {
+        let weather = self.weather;
         *self = Self::new_on_runway();
+        self.weather = weather;
     }
 
     /// Advance the simulation. Large `dt` values are split into fixed substeps.
@@ -232,8 +240,11 @@ impl FlightSim {
         .normalize();
 
         self.state.on_ground = on_ground;
-        let v_body = self.state.orientation.inverse() * self.state.velocity;
-        self.state.aoa_rad = body_alpha(v_body);
+        let air_vel_world =
+            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
+        let v_air_body = self.state.orientation.inverse() * air_vel_world;
+        self.state.aoa_rad = body_alpha(v_air_body);
+        self.sim_time_s += h;
     }
 
     fn update_systems(&mut self, h: f32) {
@@ -275,7 +286,9 @@ impl FlightSim {
     }
 
     fn aero_forces(&self) -> (Vec3, Vec3) {
-        let v_body = self.state.orientation.inverse() * self.state.velocity;
+        let air_vel_world =
+            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
+        let v_body = self.state.orientation.inverse() * air_vel_world;
         let rho = aero::isa_density(self.state.position.y);
         let rho_ratio = rho / aero::RHO_SL;
         let omega = self.state.angular_velocity;
@@ -344,6 +357,19 @@ impl FlightSim {
         }
 
         force += aero::fuselage(v_body, rho);
+
+        if self.weather.turbulence > 0.0 && !self.state.on_ground {
+            let t = self.sim_time_s;
+            let p = self.state.position;
+            let speed_scale = (speed / 40.0).min(1.5);
+            let scale = 220.0 * self.weather.turbulence * speed_scale;
+            torque += Vec3::new(
+                scale * 0.55 * (t * 1.3 + p.z * 0.04).sin(),
+                scale * 0.35 * (t * 0.9 + p.x * 0.05).sin(),
+                scale * (0.65 * (t * 1.6 + p.x * 0.03).sin()
+                    + 0.35 * (t * 2.8 - p.z * 0.06).sin()),
+            );
+        }
 
         (force, torque)
     }
@@ -442,15 +468,17 @@ impl FlightSim {
         let right = orientation * Vec3::X;
         let up = orientation * Vec3::Y;
 
-        let v_body = orientation.inverse() * self.state.velocity;
-        let beta = if self.state.velocity.length() > 0.5 {
+        let air_vel_world =
+            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
+        let v_body = orientation.inverse() * air_vel_world;
+        let beta = if v_body.length() > 0.5 {
             v_body.x.atan2((-v_body.z).max(0.1))
         } else {
             0.0
         };
 
         self.instruments = Instruments {
-            airspeed_kts: self.state.velocity.length() * 1.943_844_4,
+            airspeed_kts: v_body.length() * 1.943_844_4,
             altitude_ft: self.state.position.y * 3.280_84,
             vsi_fpm: self.state.velocity.y * 196.850_4,
             pitch_rad: forward.y.clamp(-1.0, 1.0).asin(),
@@ -924,6 +952,88 @@ mod tests {
             (95.0..=125.0).contains(&kts),
             "level cruise at {rpm:.1} rpm was {kts:.1} kt, outside 95-125 kt range"
         );
+    }
+
+    #[test]
+    fn weather_wind_shear_and_calm() {
+        let calm = Weather::calm();
+        assert_eq!(calm.wind_at(Vec3::new(0.0, 10.0, 0.0), 5.0), Vec3::ZERO);
+
+        let wind = Weather::headwind(20.0);
+        let ground = wind.wind_at(Vec3::ZERO, 0.0);
+        let high = wind.wind_at(Vec3::new(0.0, 30.0, 0.0), 0.0);
+        assert!((ground.z - 0.65 * high.z).abs() < 0.5, "shear at ground was {}", ground.z);
+        assert!(ground.z < high.z);
+        assert!((high.z - 20.0 * 0.514_444).abs() < 0.01);
+
+        let gusty = Weather::gusty_crosswind();
+        let a = gusty.wind_at(Vec3::new(0.0, 10.0, 0.0), 1.0);
+        let b = gusty.wind_at(Vec3::new(0.0, 10.0, 0.0), 1.001);
+        assert!(a.is_finite() && (a - b).length() < 0.1, "gusts must be continuous");
+        assert!(a.x > 0.0, "crosswind must blow toward +X");
+    }
+
+    #[test]
+    fn headwind_reads_on_asi_and_shortens_takeoff() {
+        let mut parked = FlightSim::new_on_runway();
+        parked.weather = Weather::headwind(15.0);
+        parked.step(FIXED_DT);
+        assert!(
+            parked.instruments.airspeed_kts > 8.0,
+            "15 kt headwind should read on ASI at rest, got {} kt",
+            parked.instruments.airspeed_kts
+        );
+
+        let run = |weather: Weather| -> (f32, f32) {
+            let mut sim = FlightSim::new_on_runway();
+            sim.weather = weather;
+            sim.controls.throttle = 1.0;
+            sim.controls.mixture = 1.0;
+            for i in 0..(30.0 / FIXED_DT) as usize {
+                if sim.instruments.airspeed_kts >= 55.0 && sim.instruments.pitch_rad < 0.14 {
+                    sim.controls.pitch = 0.25;
+                } else if sim.instruments.airspeed_kts >= 55.0 {
+                    sim.controls.pitch = 0.05;
+                }
+                sim.step(FIXED_DT);
+                if i > 60 && !sim.state.on_ground {
+                    let ground_speed = sim.state.velocity.length();
+                    return (i as f32 * FIXED_DT, ground_speed);
+                }
+            }
+            panic!("aircraft did not lift off");
+        };
+
+        let (calm_time, calm_gs) = run(Weather::calm());
+        let (wind_time, wind_gs) = run(Weather::headwind(15.0));
+        assert!(
+            wind_time < calm_time && wind_gs < calm_gs,
+            "headwind should reduce takeoff time and groundspeed: calm ({calm_time:.2}s, {calm_gs:.1} m/s) vs wind ({wind_time:.2}s, {wind_gs:.1} m/s)"
+        );
+    }
+
+    #[test]
+    fn crosswind_creates_lateral_force_and_weathercock_yaw() {
+        let mut sim = airborne(300.0, 40.0, 0.0);
+        sim.weather = Weather::crosswind(15.0);
+        let (force, torque) = sim.aero_forces();
+        assert!(force.x > 0.0, "crosswind from left should push aircraft right: {}", force.x);
+        assert!(torque.y > 0.0, "crosswind from left should yaw nose left into wind: {}", torque.y);
+    }
+
+    #[test]
+    fn gusty_crosswind_does_not_flip_parked_aircraft() {
+        let mut sim = FlightSim::new_on_runway();
+        sim.weather = Weather::gusty_crosswind();
+        for _ in 0..(10.0 / FIXED_DT) as usize {
+            sim.step(FIXED_DT);
+            assert!(sim.state.position.is_finite(), "position diverged");
+            assert!(sim.state.velocity.is_finite(), "velocity diverged");
+            assert!(sim.state.orientation.is_finite(), "orientation diverged");
+        }
+        let up = sim.state.orientation * Vec3::Y;
+        assert!(up.y > 0.7, "parked aircraft tipped over in gusts: up.y = {}", up.y);
+        assert!(sim.state.velocity.length() < 2.0, "parked aircraft blew away at {} m/s", sim.state.velocity.length());
     }
 
     #[test]

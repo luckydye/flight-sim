@@ -16,7 +16,7 @@ use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
     build_cockpit_mesh, build_world_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{FlightSim, MagnetoSwitch, FIXED_DT};
+use flight_core::{FlightSim, MagnetoSwitch, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
 use std::path::Path;
@@ -85,6 +85,7 @@ struct App {
     trim: f32,
     mixture: f32,
     was_on_ground: bool,
+    weather_preset: usize,
     audio: FlightAudio,
     recorder: TelemetryRecorder,
     dynamic_verts: Vec<Vertex>,
@@ -157,6 +158,7 @@ impl App {
             trim: 0.0,
             mixture: initial_mixture,
             was_on_ground: true,
+            weather_preset: 0,
             audio: FlightAudio::start(),
             recorder: {
                 let mut r = TelemetryRecorder::new(20.0);
@@ -385,8 +387,14 @@ impl App {
             MagnetoSwitch::Start => "START",
         };
         let mstr = if controls.master_switch { "ON" } else { "OFF" };
+        let wx = match self.weather_preset {
+            0 => "CALM",
+            1 => "HDW 12kt",
+            2 => "XWD 10kt",
+            _ => "GUSTY",
+        };
         opened.window.set_title(&format!(
-            "C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {}{}",
+            "C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {} · {}{}",
             instruments.airspeed_kts,
             instruments.altitude_ft,
             instruments.vsi_fpm,
@@ -396,6 +404,7 @@ impl App {
             self.sim.state.flap_deg,
             mstr,
             mag,
+            wx,
             ground,
             rec,
         ));
@@ -618,6 +627,17 @@ impl App {
                             self.sim.controls.magnetos = MagnetoSwitch::Both;
                             self.set_title();
                         }
+                    }
+                    (ElementState::Pressed, KeyCode::F5) if !event.repeat => {
+                        self.weather_preset = (self.weather_preset + 1) % 4;
+                        self.sim.weather = match self.weather_preset {
+                            0 => Weather::calm(),
+                            1 => Weather::headwind(12.0),
+                            2 => Weather::crosswind(10.0),
+                            _ => Weather::gusty_crosswind(),
+                        };
+                        self.audio.trigger_switch_click();
+                        self.set_title();
                     }
                     (ElementState::Pressed, KeyCode::F9) if !event.repeat => {
                         let _ = self.recorder.toggle();
