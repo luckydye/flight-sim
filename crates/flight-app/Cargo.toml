@@ -12,3 +12,5 @@ cheet-renderer.workspace = true
 glam.workspace = true
 winit.workspace = true
 pollster.workspace = true
+# `--xr`: the cockpit in a headset, through OpenXR (SteamVR) and Vulkan.
+cheet-xr.workspace = true

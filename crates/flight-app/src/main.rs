@@ -5,6 +5,11 @@
 //! 120 Hz from an accumulator, and the camera rides at the pilot's eye, so the
 //! view rolls and pitches with the aircraft. Click to take the mouse for head
 //! look, Escape to give it back, C to recenter it.
+//!
+//! `--xr` shows the cockpit in a headset through OpenXR (SteamVR) instead.
+//! The window stays open, small, for the keyboard controls and the
+//! telemetry title. Your head is put at the pilot's eye on the first tracked
+//! frame; press A/X on a controller (or C) to recenter the seat there again.
 mod telemetry;
 
 use cheet_renderer::{
@@ -26,7 +31,7 @@ use telemetry::TelemetryRecorder;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
@@ -55,17 +60,34 @@ const HEAD_PITCH_LIMIT: f32 = 1.35;
 /// Walk-around speed in metres per second (Shift for faster).
 const WALK_SPEED: f32 = 3.5;
 const WALK_FAST: f32 = 3.0;
+/// Headset near and far planes: nearer than the desktop's, since hands and
+/// the yoke come close to the eyes.
+const XR_NEAR: f32 = 0.05;
+const XR_FAR: f32 = 4000.0;
+
+/// Where frames go.
+enum Display {
+    Desktop { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
+    Headset { controllers: cheet_xr::Controllers, xr: cheet_xr::Session },
+}
 
 struct Opened {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    // Dropped before `display`, whose headset session owns the device's images.
     renderer: Renderer,
     models: AircraftModelSet,
+    display: Display,
 }
 
 struct App {
     sim: FlightSim,
+    /// Draw to a headset rather than the window.
+    xr: bool,
+    /// The play area's transform to the pilot's eye (heading levelled), set
+    /// from the head pose when recentring. `None` recentres on the next frame.
+    seat: Option<Mat4>,
+    /// Whether a recentre button was down last frame.
+    recenter_held: bool,
     window: Option<Opened>,
     held: HashSet<KeyCode>,
     captured: bool,
@@ -140,6 +162,9 @@ impl App {
         let initial_mixture = sim.controls.mixture;
         Self {
             sim,
+            xr: std::env::args().any(|a| a == "--xr"),
+            seat: None,
+            recenter_held: false,
             window: None,
             held: HashSet::new(),
             captured: false,
@@ -180,10 +205,14 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
+        let size = if self.xr { LogicalSize::new(960, 120) } else { LogicalSize::new(1440, 810) };
         let attributes = Window::default_attributes()
             .with_title("Cessna 172 · flight-sim")
-            .with_inner_size(LogicalSize::new(1440, 810));
+            .with_inner_size(size);
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        if self.xr {
+            return Self::open_headset(window);
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -222,7 +251,20 @@ impl App {
         let mut renderer = Renderer::new(device, queue, format, config.width, config.height)?;
         surface.configure(renderer.device(), &config);
         let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        Ok(Opened { window, surface, config, renderer, models })
+        Ok(Opened { window, renderer, models, display: Display::Desktop { surface, config } })
+    }
+
+    /// The headset session, and a renderer on the GPU OpenXR chose. The
+    /// window is kept for keyboard input only.
+    fn open_headset(window: Arc<Window>) -> Result<Opened, String> {
+        let xr = cheet_xr::Session::new(cheet_xr::Gpu::new("flight-sim")?)?;
+        let controllers = cheet_xr::Controllers::new(xr.instance(), &xr.session)?;
+        let [width, height] = xr.size();
+        let mut renderer =
+            Renderer::new(xr.device().clone(), xr.queue().clone(), xr.format(), width, height)?;
+        cheet_xr::gloves::upload(&mut renderer)?;
+        let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        Ok(Opened { window, renderer, models, display: Display::Headset { controllers, xr } })
     }
 
     fn capture(&mut self, captured: bool) -> Result<(), String> {
@@ -427,7 +469,9 @@ impl App {
         self.head_pitch = 0.0;
     }
 
-    fn draw(&mut self) -> Result<(), String> {
+    /// Advances controls, flight model and audio to now, and rebuilds this
+    /// frame's meshes and instances: everything but the view.
+    fn update(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(MAX_FRAME_DT);
         self.last = now;
@@ -486,24 +530,110 @@ impl App {
             self.set_title();
             self.last_title = now;
         }
+    }
 
+    /// The cabin dome light, which turns with the aircraft.
+    fn dome_light(&self) -> Light {
+        Light {
+            position: (self.sim.state.orientation * Vec3::new(0.0, 0.22, 0.15)).to_array(),
+            color: [1.0, 0.98, 0.94],
+            intensity: 2.2,
+            radius: 3.0,
+            source_radius: 0.2,
+            shadow_clearance: 0.15,
+            bounce: true,
+        }
+    }
+
+    /// One frame to the headset: waits for the compositor, steps the sim to
+    /// then, and draws both eyes from the seat the head was recentred in.
+    fn draw_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let opened = self.window.as_mut().ok_or("No headset to draw in")?;
+        let Display::Headset { xr, controllers } = &mut opened.display else { return Ok(()) };
+        match xr.poll()? {
+            cheet_xr::Status::Exit => {
+                event_loop.exit();
+                return Ok(());
+            }
+            cheet_xr::Status::Idle => return Ok(()),
+            cheet_xr::Status::Running => {}
+        }
+        let Some(time) = xr.wait()? else { return Ok(()) };
+        let input = controllers.read(&xr.session)?;
+        let head = xr.head(time)?;
+
+        // Recentre on the first tracked frame, and on A/X.
+        let recenter = input.primary[0] || input.primary[1];
+        if let Some(head) = head {
+            if self.seat.is_none() || (recenter && !self.recenter_held) {
+                self.seat = Some(seat(head));
+            }
+        }
+        self.recenter_held = recenter;
+
+        self.update();
+        let light = self.dome_light();
+        let seat = self.seat.unwrap_or(Mat4::IDENTITY);
+        // The floating origin is the pilot's eye: in the cockpit the seat
+        // turns with the aircraft; walking around, it stands where you walk.
+        let placement = if self.in_cockpit {
+            Mat4::from_quat(self.sim.state.orientation) * seat
+        } else {
+            Mat4::from_translation(self.walk_offset) * Mat4::from_rotation_y(self.head_yaw) * seat
+        };
+        let opened = self.window.as_mut().ok_or("No headset to draw in")?;
+        let Display::Headset { xr, controllers } = &mut opened.display else { return Ok(()) };
+        let hands = controllers.poses(&xr.session, &xr.stage, time, placement)?;
+        cheet_xr::gloves::append(&hands, &mut self.instances);
+        let gaze = controllers.gaze(&xr.session, &xr.stage, time, placement)?;
+        opened.renderer.set_local_lights(&[light])?;
+
+        let views = xr.views(time)?;
+        let targets = xr.acquire()?;
+        let eyes: Vec<_> = targets
+            .iter()
+            .zip(&views)
+            .map(|(target, view)| (target, cheet_xr::camera(placement, view, XR_NEAR, XR_FAR)))
+            .collect();
+        let mask_vertices = xr.masks(&views);
+        let masks: Vec<_> = mask_vertices.iter().map(Vec::as_slice).collect();
+        let frame = Frame {
+            visibility_masks: &masks,
+            instances: &self.instances,
+            options: self.options,
+            dynamic: &self.dynamic_verts,
+            ..Default::default()
+        };
+        // Full resolution where the eyes look, when the headset tracks them.
+        match gaze {
+            Some(gaze) => opened.renderer.render_foveated_views(&eyes, Some(gaze.to_array()), &frame)?,
+            None => opened.renderer.render_views(&eyes, &frame)?,
+        };
+        xr.submit(time, &views)?;
+        Ok(())
+    }
+
+    fn draw_desktop(&mut self) -> Result<(), String> {
+        self.update();
+        let light = self.dome_light();
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
+        let Display::Desktop { surface, config } = &mut opened.display else { return Ok(()) };
         use wgpu::CurrentSurfaceTexture::*;
-        let output = match opened.surface.get_current_texture() {
+        let output = match surface.get_current_texture() {
             Success(output) | Suboptimal(output) => output,
             Occluded | Timeout => {
                 opened.window.request_redraw();
                 return Ok(());
             }
             Lost | Outdated => {
-                opened.surface.configure(opened.renderer.device(), &opened.config);
+                surface.configure(opened.renderer.device(), config);
                 opened.window.request_redraw();
                 return Ok(());
             }
             status => return Err(format!("Surface acquisition failed: {status:?}")),
         };
 
-        let aspect = opened.config.width as f32 / opened.config.height as f32;
+        let aspect = config.width as f32 / config.height as f32;
         let (eye, forward, up) = if self.in_cockpit {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
@@ -526,16 +656,7 @@ impl App {
             depth_of_field: 0.0,
         };
 
-        let dome_pos = self.sim.state.orientation * Vec3::new(0.0, 0.22, 0.15);
-        opened.renderer.set_local_lights(&[Light {
-            position: dome_pos.to_array(),
-            color: [1.0, 0.98, 0.94],
-            intensity: 2.2,
-            radius: 3.0,
-            source_radius: 0.2,
-            shadow_clearance: 0.15,
-            bounce: true,
-        }])?;
+        opened.renderer.set_local_lights(&[light])?;
 
         let view = output.texture.create_view(&Default::default());
         opened.renderer.render(
@@ -558,13 +679,14 @@ impl App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 let opened = self.window.as_mut().ok_or("No window to resize")?;
+                let Display::Desktop { surface, config } = &mut opened.display else { return Ok(()) };
                 let size = size.to_logical::<u32>(opened.window.scale_factor());
-                opened.config.width = size.width.max(1);
-                opened.config.height = size.height.max(1);
-                opened.surface.configure(opened.renderer.device(), &opened.config);
-                opened.renderer.resize(opened.config.width, opened.config.height)?;
+                config.width = size.width.max(1);
+                config.height = size.height.max(1);
+                surface.configure(opened.renderer.device(), config);
+                opened.renderer.resize(config.width, config.height)?;
             }
-            WindowEvent::RedrawRequested => self.draw()?,
+            WindowEvent::RedrawRequested if !self.xr => self.draw_desktop()?,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -580,6 +702,7 @@ impl App {
                     (ElementState::Pressed, KeyCode::KeyC) if !event.repeat => {
                         self.head_yaw = 0.0;
                         self.head_pitch = 0.0;
+                        self.seat = None;
                     }
                     (ElementState::Pressed, KeyCode::KeyV) if !event.repeat => {
                         self.in_cockpit = !self.in_cockpit;
@@ -688,7 +811,18 @@ impl ApplicationHandler for App {
             opened.window.request_redraw();
             self.window = Some(opened);
         });
+        if self.xr {
+            // The compositor paces the frames, from `about_to_wait`.
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
         self.fail(event_loop, opened);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.xr && self.window.is_some() {
+            let drawn = self.draw_headset(event_loop);
+            self.fail(event_loop, drawn);
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -706,6 +840,15 @@ impl ApplicationHandler for App {
                 (self.head_pitch - delta.1 as f32 * TURN).clamp(-HEAD_PITCH_LIMIT, HEAD_PITCH_LIMIT);
         }
     }
+}
+
+/// The play-area transform that puts `head` (a head pose in the play area)
+/// at the pilot's eye, facing forward: only its heading is undone, so the
+/// horizon stays level whichever way the head was tilted.
+fn seat(head: Mat4) -> Mat4 {
+    let forward = head.transform_vector3(Vec3::NEG_Z);
+    let heading = f32::atan2(-forward.x, -forward.z);
+    Mat4::from_rotation_y(-heading) * Mat4::from_translation(-head.w_axis.truncate())
 }
 
 fn main() -> Result<(), String> {
