@@ -13,7 +13,9 @@
 //! Squeeze a grip at the yoke, throttle, mixture or flap lever to take it;
 //! the triggers are the rudder pedals (both together brake), and the right
 //! stick's y winds the trim.
+mod bench;
 mod hands;
+mod meter;
 mod telemetry;
 
 use cheet_renderer::{
@@ -75,6 +77,8 @@ const STICK_DEADZONE: f32 = 0.12;
 enum Display {
     Desktop { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
     Headset { controllers: cheet_xr::Controllers, xr: cheet_xr::Session },
+    /// `--bench-xr`: two offscreen eye layers.
+    Bench { eyes: wgpu::Texture },
 }
 
 struct Opened {
@@ -89,6 +93,8 @@ struct App {
     sim: FlightSim,
     /// Draw to a headset rather than the window.
     xr: bool,
+    /// Benchmark the headset's frame offscreen, then exit.
+    bench: bool,
     /// The play area's transform to the pilot's eye (heading levelled), set
     /// from the head pose when recentring. `None` recentres on the next frame.
     seat: Option<Mat4>,
@@ -97,6 +103,9 @@ struct App {
     /// Whether the headset had input focus last frame: gaining it (putting
     /// the headset on) recentres the seat.
     xr_focused: bool,
+    /// Whether the last headset frame was foveated (eyes tracked).
+    foveated: bool,
+    meter: meter::Meter,
     /// Which controls the headset's hands hold.
     cockpit_hands: hands::CockpitHands,
     /// This frame's controller sticks, triggers and buttons.
@@ -179,9 +188,12 @@ impl App {
         Self {
             sim,
             xr: std::env::args().any(|a| a == "--xr"),
+            bench: std::env::args().any(|a| a == "--bench-xr"),
             seat: None,
             recenter_held: false,
             xr_focused: false,
+            foveated: false,
+            meter: meter::Meter::default(),
             cockpit_hands: hands::CockpitHands::default(),
             xr_input: cheet_xr::Input::default(),
             stick_rudder: false,
@@ -229,7 +241,16 @@ impl App {
         let attributes = Window::default_attributes()
             .with_title("Cessna 172 · flight-sim")
             .with_inner_size(size);
+        let attributes = attributes.with_visible(!self.bench);
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        if self.bench {
+            let (device, queue) = bench::device()?;
+            let (eyes, format) = bench::targets(&device);
+            let [width, height] = bench::SIZE;
+            let mut renderer = Renderer::new(device, queue, format, width, height)?;
+            let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+            return Ok(Opened { window, renderer, models, display: Display::Bench { eyes } });
+        }
         if self.xr {
             return Self::open_headset(window);
         }
@@ -283,6 +304,9 @@ impl App {
         let mut renderer =
             Renderer::new(xr.device().clone(), xr.queue().clone(), xr.format(), width, height)?;
         cheet_xr::gloves::upload(&mut renderer)?;
+        // Depth first, so the shading runs once per pixel of the dense
+        // cockpit: the world pass takes about half the time.
+        renderer.set_depth_prepass(true);
         let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         Ok(Opened { window, renderer, models, display: Display::Headset { controllers, xr } })
     }
@@ -606,6 +630,8 @@ impl App {
         }
         self.xr_focused = focused;
         let Some(time) = xr.wait()? else { return Ok(()) };
+        // Host work only: the compositor's wait above is not CPU cost.
+        let frame_start = Instant::now();
         let input = controllers.read(&xr.session)?;
         let head = xr.head(time)?;
 
@@ -670,12 +696,99 @@ impl App {
             dynamic: &self.dynamic_verts,
             ..Default::default()
         };
-        // Full resolution where the eyes look, when the headset tracks them.
-        match gaze {
+        // Foveated only where the eyes are tracked, so the full-resolution
+        // region is where you look; without gaze, all of it is full
+        // resolution rather than a blurred periphery around the centre.
+        let foveated = gaze.is_some();
+        if self.foveated && !foveated {
+            // Foveation leaves the renderer at the periphery's scale.
+            opened.renderer.set_render_scale(1.0)?;
+        }
+        self.foveated = foveated;
+        let stats = match gaze {
             Some(gaze) => opened.renderer.render_foveated_views(&eyes, Some(gaze.to_array()), &frame)?,
             None => opened.renderer.render_views(&eyes, &frame)?,
         };
+        let cpu = frame_start.elapsed();
         xr.submit(time, &views)?;
+        self.meter.frame(cpu, stats, &opened.renderer, foveated);
+        Ok(())
+    }
+
+    /// `--bench-xr`: the headset's frame, offscreen, at full resolution and
+    /// then foveated, every pass of every frame timed. Exits when done.
+    fn run_bench(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        // Roughly a headset's eyes: a little wider outward than inward.
+        let fov = |left: f32, right: f32| cheet_xr::xr::Fovf {
+            angle_left: left,
+            angle_right: right,
+            angle_up: 0.96,
+            angle_down: -0.96,
+        };
+        let eyes_fov = [fov(-0.96, 0.83), fov(-0.83, 0.96)];
+        // Once: the loop below blocks, and `exit` only lands after it.
+        self.bench = false;
+        let runs = [
+            ("full resolution", false, false),
+            ("full resolution + depth prepass", false, true),
+            ("foveated, centred", true, false),
+            ("foveated, centred + depth prepass", true, true),
+        ];
+        for (name, foveated, prepass) in runs {
+            let opened = self.window.as_mut().ok_or("No bench renderer")?;
+            opened.renderer.set_depth_prepass(prepass);
+            if !foveated {
+                opened.renderer.set_render_scale(1.0)?;
+            }
+            let mut samples = bench::Samples::default();
+            for frame in 0..bench::WARMUP + bench::FRAMES {
+                let start = Instant::now();
+                self.update();
+                let light = self.dome_light();
+                let aircraft = Mat4::from_quat(self.sim.state.orientation);
+                let opened = self.window.as_mut().ok_or("No bench renderer")?;
+                let Display::Bench { eyes } = &opened.display else { return Ok(()) };
+                let targets: [wgpu::TextureView; 2] = std::array::from_fn(|layer| {
+                    eyes.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_array_layer: layer as u32,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                });
+                let cameras: Vec<_> = targets
+                    .iter()
+                    .zip(eyes_fov)
+                    .zip([-0.032, 0.032])
+                    .map(|((target, fov), x)| {
+                        let to_world = aircraft * Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
+                        (target, cheet_xr::eye_camera(to_world, fov, XR_NEAR, XR_FAR))
+                    })
+                    .collect();
+                opened.renderer.set_local_lights(&[light])?;
+                let frame_data = Frame {
+                    instances: &self.instances,
+                    options: self.options,
+                    dynamic: &self.dynamic_verts,
+                    ..Default::default()
+                };
+                if foveated {
+                    opened.renderer.render_foveated_views(&cameras, None, &frame_data)?;
+                } else {
+                    opened.renderer.render_views(&cameras, &frame_data)?;
+                }
+                opened
+                    .renderer
+                    .device()
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| e.to_string())?;
+                if frame >= bench::WARMUP {
+                    samples.record(&opened.renderer, start.elapsed().as_secs_f32() * 1000.0);
+                }
+            }
+            samples.print(name);
+        }
+        event_loop.exit();
         Ok(())
     }
 
@@ -752,7 +865,7 @@ impl App {
                 surface.configure(opened.renderer.device(), config);
                 opened.renderer.resize(config.width, config.height)?;
             }
-            WindowEvent::RedrawRequested if !self.xr => self.draw_desktop()?,
+            WindowEvent::RedrawRequested if !self.xr && !self.bench => self.draw_desktop()?,
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -885,6 +998,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bench && self.window.is_some() {
+            let ran = self.run_bench(event_loop);
+            self.fail(event_loop, ran);
+            return;
+        }
         if self.xr && self.window.is_some() {
             let drawn = self.draw_headset(event_loop);
             self.fail(event_loop, drawn);
