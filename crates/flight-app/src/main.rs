@@ -28,8 +28,8 @@ mod meter;
 mod telemetry;
 
 use cheet_renderer::{
-    wgpu, Sun, Adaptation, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
-    LiftGammaGain, Light, Mist, Options, Renderer, SaturationBlend, Sky, Vertex, Vignette,
+    wgpu, Sun, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
+    Light, Options, Renderer, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::PLUNGER_TRAVEL;
@@ -81,6 +81,12 @@ const WALK_FAST: f32 = 3.0;
 const XR_NEAR: f32 = 0.05;
 #[cfg(xr)]
 const XR_FAR: f32 = WORLD_FAR;
+/// --place <name>: a real place from assets/terrain instead of the
+/// generated world.
+fn place() -> Option<String> {
+    std::env::args().skip_while(|a| a != "--place").nth(1)
+}
+
 /// Far enough for the mountains on the horizon.
 const WORLD_FAR: f32 = 20_000.0;
 /// Controller stick travel ignored around centre.
@@ -176,36 +182,27 @@ struct App {
 impl App {
     fn new() -> Self {
         let now = Instant::now();
+        // The renderer's own look: its grade, contrast, reflections and
+        // light-driven compositing, which the greybox days turned off.
         let mut grade = Grade::default();
-        grade.curves[0].factor = 0.0;
-        grade.curves[1].factor = 0.0;
-        grade.saturation = SaturationBlend {
-            factor: 0.0,
-            ..Default::default()
-        };
-        grade.lift_gamma_gain = LiftGammaGain {
-            factor: 0.0,
-            ..Default::default()
-        };
         grade.grain = 0.0;
-
         let mut composite = Composite::default();
-        composite.mist = Mist {
-            start: 50.0,
-            depth: 500.0,
-            screen: 0.0,
-        };
-        composite.specular = 0.08;
-        composite.light.factor = 0.0;
-        composite.light_saturation = 0.0;
+        // The share of reflected light the compositor adds to the albedo:
+        // at its default half, it washes dark surfaces (forest, tyres,
+        // shadowed paint) to the sky's grey.
+        composite.specular = 0.12;
+        // The game's mist screens everything past 30 m a tenth to white,
+        // which a room wants and a valley does not: the fog hazes the distance.
+        composite.mist.screen = 0.0;
 
         let options = Options {
             time: 0.0,
-            // Golden hour: a low sun ahead and left of the runway heading,
+            // Late afternoon: a sun behind and right of the runway heading, low
+            // enough to warm but high enough to light a valley floor,
             // whose light the renderer reddens through the air it crosses,
             // and haze that warms towards it and hides the far edge.
             sun: Sun {
-                direction: Vec3::new(-0.80, 0.30, -0.55).normalize().to_array(),
+                direction: Vec3::new(0.45, 0.36, 0.80).normalize().to_array(),
                 intensity: 1.0,
             },
             ambient: [1.0, 0.92, 0.82],
@@ -224,23 +221,23 @@ impl App {
                 sun_color: Some([1.0, 0.62, 0.28]),
             },
             composite,
-            bloom: false,
-            exposure: 0.55,
-            adaptation: Adaptation {
-                strength: 0.0,
-                ..Default::default()
-            },
-            grade,
+            bloom: true,
+            bloom_strength: 0.25,
+            // Nothing that darkens or blurs the edges: in a headset they are
+            // the edges of sight, not of a picture.
             vignette: Vignette {
                 factor: 0.0,
                 ..Default::default()
             },
+            exposure: -0.5,
+
+            grade,
+
             lens_distortion: LensDistortion {
                 distortion: 0.0,
                 dispersion: 0.0,
             },
             chromatic_aberration: 0.0,
-            view_gamma: 1.0,
             shadow_bias: 0.004,
             shadow_normal_bias: 0.004,
             shadow_softness: 0.35,
@@ -379,7 +376,7 @@ impl App {
         surface.configure(renderer.device(), &config);
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
         Ok(Opened {
             window,
             renderer,

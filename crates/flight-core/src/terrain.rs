@@ -24,8 +24,46 @@ const LAKE_DEPTH: f32 = 9.0;
 /// Where the mountains' range is centred, and its width.
 const RANGE_CENTER: (f32, f32) = (-4_500.0, -7_000.0);
 
+/// A real place's ground as a square grid of heights, row by row along +Z,
+/// each row along +X, centred on the origin.
+pub struct Heightfield {
+    pub size: usize,
+    pub step: f32,
+    pub half_extent: f32,
+    pub heights: Vec<f32>,
+}
+
+static PLACE: std::sync::OnceLock<Heightfield> = std::sync::OnceLock::new();
+
+/// Makes `field` the ground for the rest of the run, in place of the
+/// generated one. Only the first call counts.
+pub fn use_heightfield(field: Heightfield) -> bool {
+    assert_eq!(field.heights.len(), field.size * field.size, "heightfield size");
+    PLACE.set(field).is_ok()
+}
+
+impl Heightfield {
+    fn height(&self, x: f32, z: f32) -> f32 {
+        let last = (self.size - 1) as f32;
+        let gx = ((x + self.half_extent) / self.step).clamp(0.0, last - 0.001);
+        let gz = ((z + self.half_extent) / self.step).clamp(0.0, last - 0.001);
+        let (ix, iz) = (gx as usize, gz as usize);
+        let (fx, fz) = (gx - ix as f32, gz - iz as f32);
+        let at = |c: usize, r: usize| self.heights[r * self.size + c];
+        // The mesh's triangles: a (x0,z0), b (x0,z1), c (x1,z1) and a, c, d.
+        if fz >= fx {
+            at(ix, iz) + (at(ix + 1, iz + 1) - at(ix, iz + 1)) * fx + (at(ix, iz + 1) - at(ix, iz)) * fz
+        } else {
+            at(ix, iz) + (at(ix + 1, iz) - at(ix, iz)) * fx + (at(ix + 1, iz + 1) - at(ix + 1, iz)) * fz
+        }
+    }
+}
+
 /// The ground's height at (`x`, `z`).
 pub fn ground_height(x: f32, z: f32) -> f32 {
+    if let Some(place) = PLACE.get() {
+        return place.height(x, z);
+    }
     let flat = field_distance(x, z);
     // Near the field the land is flat; the relief comes in over FIELD_BLEND.
     let relief = smoothstep(0.0, FIELD_BLEND, flat);

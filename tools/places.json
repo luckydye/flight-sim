@@ -1,0 +1,11 @@
+{
+  "innsbruck": {
+    "name": "Innsbruck (LOWI)",
+    "lat": 47.2602,
+    "lon": 11.3440,
+    "heading": 81.0,
+    "runway_length": 2000.0,
+    "runway_width": 45.0,
+    "half_extent": 12000.0
+  }
+}

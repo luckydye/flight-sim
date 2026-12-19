@@ -116,7 +116,7 @@ impl Mesh {
             vertices.extend(part);
         }
         let indices: Vec<u32> = (0..vertices.len() as u32).collect();
-        let mesh = renderer.create_asset_mesh(&vertices, &indices, &ranges, materials)?;
+        let mesh = renderer.create_asset_mesh(&vertices, &indices, &ranges, materials)?.untraced();
         let id = crate::assets::next_mesh_id();
         renderer.set_instance_mesh(id, mesh)?;
         Ok(id)
@@ -124,8 +124,64 @@ impl Mesh {
 }
 
 impl World {
-    /// Builds the world and registers its meshes.
-    pub fn build(renderer: &mut Renderer) -> Result<Self, String> {
+    /// The world at place (a folder of assets/terrain, made by
+    /// tools/fetch_terrain.py), or the generated one without.
+    pub fn build(renderer: &mut Renderer, place: Option<&str>) -> Result<Self, String> {
+        match place {
+            Some(place) => Self::real(renderer, place),
+            None => Self::generated(renderer),
+        }
+    }
+
+    /// Real terrain and imagery, with the runway's paint over it.
+    fn real(renderer: &mut Renderer, place: &str) -> Result<Self, String> {
+        let dir = std::path::Path::new("assets/terrain").join(place);
+        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", dir.join(name).display()));
+        let info: serde_json::Value = serde_json::from_slice(&read("place.json")?).map_err(|e| e.to_string())?;
+        let number = |key: &str| info[key].as_f64().ok_or(format!("place.json: no {key}"));
+        let size = number("size")? as usize;
+        let heights = read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        flight_core::terrain::use_heightfield(flight_core::terrain::Heightfield {
+            size,
+            step: number("step")? as f32,
+            half_extent: number("half_extent")? as f32,
+            heights,
+        });
+        let mut meshes = Vec::new();
+        // The chunks, then the sharp patches around the airport cut out of them.
+        let detail = info["detail"].as_u64().unwrap_or(0) as usize;
+        let files = (0..number("chunks")? as usize)
+            .map(|i| format!("terrain-{i}.cheetmesh"))
+            .chain((0..detail).map(|i| format!("detail-{i}.cheetmesh")));
+        for name in files {
+            let file = read(&name)?;
+            let mesh = cheet_scene::cheetmesh::decode(&file, &mut |name| Err(format!("no library {name}")))?;
+            let id = crate::assets::next_mesh_id();
+            renderer.set_instance_mesh(id, mesh.upload(renderer)?.untraced())?;
+            meshes.push(id);
+        }
+        // Only the runway's paint: the imagery has the paving, taxiways,
+        // aprons and buildings.
+        let mut out = Vec::new();
+        build_world_markings(&mut out, Pose::IDENTITY);
+        let mut airfield = Mesh::default();
+        airfield.greybox(&out);
+        meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, ..Default::default() }])?);
+        if let (Ok(map), Some(half), Some(cell)) = (
+            read("forest.bin"),
+            info["forest"]["half_extent"].as_f64(),
+            info["forest"]["cell"].as_f64(),
+        ) {
+            let forest = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
+            let mut trees = Mesh::default();
+            let count = grow_forest(&forest, &mut trees);
+            eprintln!("Forest: {count} trees");
+            meshes.push(trees.upload(renderer, &[Material { roughness: 0.9, double_sided: false, ..Default::default() }])?);
+        }
+        Ok(Self { meshes })
+    }
+
+    fn generated(renderer: &mut Renderer) -> Result<Self, String> {
         let ground = || Material { roughness: 0.95, double_sided: false, ..Default::default() };
         let water = Material { water: true, base_color: [0.05, 0.15, 0.18, 1.0], roughness: 0.05, ..Default::default() };
         let mut meshes = Vec::new();
@@ -149,6 +205,84 @@ impl World {
     pub fn instances(&self, aircraft: Vec3, out: &mut Vec<AssetInstance>) {
         let transform = Mat4::from_translation(-aircraft).to_cols_array();
         out.extend(self.meshes.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
+    }
+}
+
+/// Where woodland is, read from a place's imagery: per cell, the share of it
+/// that looks wooded, 0 to 255.
+struct ForestMap {
+    half: f32,
+    cell: f32,
+    size: usize,
+    map: Vec<u8>,
+}
+
+impl ForestMap {
+    fn density(&self, x: f32, z: f32) -> f32 {
+        let (cx, cz) = ((x + self.half) / self.cell, (z + self.half) / self.cell);
+        if cx < 0.0 || cz < 0.0 || cx >= self.size as f32 || cz >= self.size as f32 {
+            return 0.0;
+        }
+        f32::from(self.map[cz as usize * self.size + cx as usize]) / 255.0
+    }
+}
+
+/// Spruce, larch and pine at Alpine colours, sRGB.
+// Real needles reflect 5-10% of light: darker still, and the sky's
+// reflection is all a crown shows.
+const NEEDLES: [Vec3; 3] = [Vec3::new(0.20, 0.30, 0.14), Vec3::new(0.25, 0.33, 0.14), Vec3::new(0.17, 0.26, 0.15)];
+
+/// Trees on the forest map: dense near the airfield, where they are seen up
+/// close, sparser and larger further out, where the imagery's own colour
+/// carries the woods and the trees give them relief. Tile by tile, so each
+/// stretch of the mesh's index buffer is one patch of ground the renderer
+/// can cull. Returns how many it grew.
+fn grow_forest(forest: &ForestMap, mesh: &mut Mesh) -> usize {
+    const TILE: f32 = 500.0;
+    let tiles = (2.0 * forest.half / TILE) as i32;
+    let mut count = 0;
+    for tz in 0..tiles {
+        for tx in 0..tiles {
+            let (x0, z0) = (tx as f32 * TILE - forest.half, tz as f32 * TILE - forest.half);
+            let centre = Vec3::new(x0 + TILE * 0.5, 0.0, z0 + TILE * 0.5);
+            let far = (centre.length() - 3_000.0).max(0.0) / 5_000.0;
+            let spacing = 11.0 + 13.0 * far.min(1.0);
+            let steps = (TILE / spacing) as i32;
+            for iz in 0..steps {
+                for ix in 0..steps {
+                    let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
+                    let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
+                    let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
+                    let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
+                    if hash(gx, gz, 7) >= forest.density(x, z) {
+                        continue;
+                    }
+                    let base = Vec3::new(x, ground_height(x, z) - 0.4, z);
+                    let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
+                    let color = NEEDLES[(hash(gx, gz, 13) * 3.0) as usize % 3] * (0.8 + 0.4 * hash(gx, gz, 17));
+                    push_conifer(mesh, base, tall * 0.2, tall, hash(gx, gz, 19) * TAU, color);
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// A conifer as a five-sided cone, crown to the ground: no trunk, no
+/// underside, which nothing sees.
+fn push_conifer(mesh: &mut Mesh, base: Vec3, radius: f32, height: f32, turn: f32, color: Vec3) {
+    let sides = 5;
+    let top = base + Vec3::Y * height;
+    let skirt = base + Vec3::Y * (height * 0.12);
+    let ring = |i: usize| {
+        let a = turn + TAU * i as f32 / sides as f32;
+        skirt + Vec3::new(a.cos() * radius, 0.0, a.sin() * radius)
+    };
+    let out = |v: Vec3| ((v - skirt).normalize() + Vec3::Y * 0.35).normalize();
+    for i in 0..sides {
+        let (p, q) = (ring(i), ring(i + 1));
+        mesh.tri(0, [top, q, p], [(out(p) + out(q)).normalize(), out(q), out(p)], color);
     }
 }
 
@@ -262,7 +396,7 @@ fn push_tree(mesh: &mut Mesh, base: Vec3, radius: f32, height: f32, turn: f32, c
         let (p, q) = (ring(i), ring(i + 1));
         // Cone normals lean out, so the crown shades round.
         let out = |v: Vec3| ((v - skirt).normalize() * 0.8 + Vec3::Y * 0.6).normalize();
-        mesh.tri(0, [top, q, p], [Vec3::Y, out(q), out(p)], color);
+        mesh.tri(0, [top, q, p], [(out(p) + out(q)).normalize(), out(q), out(p)], color);
         mesh.flat(0, [skirt, p, q], color * 0.6);
     }
     // The trunk under the skirt.

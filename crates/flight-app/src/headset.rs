@@ -1,7 +1,7 @@
 //! `--xr` and `--bench-xr`: the cockpit in a headset through OpenXR, and the
 //! headset's frame timed offscreen. Built only where OpenXR is (see build.rs:
 //! not on Apple platforms or the web).
-use super::{bench, hands, App, Display, Opened, STICK_DEADZONE, XR_FAR, XR_NEAR};
+use super::{bench, hands, place, App, Display, Opened, STICK_DEADZONE, XR_FAR, XR_NEAR};
 use cheet_renderer::{wgpu, Frame, Renderer};
 use flight_cockpit::AircraftModelSet;
 use glam::{Mat4, Vec3};
@@ -37,7 +37,7 @@ impl App {
         renderer.set_depth_prepass(true);
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
         Ok(Opened {
             window,
             renderer,
@@ -55,7 +55,7 @@ impl App {
         let mut renderer = Renderer::new(device, queue, format, width, height)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
         Ok(Opened {
             window,
             renderer,
@@ -355,6 +355,21 @@ impl App {
                     Vec3::new(-250.0, 380.0, 900.0),
                     Vec3::new(0.0, 0.0, -1_200.0),
                     0.75,
+                ),
+                // The cabin from just behind the pilot's eye.
+                (
+                    "cockpit",
+                    Vec3::new(0.15, 0.05, 0.30),
+                    Vec3::new(0.05, -0.45, -0.70),
+                    0.75,
+                ),
+                // Steeply down on the runway, to check it lies on the
+                // imagery's.
+                (
+                    "top",
+                    Vec3::new(0.0, 1_400.0, 200.0),
+                    Vec3::new(0.0, 0.0, -650.0),
+                    0.6,
                 ),
                 (
                     "range",

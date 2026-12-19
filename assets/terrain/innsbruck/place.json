@@ -1,0 +1,13 @@
+{
+  "name": "Innsbruck (LOWI)",
+  "size": 481,
+  "step": 50.0,
+  "half_extent": 12000.0,
+  "elevation": 579.0535281304066,
+  "chunks": 4,
+  "detail": 10,
+  "forest": {
+    "half_extent": 8000.0,
+    "cell": 10.0
+  }
+}
