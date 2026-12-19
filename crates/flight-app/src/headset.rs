@@ -37,10 +37,12 @@ impl App {
         renderer.set_depth_prepass(true);
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer)?;
         Ok(Opened {
             window,
             renderer,
             models,
+            world,
             display: Display::Headset(Headset { controllers, xr }),
         })
     }
@@ -53,10 +55,12 @@ impl App {
         let mut renderer = Renderer::new(device, queue, format, width, height)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer)?;
         Ok(Opened {
             window,
             renderer,
             models,
+            world,
             display: Display::Bench { eyes },
         })
     }
@@ -343,6 +347,20 @@ impl App {
                     Vec3::new(-1.2, 1.6, 9.0),
                     Vec3::new(0.23, 0.5, 4.8),
                     0.38,
+                ),
+                // The world: over the field from the south, and towards
+                // the mountains in the north-west.
+                (
+                    "air",
+                    Vec3::new(-250.0, 380.0, 900.0),
+                    Vec3::new(0.0, 0.0, -1_200.0),
+                    0.75,
+                ),
+                (
+                    "range",
+                    Vec3::new(0.0, 260.0, 0.0),
+                    Vec3::new(-3_000.0, 120.0, -4_500.0),
+                    0.75,
                 ),
             ];
             for (view, eye, target, half) in views {

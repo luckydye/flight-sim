@@ -13,6 +13,7 @@ pub mod assets;
 pub mod geometry;
 pub mod instruments;
 pub mod interactions;
+pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec};
 pub use geometry::{

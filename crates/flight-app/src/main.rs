@@ -28,13 +28,13 @@ mod meter;
 mod telemetry;
 
 use cheet_renderer::{
-    wgpu, Adaptation, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
+    wgpu, Sun, Adaptation, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
     LiftGammaGain, Light, Mist, Options, Renderer, SaturationBlend, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
-    build_cockpit_mesh, build_world_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
+    build_cockpit_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
 };
 use flight_core::{FlightSim, MagnetoSwitch, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
@@ -80,7 +80,9 @@ const WALK_FAST: f32 = 3.0;
 #[cfg(xr)]
 const XR_NEAR: f32 = 0.05;
 #[cfg(xr)]
-const XR_FAR: f32 = 4000.0;
+const XR_FAR: f32 = WORLD_FAR;
+/// Far enough for the mountains on the horizon.
+const WORLD_FAR: f32 = 20_000.0;
 /// Controller stick travel ignored around centre.
 const STICK_DEADZONE: f32 = 0.12;
 
@@ -102,6 +104,8 @@ struct Opened {
     // Dropped before `display`, whose headset session owns the device's images.
     renderer: Renderer,
     models: AircraftModelSet,
+    /// Terrain, scenery and the airfield, built once.
+    world: flight_cockpit::world::World,
     display: Display,
 }
 
@@ -197,16 +201,31 @@ impl App {
 
         let options = Options {
             time: 0.0,
-            ambient: [1.0, 1.0, 1.0],
-            background: [0.35, 0.58, 0.88],
-            sky: Some(Sky::default()),
+            // Golden hour: a low sun ahead and left of the runway heading,
+            // whose light the renderer reddens through the air it crosses,
+            // and haze that warms towards it and hides the far edge.
+            sun: Sun {
+                direction: Vec3::new(-0.80, 0.30, -0.55).normalize().to_array(),
+                intensity: 1.0,
+            },
+            ambient: [1.0, 0.92, 0.82],
+            background: [0.74, 0.79, 0.86],
+            sky: Some(Sky {
+                clouds: 0.3,
+                ..Sky::default()
+            }),
             fog: Fog {
-                density: 0.0,
-                ..Default::default()
+                density: 0.00006,
+                height_falloff: 0.0012,
+                base_height: 0.0,
+                scattering: 0.9,
+                anisotropy: 0.7,
+                color: Some([0.62, 0.60, 0.62]),
+                sun_color: Some([1.0, 0.62, 0.28]),
             },
             composite,
             bloom: false,
-            exposure: 0.4,
+            exposure: 0.55,
             adaptation: Adaptation {
                 strength: 0.0,
                 ..Default::default()
@@ -360,10 +379,12 @@ impl App {
         surface.configure(renderer.device(), &config);
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let world = flight_cockpit::world::World::build(&mut renderer)?;
         Ok(Opened {
             window,
             renderer,
             models,
+            world,
             display: Display::Desktop { surface, config },
         })
     }
@@ -539,7 +560,6 @@ impl App {
         self.dynamic_verts.clear();
         self.cockpit_verts.clear();
         let state = self.sim.state;
-        build_world_mesh(state.position, state.orientation, &mut self.dynamic_verts);
         build_cockpit_mesh(
             &self.sim.controls,
             &self.sim.instruments,
@@ -661,11 +681,7 @@ impl App {
             self.build_meshes(elapsed);
         } else {
             self.dynamic_verts.clear();
-            build_world_mesh(
-                self.sim.state.position,
-                self.sim.state.orientation,
-                &mut self.dynamic_verts,
-            );
+
         }
         self.instances.clear();
         if let Some(opened) = self.window.as_ref() {
@@ -678,6 +694,7 @@ impl App {
                 self.sim.state.rpm,
                 &mut self.instances,
             );
+            opened.world.instances(self.sim.state.position, &mut self.instances);
         }
 
         self.options.time = elapsed;
@@ -738,7 +755,7 @@ impl App {
             (self.walk_offset, head_rotation * Vec3::NEG_Z, Vec3::Y)
         };
         let camera = Camera {
-            view_projection: (Mat4::perspective_rh(FOV_Y, aspect, 0.12, 4000.0)
+            view_projection: (Mat4::perspective_rh(FOV_Y, aspect, 0.12, WORLD_FAR)
                 * Mat4::look_to_rh(eye, forward, up))
             .to_cols_array(),
             eye: eye.to_array(),

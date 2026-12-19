@@ -130,8 +130,8 @@ pub const C_SEAT_TRIM: Vec3 = Vec3::new(0.085, 0.075, 0.07);
 pub const C_DISPLAY: Vec3 = Vec3::new(0.05, 0.105, 0.085);
 pub const C_GRASS: Vec3 = Vec3::new(0.115, 0.175, 0.085);
 pub const C_GRASS_STRIP: Vec3 = Vec3::new(0.145, 0.22, 0.105);
-pub const C_ASPHALT: Vec3 = Vec3::new(0.07, 0.073, 0.078);
-pub const C_TAXIWAY: Vec3 = Vec3::new(0.10, 0.10, 0.105);
+pub const C_ASPHALT: Vec3 = Vec3::new(0.24, 0.24, 0.25);
+pub const C_TAXIWAY: Vec3 = Vec3::new(0.30, 0.30, 0.31);
 pub const C_MARKING: Vec3 = Vec3::new(0.86, 0.86, 0.82);
 pub const C_CONCRETE: Vec3 = Vec3::new(0.52, 0.52, 0.50);
 pub const C_HANGAR_DOOR: Vec3 = Vec3::new(0.09, 0.10, 0.11);
@@ -1958,7 +1958,7 @@ pub fn build_world_runway(out: &mut Vec<Vertex>, pose: Pose) {
 /// Builds runway edge lines, centerline dashes, threshold piano keys, and
 /// aiming point blocks.
 pub fn build_world_markings(out: &mut Vec<Vertex>, pose: Pose) {
-    let y = RUNWAY_TOP_Y + 0.002;
+    let y = RUNWAY_TOP_Y + 0.02;
     let inset = 5.0;
 
     // Continuous runway edge lines.
@@ -2255,7 +2255,7 @@ pub fn build_world_roads_and_lake(out: &mut Vec<Vertex>, pose: Pose) {
 /// Builds the concrete apron beside the east hangars and the control tower.
 pub fn build_world_airport_landmarks(out: &mut Vec<Vertex>, pose: Pose) {
     push_ground_rect(out, pose, 115.0, 180.0, -480.0, 80.0, 0.022, C_CONCRETE * 0.88);
-    push_ground_rect(out, pose, 32.0, 115.0, -368.0, -352.0, 0.020, C_TAXIWAY);
+    push_ground_rect(out, pose, 32.0, 115.0, -368.0, -352.0, 0.022, C_TAXIWAY);
 
     let tx = 135.0;
     let tz = -300.0;

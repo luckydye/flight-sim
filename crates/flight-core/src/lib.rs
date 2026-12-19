@@ -6,6 +6,7 @@
 
 mod aero;
 mod propulsion;
+pub mod terrain;
 mod weather;
 
 use aero::{Flow, PanelControls, SurfaceElement, SurfaceKind};
@@ -293,7 +294,8 @@ impl FlightSim {
         let rho_ratio = rho / aero::RHO_SL;
         let omega = self.state.angular_velocity;
         let speed = v_body.length();
-        let height = (self.state.position.y - 1.35).max(0.0);
+        let position = self.state.position;
+        let height = (position.y - terrain::ground_height(position.x, position.z) - 1.35).max(0.0);
         let ground = aero::ground_effect_factor(height);
         let flow = Flow {
             v_body,
@@ -388,7 +390,7 @@ impl FlightSim {
         for gear in &GEAR {
             let arm = orientation * gear.offset;
             let point = self.state.position + arm;
-            let penetration = -point.y;
+            let penetration = terrain::ground_height(point.x, point.z) - point.y;
             if penetration <= 0.0 {
                 continue;
             }
@@ -426,7 +428,7 @@ impl FlightSim {
         for offset in AIRFRAME_CONTACTS {
             let arm = orientation * offset;
             let point = self.state.position + arm;
-            let penetration = -point.y;
+            let penetration = terrain::ground_height(point.x, point.z) - point.y;
             if penetration <= 0.0 {
                 continue;
             }

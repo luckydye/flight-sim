@@ -77,6 +77,11 @@ const RUDDER_ANGLE: f32 = 16.0 * std::f32::consts::PI / 180.0;
 
 static NEXT_MESH_ID: AtomicU32 = AtomicU32::new(1);
 
+/// A mesh id no other mesh has.
+pub(crate) fn next_mesh_id() -> u32 {
+    NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PartKind {
     CockpitShell,
