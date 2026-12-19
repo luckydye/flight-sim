@@ -222,10 +222,14 @@ def smoothstep(t):
 
 
 class Part:
-    def __init__(self, name):
+    def __init__(self, name, origin=(0.0, 0.0, 0.0)):
         self.name = name
         self.objects = []
         self._count = 0
+        # Geometry is given in cockpit-local metres and stored relative to
+        # `origin`: a hinged part is modelled where it sits and exported
+        # around its pivot.
+        self.origin = tuple(float(c) for c in origin)
 
     def _obj_name(self, label):
         self._count += 1
@@ -235,7 +239,8 @@ class Part:
     def add_mesh(self, label, verts, faces, mat, smooth=True, face_smooth=None,
                  face_mats=None, bevel=0.0, bevel_segments=2, weighted=None,
                  closed=False):
-        verts = [(float(v[0]), float(v[1]), float(v[2])) for v in verts]
+        ox, oy, oz = self.origin
+        verts = [(float(v[0]) - ox, float(v[1]) - oy, float(v[2]) - oz) for v in verts]
         faces = [tuple(int(i) for i in f) for f in faces]
         if closed:
             vol = signed_volume(verts, faces)
@@ -2012,43 +2017,172 @@ def ellipse_ring(part, label, cx, cy, z0, thickness, a_in, b_in,
     return part.add_mesh(label, verts, faces, mat, smooth=True, closed=True)
 
 
+# ---------------------------------------------------------------------------
+# Control surfaces
+# ---------------------------------------------------------------------------
+# The wing, tailplane and fin are lofted from one airfoil loop each. A control
+# surface is the part of that loop aft of its hinge (``*_HINGE``, the share of
+# the chord ahead of it) over its span; the fixed surface keeps the part ahead
+# of the hinge there. Each is exported as its own part around a point on its
+# hinge line, with the hinge line's direction as the manifest's ``axis``:
+# flaps, ailerons and elevators point it right (+X), so a positive turn about
+# it moves the trailing edge down; the rudder points it up (+Y), so a positive
+# turn moves the trailing edge right. Spans are metres from the centreline
+# (the fin's, heights), between stations where the planform is straight, so
+# each hinge line is too.
+WING_ALPHA = math.radians(1.5)
+WING_DIHEDRAL = math.radians(1.73)
+WING_Y = 0.36
+WING_LE_Z = -0.45
+WING_LOOP = naca4_loop(16, 0.02, 0.4, 0.12)
+STAB_LOOP = naca4_loop(14, 0.0, 0.4, 0.10)
+FIN_LOOP = naca4_loop(14, 0.0, 0.4, 0.10)
+FLAP_HINGE = 0.74
+FLAP_STATIONS = (0.55, 0.90, 1.60, 2.40, 2.70)
+AILERON_HINGE = 0.74
+AILERON_STATIONS = (2.75, 3.20, 4.00, 4.50)
+ELEVATOR_HINGE = 0.70
+ELEVATOR_STATIONS = (0.10, 0.45, 0.90, 1.30, 1.60)
+RUDDER_HINGE = 0.68
+RUDDER_STATIONS = (0.18, 0.34, 0.54, 0.78, 1.02, 1.24, 1.38)
+
+
+def wing_chord(d):
+    if d <= 4.55:
+        return 1.48 + (1.24 - 1.48) * (d / 4.55)
+    t = (d - 4.55) / (5.50 - 4.55)
+    return 1.24 * (1.0 - 0.62 * smoothstep(t))
+
+
+def wing_point(side, d, u, v):
+    """A point of the wing's section ``d`` metres out on ``side`` (-1 left)."""
+    c = wing_chord(d)
+    un, vn = u * c, v * c
+    dy = -un * math.sin(WING_ALPHA) + vn * math.cos(WING_ALPHA)
+    dz = un * math.cos(WING_ALPHA) + vn * math.sin(WING_ALPHA)
+    x = CABIN_CX + side * d - side * dy * math.sin(WING_DIHEDRAL)
+    y = WING_Y + math.tan(WING_DIHEDRAL) * d + dy * math.cos(WING_DIHEDRAL)
+    return (x, y, WING_LE_Z + dz)
+
+
+def stab_chord(d):
+    if d <= 1.62:
+        return 0.78 - 0.16 * (d / 1.62)
+    t = (d - 1.62) / 0.23
+    return 0.62 * (1.0 - 0.28 * smoothstep(t))
+
+
+def stab_point(side, d, u, v):
+    c = stab_chord(d)
+    return (CABIN_CX + side * d, 0.11 + v * c, 4.20 + u * c)
+
+
+def fin_point(_side, y, u, v):
+    t = max(0.0, min(1.0, (y - 0.08) / 1.40))
+    le = 4.10 + 0.68 * t
+    te = 4.95 + 0.07 * t
+    if y > 1.45:
+        cap_t = (y - 1.45) / 0.05
+        te -= 0.035 * cap_t
+        le += 0.020 * cap_t
+    c = max(te - le, 0.08)
+    return (CABIN_CX + v * c, y, le + u * c)
+
+
+def clip_loop(loop, c, ahead):
+    """The closed section ``loop`` cut at chord share ``c``: the part ahead of
+    it, or the part aft. Every station's cut has the same points."""
+    keep = (lambda q: q[0] <= c) if ahead else (lambda q: q[0] >= c)
+    out = []
+    for i, a in enumerate(loop):
+        b = loop[(i + 1) % len(loop)]
+        if keep(a):
+            out.append(a)
+        if keep(a) != keep(b):
+            t = (c - a[0]) / (b[0] - a[0])
+            out.append((c, a[1] + t * (b[1] - a[1])))
+    return out
+
+
+def section_rings(point, side, stations, loop):
+    return [[point(side, s, u, v) for (u, v) in loop] for s in stations]
+
+
+def hinge_line(point, side, stations, loop, c):
+    """A point on the hinge line at the surface's inner end, mid-depth of the
+    cut, and the line's direction (``+X`` or ``+Y`` leaning)."""
+    cut = [v for (u, v) in clip_loop(loop, c, True) if abs(u - c) < 1e-9]
+    v = sum(cut) / len(cut)
+    a = Vector(point(side, stations[0], c, v))
+    b = Vector(point(side, stations[-1], c, v))
+    axis = (b - a).normalized()
+    if abs(axis.x) >= abs(axis.y) and axis.x < 0.0:
+        axis = -axis
+    if abs(axis.y) > abs(axis.x) and axis.y < 0.0:
+        axis = -axis
+    return a, axis
+
+
+def fin_mats(_k, _i, center):
+    """The fin's and rudder's stripes: gold, then blue toward the top."""
+    if center[1] > 1.38:
+        return 1
+    if center[1] > 1.24:
+        return 2
+    return 0
+
+
+FIN_MATS = lambda: [M("paint_white"), M("paint_blue"), M("paint_gold")]
+
+# Each surface: mesh name, section, side, stations, loop, hinge share.
+SURFACES = {
+    "flap-l": (wing_point, -1.0, FLAP_STATIONS, WING_LOOP, FLAP_HINGE),
+    "flap-r": (wing_point, 1.0, FLAP_STATIONS, WING_LOOP, FLAP_HINGE),
+    "aileron-l": (wing_point, -1.0, AILERON_STATIONS, WING_LOOP, AILERON_HINGE),
+    "aileron-r": (wing_point, 1.0, AILERON_STATIONS, WING_LOOP, AILERON_HINGE),
+    "elevator-l": (stab_point, -1.0, ELEVATOR_STATIONS, STAB_LOOP, ELEVATOR_HINGE),
+    "elevator-r": (stab_point, 1.0, ELEVATOR_STATIONS, STAB_LOOP, ELEVATOR_HINGE),
+    "rudder": (fin_point, 1.0, RUDDER_STATIONS, FIN_LOOP, RUDDER_HINGE),
+}
+
+
+def surface_hinge(name):
+    point, side, stations, loop, c = SURFACES[name]
+    return hinge_line(point, side, stations, loop, c)
+
+
+def build_surface(name):
+    point, side, stations, loop, c = SURFACES[name]
+    pivot, _axis = surface_hinge(name)
+    p = Part(name, origin=tuple(pivot))
+    rings = section_rings(point, side, stations, clip_loop(loop, c, False))
+    if name == "rudder":
+        p.loft("rudder", rings, FIN_MATS(), closed_ring=True, caps=True,
+               smooth=True, face_mats_fn=fin_mats, closed_volume=True)
+    else:
+        p.loft(name.replace("-", "_"), rings, M("paint_white"), closed_ring=True,
+               caps=True, smooth=True, closed_volume=True)
+    return p
+
+
 def build_exterior_wing(p):
     cx = CABIN_CX
-    alpha = math.radians(1.5)
-    dihedral = math.radians(1.73)
-    y_base = 0.36
-    le_z = -0.45
-    loop = naca4_loop(16, 0.02, 0.4, 0.12)
-
-    def chord_at(d):
-        if d <= 4.55:
-            return 1.48 + (1.24 - 1.48) * (d / 4.55)
-        t = (d - 4.55) / (5.50 - 4.55)
-        return 1.24 * (1.0 - 0.62 * smoothstep(t))
-
-    station_list = []
-    for d in (5.50, 5.35, 5.15, 4.90, 4.55, 4.00, 3.20, 2.40, 1.60, 0.90, 0.40, 0.0):
-        station_list.append((-1.0, d))
-    for d in (0.40, 0.90, 1.60, 2.40, 3.20, 4.00, 4.55, 4.90, 5.15, 5.35, 5.50):
-        station_list.append((1.0, d))
-
-    rings = []
-    for side, d in station_list:
-        c = chord_at(d)
-        yb = y_base + math.tan(dihedral) * d
-        ring = []
-        for (u, v) in loop:
-            un = u * c
-            vn = v * c
-            dy = -un * math.sin(alpha) + vn * math.cos(alpha)
-            dz = un * math.cos(alpha) + vn * math.sin(alpha)
-            x = cx + side * d - side * dy * math.sin(dihedral)
-            y = yb + dy * math.cos(dihedral)
-            z = le_z + dz
-            ring.append((x, y, z))
-        rings.append(ring)
-    p.loft("wing", rings, M("paint_white"), closed_ring=True, caps=True,
-           smooth=True, closed_volume=True)
+    y_base = WING_Y
+    le_z = WING_LE_Z
+    dihedral = WING_DIHEDRAL
+    chord_at = wing_chord
+    # Each side: whole at the root and tip, and cut ahead of the flap and
+    # aileron hinges between, where those surfaces fill the rest.
+    ahead = clip_loop(WING_LOOP, FLAP_HINGE, True)
+    for side in (-1.0, 1.0):
+        for label, stations, loop in (
+            ("root", (0.0, 0.40, 0.55), WING_LOOP),
+            ("fixed", (0.55, 0.90, 1.60, 2.40, 2.70, 2.75, 3.20, 4.00, 4.50), ahead),
+            ("tip", (4.50, 4.55, 4.90, 5.15, 5.35, 5.50), WING_LOOP),
+        ):
+            p.loft(f"wing_{label}_{side}", section_rings(wing_point, side, stations, loop),
+                   M("paint_white"), closed_ring=True, caps=True, smooth=True,
+                   closed_volume=True)
 
     # Wing root fairing blending into the roof.
     p.box("wing_root_fairing", (cx, 0.304, 0.22),
@@ -2305,66 +2439,34 @@ def build_exterior_tail(p):
     cx = CABIN_CX
     dihedral = math.radians(0.0)
 
-    # Horizontal stabilizer with symmetrical NACA 0010 sections.
-    stab_loop = naca4_loop(14, 0.0, 0.4, 0.10)
-    stab_rings = []
-    left_ds = (1.85, 1.62, 1.30, 0.90, 0.45, 0.0)
-    right_ds = (0.45, 0.90, 1.30, 1.62, 1.85)
-    for side, d in [(-1.0, d) for d in left_ds] + [(1.0, d) for d in right_ds]:
-        if d <= 1.62:
-            chord = 0.78 - 0.16 * (d / 1.62)
-        else:
-            t = (d - 1.62) / 0.23
-            chord = (0.62) * (1.0 - 0.28 * smoothstep(t))
-        le = 4.20
-        yc = 0.11
-        ring = []
-        for (u, v) in stab_loop:
-            ring.append((cx + side * d, yc + v * chord, le + u * chord))
-        stab_rings.append(ring)
-    p.loft("horizontal_stab", stab_rings, M("paint_white"), closed_ring=True,
-           caps=True, smooth=True, closed_volume=True)
-
-    # Elevator hinge line strips (dark subtle panel gaps) and trim tab.
+    # Horizontal stabilizer with symmetrical NACA 0010 sections: whole by the
+    # tailcone and at the tips, cut ahead of the elevators between.
+    ahead = clip_loop(STAB_LOOP, ELEVATOR_HINGE, True)
     for side in (-1.0, 1.0):
-        for k in range(1):
-            p.box(f"elevator_hinge_{side}_{k}",
-                  (cx + side * 0.90, 0.112, 4.20 + 0.585),
-                  (0.66, 0.003, 0.003), M("bezel_inner"), bevel=0.001)
+        for label, stations, loop in (
+            ("root", (0.0, 0.10), STAB_LOOP),
+            ("fixed", ELEVATOR_STATIONS, ahead),
+            ("tip", (1.60, 1.62, 1.85), STAB_LOOP),
+        ):
+            p.loft(f"horizontal_stab_{label}_{side}",
+                   section_rings(stab_point, side, stations, loop),
+                   M("paint_white"), closed_ring=True, caps=True, smooth=True,
+                   closed_volume=True)
     # Tail nav light.
     p.sphere("tail_nav_light", (cx, 0.116, 5.355), 0.022, M("nav_white"),
              scale=(0.85, 0.85, 1.3), segs=18, rings=10)
 
-    # Vertical fin, swept leading/trailing edges.
-    fin_loop = naca4_loop(14, 0.0, 0.4, 0.10)
-    ys = [0.08, 0.18, 0.34, 0.54, 0.78, 1.02, 1.24, 1.38, 1.47, 1.50]
-    fin_rings = []
-    for y in ys:
-        t = max(0.0, min(1.0, (y - 0.08) / 1.40))
-        le = 4.10 + 0.68 * t
-        te = 4.95 + 0.07 * t
-        if y > 1.45:
-            # rounded fin top cap
-            cap_t = (y - 1.45) / 0.05
-            te -= 0.035 * cap_t
-            le += 0.020 * cap_t
-        chord = max(te - le, 0.08)
-        ring = []
-        for (u, v) in fin_loop:
-            ring.append((cx + v * chord, y, le + u * chord))
-        fin_rings.append(ring)
-
-    def fin_mats(k, i, center):
-        if k >= len(fin_rings) - 3:
-            return 1
-        if k == len(fin_rings) - 4:
-            return 2
-        return 0
-
-    p.loft("vertical_fin", fin_rings, [M("paint_white"), M("paint_blue"),
-                                       M("paint_gold")],
-           closed_ring=True, caps=True, smooth=True, face_mats_fn=fin_mats,
-           closed_volume=True)
+    # Vertical fin, swept leading/trailing edges: cut ahead of the rudder
+    # over its height, whole below and above it.
+    ahead = clip_loop(FIN_LOOP, RUDDER_HINGE, True)
+    for label, stations, loop in (
+        ("base", (0.08, 0.18), FIN_LOOP),
+        ("fixed", RUDDER_STATIONS, ahead),
+        ("top", (1.38, 1.47, 1.50), FIN_LOOP),
+    ):
+        p.loft(f"vertical_fin_{label}", section_rings(fin_point, 1.0, stations, loop),
+               FIN_MATS(), closed_ring=True, caps=True, smooth=True,
+               face_mats_fn=fin_mats, closed_volume=True)
 
     # Dorsal fin fillet blending the tailcone into the fin leading edge.
     def tail_top(z):
@@ -2392,9 +2494,6 @@ def build_exterior_tail(p):
     extrude_yz_profile(p, "dorsal_fin", prof, cx, 0.033, M("paint_white"),
                        bevel=0.008)
 
-    # Rudder hinge gap line and balance horn detail.
-    p.box("rudder_hinge_top", (cx, 1.33, 4.98), (0.010, 0.14, 0.003),
-          M("bezel_inner"), bevel=0.001)
     # Tail tie-down ring / static wick style detail on tailcone end.
     p.ring("tail_tie_ring", (cx, -0.02, 5.28), (0, 0, 1),
            0.010, 0.018, 0.0, 0.018, M("steel"), sides=20, chamfer=0.0015)
@@ -2606,6 +2705,10 @@ MANIFEST_PARTS = [
     ("needle_hdg", "needle-hdg", [0.0, GAUGE_ROW_BOTTOM, HDG_Z]),
     ("att_ball", "att-ball", [-0.095, GAUGE_ROW_BOTTOM - 0.02225, BALL_Z]),
     ("turn_plane", "turn-plane", [-0.095, GAUGE_ROW_BOTTOM, TURN_PLANE_Z]),
+] + [
+    # The control surfaces turn about their hinge lines (`axis`).
+    (name.replace("-", "_"), name, list(surface_hinge(name)[0]), list(surface_hinge(name)[1]))
+    for name in SURFACES
 ]
 
 PART_BUILDERS = [
@@ -2627,7 +2730,7 @@ PART_BUILDERS = [
     ("needle-hdg", build_heading_card),
     ("att-ball", build_att_ball),
     ("turn-plane", build_turn_plane),
-]
+] + [(name, (lambda n=name: build_surface(n))) for name in SURFACES]
 
 
 def read_cheetmesh_header(path):
@@ -2715,6 +2818,17 @@ def verify_bounds(part_name, bounds):
         assert maxx > 0.019 and minx < -0.019, (part_name, bounds)
         assert maxy > 0.016 and miny < -0.014, (part_name, bounds)
         assert maxz - minz < 0.006 and minz < -0.001 and maxz > 0.001
+    elif part_name in ("flap_l", "flap_r", "aileron_l", "aileron_r"):
+        # Around a hinge on the wing: about two metres along it, a third of a
+        # metre of chord aft of it.
+        assert 1.4 < maxx - minx < 2.4, (part_name, bounds)
+        assert minz > -0.2 and 0.25 < maxz < 0.5, (part_name, bounds)
+    elif part_name in ("elevator_l", "elevator_r"):
+        assert 1.4 < maxx - minx < 1.6, (part_name, bounds)
+        assert minz > -0.2 and 0.15 < maxz < 0.3, (part_name, bounds)
+    elif part_name == "rudder":
+        assert 1.1 < maxy - miny < 1.3, (part_name, bounds)
+        assert maxx - minx < 0.1, (part_name, bounds)
     else:
         raise AssertionError(part_name)
 
@@ -2734,14 +2848,16 @@ def main():
         export_part(part, ASSET_DIR)
 
     manifest = {}
-    for key, mesh_name, pivot in MANIFEST_PARTS:
+    for key, mesh_name, pivot, *axis in MANIFEST_PARTS:
         manifest[key] = {"mesh": mesh_name, "pivot": [round(float(v), 6) for v in pivot]}
+        if axis:
+            manifest[key]["axis"] = [round(float(v), 6) for v in axis[0]]
     manifest_path = ASSET_DIR / "aircraft.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"[manifest] wrote {manifest_path}")
 
     print("[verify] CHEETMSH header bounds (engine-space X right, Y up, Z aft):")
-    for key, mesh_name, pivot in MANIFEST_PARTS:
+    for key, mesh_name, pivot, *_ in MANIFEST_PARTS:
         path = ASSET_DIR / f"{mesh_name}.cheetmesh"
         info = read_cheetmesh_header(path)
         verify_bounds(key, info["bounds"])

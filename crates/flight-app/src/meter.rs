@@ -12,7 +12,12 @@ pub struct Meter {
 
 impl Default for Meter {
     fn default() -> Self {
-        Self { since: Instant::now(), frames: 0, cpu: Duration::ZERO, worst: Duration::ZERO }
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            cpu: Duration::ZERO,
+            worst: Duration::ZERO,
+        }
     }
 }
 
@@ -35,11 +40,19 @@ impl Meter {
             ms(self.worst),
             stats.draw_calls,
             stats.triangles / 1000,
-            if eye_tracked { "foveated at gaze" } else { "full res" },
+            if eye_tracked {
+                "foveated at gaze"
+            } else {
+                "full res"
+            },
         );
         if let Some(timing) = &renderer.timing {
             let spans = timing.millis();
-            let span = |group: usize| spans.get(group * 2..group * 2 + 2).map_or(0.0, |s| (s[1] - s[0]).max(0.0));
+            let span = |group: usize| {
+                spans
+                    .get(group * 2..group * 2 + 2)
+                    .map_or(0.0, |s| (s[1] - s[0]).max(0.0))
+            };
             let mut passes: Vec<_> = (0..timing::GROUPS.len())
                 .filter(|&group| group != timing::FRAME)
                 .map(|group| (timing::GROUPS[group], span(group)))
@@ -47,7 +60,12 @@ impl Meter {
                 .collect();
             passes.sort_by(|a, b| b.1.total_cmp(&a.1));
             line += &format!(" · GPU {:.1} ms: ", span(timing::FRAME));
-            line += &passes.iter().take(4).map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join(", ");
+            line += &passes
+                .iter()
+                .take(4)
+                .map(|(name, ms)| format!("{name} {ms:.1}"))
+                .collect::<Vec<_>>()
+                .join(", ");
         }
         eprintln!("{line}");
         *self = Self::default();

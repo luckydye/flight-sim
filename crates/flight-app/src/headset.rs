@@ -24,14 +24,25 @@ impl App {
         let xr = cheet_xr::Session::new(cheet_xr::Gpu::new("flight-sim")?)?;
         let controllers = cheet_xr::Controllers::new(xr.instance(), &xr.session)?;
         let [width, height] = xr.size();
-        let mut renderer =
-            Renderer::new(xr.device().clone(), xr.queue().clone(), xr.format(), width, height)?;
+        let mut renderer = Renderer::new(
+            xr.device().clone(),
+            xr.queue().clone(),
+            xr.format(),
+            width,
+            height,
+        )?;
         cheet_xr::gloves::upload(&mut renderer)?;
         // Depth first, so the shading runs once per pixel of the dense
         // cockpit: the world pass takes about half the time.
         renderer.set_depth_prepass(true);
-        let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        Ok(Opened { window, renderer, models, display: Display::Headset(Headset { controllers, xr }) })
+        let models =
+            AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        Ok(Opened {
+            window,
+            renderer,
+            models,
+            display: Display::Headset(Headset { controllers, xr }),
+        })
     }
 
     /// `--bench-xr`'s renderer, on two offscreen eye layers.
@@ -40,15 +51,23 @@ impl App {
         let (eyes, format) = bench::targets(&device);
         let [width, height] = bench::SIZE;
         let mut renderer = Renderer::new(device, queue, format, width, height)?;
-        let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        Ok(Opened { window, renderer, models, display: Display::Bench { eyes } })
+        let models =
+            AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        Ok(Opened {
+            window,
+            renderer,
+            models,
+            display: Display::Bench { eyes },
+        })
     }
 
     /// One frame to the headset: waits for the compositor, steps the sim to
     /// then, and draws both eyes from the seat the head was recentred in.
     pub(super) fn draw_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let opened = self.window.as_mut().ok_or("No headset to draw in")?;
-        let Display::Headset(Headset { xr, controllers }) = &mut opened.display else { return Ok(()) };
+        let Display::Headset(Headset { xr, controllers }) = &mut opened.display else {
+            return Ok(());
+        };
         match xr.poll()? {
             cheet_xr::Status::Exit => {
                 event_loop.exit();
@@ -64,7 +83,9 @@ impl App {
             self.seat = None;
         }
         self.xr_focused = focused;
-        let Some(time) = xr.wait()? else { return Ok(()) };
+        let Some(time) = xr.wait()? else {
+            return Ok(());
+        };
         // Host work only: the compositor's wait above is not CPU cost.
         let frame_start = Instant::now();
         let input = controllers.read(&xr.session)?;
@@ -82,7 +103,11 @@ impl App {
         // which `update_controls` reads with the keyboard.
         self.pedals = input.trigger;
         let wheel = input.sticks[1][1];
-        self.trim_wheel = if wheel.abs() > STICK_DEADZONE { wheel } else { 0.0 };
+        self.trim_wheel = if wheel.abs() > STICK_DEADZONE {
+            wheel
+        } else {
+            0.0
+        };
 
         // Hands work the controls in the cockpit frame (the seat's), before
         // the controls spring and feed the flight model this frame.
@@ -91,18 +116,53 @@ impl App {
             throttle: &mut self.throttle,
             mixture: &mut self.mixture,
             flaps: &mut self.flaps,
+            trim: &mut self.trim,
+            master: &mut self.sim.controls.master_switch,
+            magnetos: &mut self.sim.controls.magnetos,
         };
-        match self.seat.filter(|_| self.in_cockpit) {
+        let feedback = match self.seat.filter(|_| self.in_cockpit) {
             Some(seat) => {
                 let local = controllers.poses(&xr.session, &xr.stage, time, seat)?;
-                if self.cockpit_hands.update(local, input.squeeze, controls) {
-                    self.audio.trigger_flap_detent();
-                }
+                self.cockpit_hands.update(local, input.squeeze, controls)
             }
-            None => self.cockpit_hands.release_all(controls),
+            None => {
+                self.cockpit_hands.release_all(controls);
+                hands::Feedback::default()
+            }
+        };
+        for hand in 0..2 {
+            if feedback.ticked[hand] {
+                controllers.pulse(&xr.session, hand, 0.8, 0.02)?;
+            } else if feedback.took[hand] {
+                controllers.pulse(&xr.session, hand, 0.35, 0.03)?;
+            }
+        }
+        if feedback.detent {
+            self.audio.trigger_flap_detent();
+        }
+        if feedback.click {
+            self.sim.controls.ignition =
+                self.sim.controls.magnetos != flight_core::MagnetoSwitch::Off;
+            self.audio.trigger_switch_click();
+            self.set_title();
         }
 
         self.update();
+        // The switches the cockpit model has no moving parts for, and the
+        // rings round what the hands can take, turned with the aircraft.
+        if self.in_cockpit {
+            let mut local = Vec::new();
+            let controls = &self.sim.controls;
+            self.cockpit_hands
+                .draw(controls.master_switch, controls.magnetos, &mut local);
+            let rotation = self.sim.state.orientation;
+            self.dynamic_verts
+                .extend(local.into_iter().map(|v| cheet_renderer::Vertex {
+                    position: (rotation * Vec3::from_array(v.position)).to_array(),
+                    normal: (rotation * Vec3::from_array(v.normal)).to_array(),
+                    ..v
+                }));
+        }
         let light = self.dome_light();
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);
         // The floating origin is the pilot's eye: in the cockpit the seat
@@ -113,7 +173,9 @@ impl App {
             Mat4::from_translation(self.walk_offset) * Mat4::from_rotation_y(self.head_yaw) * seat
         };
         let opened = self.window.as_mut().ok_or("No headset to draw in")?;
-        let Display::Headset(Headset { xr, controllers }) = &mut opened.display else { return Ok(()) };
+        let Display::Headset(Headset { xr, controllers }) = &mut opened.display else {
+            return Ok(());
+        };
         let hands = controllers.poses(&xr.session, &xr.stage, time, placement)?;
         cheet_xr::gloves::append(&hands, &mut self.instances);
         let gaze = controllers.gaze(&xr.session, &xr.stage, time, placement)?;
@@ -145,7 +207,11 @@ impl App {
         }
         self.foveated = foveated;
         let stats = match gaze {
-            Some(gaze) => opened.renderer.render_foveated_views(&eyes, Some(gaze.to_array()), &frame)?,
+            Some(gaze) => {
+                opened
+                    .renderer
+                    .render_foveated_views(&eyes, Some(gaze.to_array()), &frame)?
+            }
             None => opened.renderer.render_views(&eyes, &frame)?,
         };
         let cpu = frame_start.elapsed();
@@ -186,7 +252,9 @@ impl App {
                 let light = self.dome_light();
                 let aircraft = Mat4::from_quat(self.sim.state.orientation);
                 let opened = self.window.as_mut().ok_or("No bench renderer")?;
-                let Display::Bench { eyes } = &opened.display else { return Ok(()) };
+                let Display::Bench { eyes } = &opened.display else {
+                    return Ok(());
+                };
                 let targets: [wgpu::TextureView; 2] = std::array::from_fn(|layer| {
                     eyes.create_view(&wgpu::TextureViewDescriptor {
                         dimension: Some(wgpu::TextureViewDimension::D2),
@@ -212,7 +280,9 @@ impl App {
                     ..Default::default()
                 };
                 if foveated {
-                    opened.renderer.render_foveated_views(&cameras, None, &frame_data)?;
+                    opened
+                        .renderer
+                        .render_foveated_views(&cameras, None, &frame_data)?;
                 } else {
                     opened.renderer.render_views(&cameras, &frame_data)?;
                 }
@@ -230,6 +300,154 @@ impl App {
         event_loop.exit();
         Ok(())
     }
+}
+
+impl App {
+    /// `--shot <file>`: the aircraft from outside, behind and left of it, at
+    /// rest and then with full right roll, full back pressure, full right
+    /// rudder and the flaps at 20°, saved as `<file>-rest.bmp` and
+    /// `<file>-deflected.bmp`. Exits when done.
+    pub(super) fn run_shot(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        path: &str,
+    ) -> Result<(), String> {
+        self.shot = None;
+        self.in_cockpit = true;
+        for (name, deflected) in [("rest", false), ("deflected", true)] {
+            if deflected {
+                self.flaps.set(2);
+            }
+            // Long enough for the controls' springs and the flap motor.
+            for _ in 0..240 {
+                if deflected {
+                    self.yoke_roll = 1.0;
+                    self.yoke_pitch = 1.0;
+                    self.rudder = 1.0;
+                }
+                self.update();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let aircraft = Mat4::from_quat(self.sim.state.orientation);
+            // The whole aircraft from behind and left, and the tail from
+            // behind it, in the aircraft's frame.
+            let views = [
+                (
+                    "wide",
+                    Vec3::new(-7.5, 3.2, 10.5),
+                    Vec3::new(0.6, 0.0, 1.8),
+                    0.62,
+                ),
+                (
+                    "tail",
+                    Vec3::new(-1.2, 1.6, 9.0),
+                    Vec3::new(0.23, 0.5, 4.8),
+                    0.38,
+                ),
+            ];
+            for (view, eye, target, half) in views {
+                let eye = aircraft.transform_point3(eye);
+                let target = aircraft.transform_point3(target);
+                let to_world = Mat4::look_at_rh(eye, target, Vec3::Y).inverse();
+                let fov = cheet_xr::xr::Fovf {
+                    angle_left: -half,
+                    angle_right: half,
+                    angle_up: half,
+                    angle_down: -half,
+                };
+                let light = self.dome_light();
+                let opened = self.window.as_mut().ok_or("No shot renderer")?;
+                let Display::Bench { eyes } = &opened.display else {
+                    return Ok(());
+                };
+                let target_view = eyes.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: 0,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                opened.renderer.set_local_lights(&[light])?;
+                let frame = Frame {
+                    instances: &self.instances,
+                    options: self.options,
+                    dynamic: &self.dynamic_verts,
+                    ..Default::default()
+                };
+                let camera = cheet_xr::eye_camera(to_world, fov, 0.1, XR_FAR);
+                // A few frames, for the history the reflections and exposure use.
+                for _ in 0..8 {
+                    opened
+                        .renderer
+                        .render_views(&[(&target_view, camera)], &frame)?;
+                }
+                let [width, height] = bench::SIZE;
+                let row = (width * 4).div_ceil(256) * 256;
+                let device = opened.renderer.device().clone();
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("shot"),
+                    size: (row * height) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_buffer(
+                    eyes.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: None,
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                opened.renderer.queue().submit([encoder.finish()]);
+                buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| e.to_string())?;
+                let pixels = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| e.to_string())?
+                    .to_vec();
+                let file = format!("{path}-{view}-{name}.bmp");
+                std::fs::write(&file, bmp(&pixels, width, height, row))
+                    .map_err(|e| format!("{file}: {e}"))?;
+                eprintln!("Shot: {file}");
+            }
+        }
+        event_loop.exit();
+        Ok(())
+    }
+}
+
+/// A 24-bit BMP from RGBA rows `row` bytes apart, top row first.
+fn bmp(rgba: &[u8], width: u32, height: u32, row: u32) -> Vec<u8> {
+    let stride = (width * 3).div_ceil(4) * 4;
+    let size = 54 + stride * height;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend(b"BM");
+    for v in [size, 0, 54, 40, width, height] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(1u16.to_le_bytes());
+    out.extend(24u16.to_le_bytes());
+    out.extend([0u8; 24]);
+    for y in (0..height).rev() {
+        let line = &rgba[(y * row) as usize..][..(width * 4) as usize];
+        let start = out.len();
+        for px in line.chunks(4) {
+            out.extend([px[2], px[1], px[0]]);
+        }
+        out.resize(start + stride as usize, 0);
+    }
+    out
 }
 
 /// The play-area transform that puts `head` (a head pose in the play area)

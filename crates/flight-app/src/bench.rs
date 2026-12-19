@@ -40,12 +40,16 @@ pub fn targets(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureFormat) {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench eyes"),
-        size: wgpu::Extent3d { width: SIZE[0], height: SIZE[1], depth_or_array_layers: 2 },
+        size: wgpu::Extent3d {
+            width: SIZE[0],
+            height: SIZE[1],
+            depth_or_array_layers: 2,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     (texture, format)
@@ -62,11 +66,15 @@ impl Samples {
     /// Records the frame the GPU just finished, if its timings came back.
     pub fn record(&mut self, renderer: &Renderer, wall_ms: f32) {
         self.frame.push(wall_ms);
-        let Some(timing) = &renderer.timing else { return };
+        let Some(timing) = &renderer.timing else {
+            return;
+        };
         let spans = timing.millis();
         self.groups.resize(timing::GROUPS.len(), Vec::new());
         for (group, samples) in self.groups.iter_mut().enumerate() {
-            let span = spans.get(group * 2..group * 2 + 2).map_or(0.0, |s| (s[1] - s[0]).max(0.0));
+            let span = spans
+                .get(group * 2..group * 2 + 2)
+                .map_or(0.0, |s| (s[1] - s[0]).max(0.0));
             samples.push(span);
         }
     }

@@ -41,6 +41,12 @@ At rest, needles and pointers face local `+Y` (straight up) with their spindle a
 | `needle_hdg` | Heading card/indicator pivot. Rotates about local `+Z` counter-clockwise by the heading-card angle (the card's markings should be laid out clockwise with heading, matching the greybox, plus vibration). |
 | `att_ball` | Slip/skid ball. Slides along local `X` by `slip_ball * 0.009 m` (positive is right). |
 | `turn_plane` | Turn-coordinator miniature aircraft pivot. Rotates about local `Z` by `-bank` (clockwise for a right bank, plus vibration). |
+| `flap_l`, `flap_r` | Wing flaps. Pivot on the hinge line; rotate about the manifest's `axis` (pointing right) by the flaps' angle (`0..30°`, as the flap motor moves them), trailing edge down. |
+| `aileron_l`, `aileron_r` | Ailerons. Pivot and `axis` (pointing right) on the hinge line; roll right lowers the left one (up to 15°) and raises the right one (up to 20°). |
+| `elevator_l`, `elevator_r` | Elevator halves. Pivot and `axis` (pointing right) on the hinge line; pulling back or trimming nose up raises them (up to 28°), pushing lowers them (up to 23°). |
+| `rudder` | Rudder. Pivot and `axis` (pointing up) on the hinge line; the right pedal swings the trailing edge right (up to 16°). |
+
+A part with an `axis` turns about that hinge line through its `pivot`; a positive turn moves a horizontal surface's trailing edge down and the rudder's right. `tools/build_cessna172.py` cuts these surfaces out of the wing, tailplane and fin at their hinges and writes their pivots and axes.
 
 The final instance transform is `orientation * local_transform`, where
 `orientation` is the aircraft's current world rotation.

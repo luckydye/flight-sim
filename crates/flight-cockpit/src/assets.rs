@@ -23,6 +23,9 @@ pub struct PartSpec {
     /// Pivot in cockpit-local meters (pilot eye origin, Y up, nose `-Z`).
     #[serde(default)]
     pub pivot: [f32; 3],
+    /// The hinge line a control surface turns about, through `pivot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f32; 3]>,
 }
 
 /// Declarative listing of the parts that make up the Cessna 172 cockpit.
@@ -46,6 +49,14 @@ pub struct AircraftManifest {
     pub needle_hdg: Option<PartSpec>,
     pub att_ball: Option<PartSpec>,
     pub turn_plane: Option<PartSpec>,
+    /// Control surfaces on the exterior, each turning about its `axis`.
+    pub flap_l: Option<PartSpec>,
+    pub flap_r: Option<PartSpec>,
+    pub aileron_l: Option<PartSpec>,
+    pub aileron_r: Option<PartSpec>,
+    pub elevator_l: Option<PartSpec>,
+    pub elevator_r: Option<PartSpec>,
+    pub rudder: Option<PartSpec>,
 }
 
 /// Yoke column travel per unit of pitch input, matching the greybox.
@@ -56,6 +67,13 @@ const YOKE_ROLL_ANGLE: f32 = 1.15;
 const FLAP_DETENT_ANGLE: f32 = 0.24;
 /// Slip-ball lateral travel in meters at full deflection.
 const SLIP_BALL_TRAVEL: f32 = 0.009;
+/// Control surface travel at full deflection, in radians (C172S: ailerons
+/// 20° up and 15° down, elevator 28° up and 23° down, rudder 16° each way).
+const AILERON_UP: f32 = 20.0 * std::f32::consts::PI / 180.0;
+const AILERON_DOWN: f32 = 15.0 * std::f32::consts::PI / 180.0;
+const ELEVATOR_UP: f32 = 28.0 * std::f32::consts::PI / 180.0;
+const ELEVATOR_DOWN: f32 = 23.0 * std::f32::consts::PI / 180.0;
+const RUDDER_ANGLE: f32 = 16.0 * std::f32::consts::PI / 180.0;
 
 static NEXT_MESH_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -79,12 +97,22 @@ enum PartKind {
     NeedleHdg,
     AttBall,
     TurnPlane,
+    FlapL,
+    FlapR,
+    AileronL,
+    AileronR,
+    ElevatorL,
+    ElevatorR,
+    Rudder,
 }
 
 struct LoadedPart {
     kind: PartKind,
     mesh_id: u32,
     pivot: Vec3,
+    /// A control surface's hinge line: a positive turn about it moves the
+    /// trailing edge down (or right, for the rudder).
+    axis: Vec3,
 }
 
 /// The part meshes loaded from an asset directory and registered with a renderer.
@@ -126,6 +154,13 @@ impl AircraftModelSet {
             (PartKind::NeedleHdg, &manifest.needle_hdg),
             (PartKind::AttBall, &manifest.att_ball),
             (PartKind::TurnPlane, &manifest.turn_plane),
+            (PartKind::FlapL, &manifest.flap_l),
+            (PartKind::FlapR, &manifest.flap_r),
+            (PartKind::AileronL, &manifest.aileron_l),
+            (PartKind::AileronR, &manifest.aileron_r),
+            (PartKind::ElevatorL, &manifest.elevator_l),
+            (PartKind::ElevatorR, &manifest.elevator_r),
+            (PartKind::Rudder, &manifest.rudder),
         ];
 
         let mut assets = Assets::new(dir);
@@ -147,6 +182,7 @@ impl AircraftModelSet {
                 kind,
                 mesh_id,
                 pivot: Vec3::from_array(spec.pivot),
+                axis: spec.axis.map_or(Vec3::X, |a| Vec3::from_array(a).normalize_or(Vec3::X)),
             });
         }
         Ok(Self { parts })
@@ -159,11 +195,14 @@ impl AircraftModelSet {
 
     /// Appends one live `AssetInstance` per loaded part, oriented by the
     /// aircraft's world orientation and posed from the current controls and
-    /// instrument readings.
+    /// instrument readings. `flap_deg` is where the flaps stand, which the
+    /// flap motor moves toward the lever's detent.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_instances(
         &self,
         orientation: Quat,
         controls: &ControlInput,
+        flap_deg: f32,
         instruments: &Instruments,
         elapsed_s: f32,
         rpm: f32,
@@ -185,6 +224,16 @@ impl AircraftModelSet {
         let flap_angle = controls.flaps.min(3) as f32 * FLAP_DETENT_ANGLE;
         let trim_angle = controls.trim.clamp(-1.0, 1.0) * std::f32::consts::TAU * 2.0;
         let slip = readouts.slip_ball;
+        // Surfaces: trailing edge down (right, for the rudder) is positive.
+        // Roll right raises the right aileron and lowers the left; pulling
+        // back, or trimming nose up, raises the elevator.
+        let aileron = |r: f32| if r > 0.0 { r * AILERON_DOWN } else { r * AILERON_UP };
+        let elevator_input = -(pitch + controls.trim.clamp(-1.0, 1.0) * 0.5).clamp(-1.0, 1.0);
+        let elevator = if elevator_input > 0.0 { elevator_input * ELEVATOR_DOWN } else { elevator_input * ELEVATOR_UP };
+        let flap_surface = flap_deg.clamp(0.0, 30.0).to_radians();
+        let hinged = |part: &LoadedPart, angle: f32| {
+            Mat4::from_translation(part.pivot) * Mat4::from_axis_angle(part.axis, angle)
+        };
 
         let orientation_matrix = Mat4::from_quat(orientation);
         for part in &self.parts {
@@ -241,6 +290,11 @@ impl AircraftModelSet {
                 PartKind::AttBall => Mat4::from_translation(
                     part.pivot + Vec3::new(slip * SLIP_BALL_TRAVEL, 0.0, 0.0),
                 ),
+                PartKind::FlapL | PartKind::FlapR => hinged(part, flap_surface),
+                PartKind::AileronL => hinged(part, aileron(roll)),
+                PartKind::AileronR => hinged(part, aileron(-roll)),
+                PartKind::ElevatorL | PartKind::ElevatorR => hinged(part, elevator),
+                PartKind::Rudder => hinged(part, yaw * RUDDER_ANGLE),
                 PartKind::TurnPlane => {
                     let bank = readouts.turn_bank_angle + turnv * 0.5;
                     Mat4::from_translation(part.pivot)

@@ -86,7 +86,10 @@ const STICK_DEADZONE: f32 = 0.12;
 
 /// Where frames go.
 enum Display {
-    Desktop { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
+    Desktop {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
     #[cfg(xr)]
     Headset(headset::Headset),
     /// `--bench-xr`: two offscreen eye layers.
@@ -110,6 +113,8 @@ struct App {
     xr: bool,
     /// Benchmark the headset's frame offscreen, then exit.
     bench: bool,
+    /// `--shot <file>`: picture the aircraft from outside, then exit.
+    shot: Option<String>,
     /// The play area's transform to the pilot's eye (heading levelled), set
     /// from the head pose when recentring. `None` recentres on the next frame.
     seat: Option<Mat4>,
@@ -170,12 +175,22 @@ impl App {
         let mut grade = Grade::default();
         grade.curves[0].factor = 0.0;
         grade.curves[1].factor = 0.0;
-        grade.saturation = SaturationBlend { factor: 0.0, ..Default::default() };
-        grade.lift_gamma_gain = LiftGammaGain { factor: 0.0, ..Default::default() };
+        grade.saturation = SaturationBlend {
+            factor: 0.0,
+            ..Default::default()
+        };
+        grade.lift_gamma_gain = LiftGammaGain {
+            factor: 0.0,
+            ..Default::default()
+        };
         grade.grain = 0.0;
 
         let mut composite = Composite::default();
-        composite.mist = Mist { start: 50.0, depth: 500.0, screen: 0.0 };
+        composite.mist = Mist {
+            start: 50.0,
+            depth: 500.0,
+            screen: 0.0,
+        };
         composite.specular = 0.08;
         composite.light.factor = 0.0;
         composite.light_saturation = 0.0;
@@ -185,14 +200,26 @@ impl App {
             ambient: [1.0, 1.0, 1.0],
             background: [0.35, 0.58, 0.88],
             sky: Some(Sky::default()),
-            fog: Fog { density: 0.0, ..Default::default() },
+            fog: Fog {
+                density: 0.0,
+                ..Default::default()
+            },
             composite,
             bloom: false,
             exposure: 0.4,
-            adaptation: Adaptation { strength: 0.0, ..Default::default() },
+            adaptation: Adaptation {
+                strength: 0.0,
+                ..Default::default()
+            },
             grade,
-            vignette: Vignette { factor: 0.0, ..Default::default() },
-            lens_distortion: LensDistortion { distortion: 0.0, dispersion: 0.0 },
+            vignette: Vignette {
+                factor: 0.0,
+                ..Default::default()
+            },
+            lens_distortion: LensDistortion {
+                distortion: 0.0,
+                dispersion: 0.0,
+            },
             chromatic_aberration: 0.0,
             view_gamma: 1.0,
             shadow_bias: 0.004,
@@ -201,12 +228,17 @@ impl App {
             ..Default::default()
         };
         let cold = std::env::args().any(|a| a == "--cold");
-        let sim = if cold { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
+        let sim = if cold {
+            FlightSim::new_cold_and_dark()
+        } else {
+            FlightSim::new_on_runway()
+        };
         let initial_mixture = sim.controls.mixture;
         Self {
             sim,
             xr: std::env::args().any(|a| a == "--xr"),
             bench: std::env::args().any(|a| a == "--bench-xr"),
+            shot: std::env::args().skip_while(|a| a != "--shot").nth(1),
             seat: None,
             recenter_held: false,
             xr_focused: false,
@@ -257,28 +289,38 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
-        let size = if self.xr { LogicalSize::new(960, 120) } else { LogicalSize::new(1440, 810) };
+        let size = if self.xr {
+            LogicalSize::new(960, 120)
+        } else {
+            LogicalSize::new(1440, 810)
+        };
         let attributes = Window::default_attributes()
             .with_title("Cessna 172 · flight-sim")
             .with_inner_size(size);
-        let attributes = attributes.with_visible(!self.bench);
-        let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+        let attributes = attributes.with_visible(!self.bench && self.shot.is_none());
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|e| e.to_string())?,
+        );
         #[cfg(xr)]
-        if self.bench {
+        if self.bench || self.shot.is_some() {
             return Self::open_bench(window);
         }
         #[cfg(xr)]
         if self.xr {
             return Self::open_headset(window);
         }
-        if self.xr || self.bench {
+        if self.xr || self.bench || self.shot.is_some() {
             return Err("This build has no OpenXR (not on Apple platforms or the web)".into());
         }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| e.to_string())?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
@@ -295,7 +337,12 @@ impl App {
             .get_capabilities(&adapter)
             .formats
             .into_iter()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
             .ok_or("The window's surface has no non-sRGB 8-bit format")?;
         let size = window.inner_size().to_logical::<u32>(window.scale_factor());
         let config = wgpu::SurfaceConfiguration {
@@ -311,19 +358,31 @@ impl App {
         };
         let mut renderer = Renderer::new(device, queue, format, config.width, config.height)?;
         surface.configure(renderer.device(), &config);
-        let models = AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        Ok(Opened { window, renderer, models, display: Display::Desktop { surface, config } })
+        let models =
+            AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        Ok(Opened {
+            window,
+            renderer,
+            models,
+            display: Display::Desktop { surface, config },
+        })
     }
 
     fn capture(&mut self, captured: bool) -> Result<(), String> {
-        let window = &self.window.as_ref().ok_or("No window to capture the mouse in")?.window;
+        let window = &self
+            .window
+            .as_ref()
+            .ok_or("No window to capture the mouse in")?
+            .window;
         if captured {
             window
                 .set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
                 .map_err(|e| format!("The mouse cannot be captured: {e}"))?;
         } else {
-            window.set_cursor_grab(CursorGrabMode::None).map_err(|e| e.to_string())?;
+            window
+                .set_cursor_grab(CursorGrabMode::None)
+                .map_err(|e| e.to_string())?;
         }
         window.set_cursor_visible(!captured);
         self.captured = captured;
@@ -375,10 +434,19 @@ impl App {
             return;
         }
 
-        let pitch = axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]);
-        let roll = axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]);
+        let pitch = axis(
+            &[KeyCode::KeyW, KeyCode::ArrowUp],
+            &[KeyCode::KeyS, KeyCode::ArrowDown],
+        );
+        let roll = axis(
+            &[KeyCode::KeyA, KeyCode::ArrowLeft],
+            &[KeyCode::KeyD, KeyCode::ArrowRight],
+        );
         let yaw = axis(&[KeyCode::KeyQ], &[KeyCode::KeyE]);
-        let throttle = axis(&[KeyCode::KeyF, KeyCode::Minus], &[KeyCode::KeyR, KeyCode::Equal]);
+        let throttle = axis(
+            &[KeyCode::KeyF, KeyCode::Minus],
+            &[KeyCode::KeyR, KeyCode::Equal],
+        );
         let trim_input = axis(&[KeyCode::KeyT], &[KeyCode::KeyG]);
         let mixture_input = axis(&[KeyCode::KeyN], &[KeyCode::KeyM]);
 
@@ -409,7 +477,11 @@ impl App {
         // The triggers are the pedals: each pushes its own side's rudder, and
         // pressing both together is the toe brakes. B brakes fully.
         let [left, right] = self.pedals;
-        let brake = if down(&[KeyCode::KeyB]) { 1.0 } else { left.min(right) };
+        let brake = if down(&[KeyCode::KeyB]) {
+            1.0
+        } else {
+            left.min(right)
+        };
         self.brakes.set_desktop(brake);
         self.brakes.update(dt);
         self.flaps.update(dt);
@@ -427,7 +499,11 @@ impl App {
             self.stick_rudder = false;
         }
         // The right stick's y winds the trim: forward is nose down, as T is.
-        let trim_input = if self.trim_wheel != 0.0 { -self.trim_wheel } else { trim_input };
+        let trim_input = if self.trim_wheel != 0.0 {
+            -self.trim_wheel
+        } else {
+            trim_input
+        };
         if trim_input != 0.0 {
             self.trim = (self.trim + trim_input * TRIM_RATE * dt).clamp(-1.0, 1.0);
         }
@@ -472,20 +548,31 @@ impl App {
             &mut self.cockpit_verts,
         );
         let rotation = state.orientation;
-        self.dynamic_verts.extend(self.cockpit_verts.iter().map(|vertex| Vertex {
-            position: (rotation * Vec3::from_array(vertex.position)).to_array(),
-            normal: (rotation * Vec3::from_array(vertex.normal)).to_array(),
-            color: vertex.color,
-            material: vertex.material,
-        }));
+        self.dynamic_verts
+            .extend(self.cockpit_verts.iter().map(|vertex| Vertex {
+                position: (rotation * Vec3::from_array(vertex.position)).to_array(),
+                normal: (rotation * Vec3::from_array(vertex.normal)).to_array(),
+                color: vertex.color,
+                material: vertex.material,
+            }));
     }
 
     fn set_title(&self) {
-        let Some(opened) = self.window.as_ref() else { return };
+        let Some(opened) = self.window.as_ref() else {
+            return;
+        };
         let instruments = &self.sim.instruments;
         let controls = &self.sim.controls;
-        let ground = if self.sim.state.on_ground { "GND" } else { "AIR" };
-        let rec = if self.recorder.is_recording() { " · REC" } else { "" };
+        let ground = if self.sim.state.on_ground {
+            "GND"
+        } else {
+            "AIR"
+        };
+        let rec = if self.recorder.is_recording() {
+            " · REC"
+        } else {
+            ""
+        };
         let mag = match controls.magnetos {
             MagnetoSwitch::Off => "OFF",
             MagnetoSwitch::Right => "R",
@@ -585,6 +672,7 @@ impl App {
             opened.models.build_instances(
                 self.sim.state.orientation,
                 &self.sim.controls,
+                self.sim.state.flap_deg,
                 &self.sim.instruments,
                 elapsed,
                 self.sim.state.rpm,
@@ -616,7 +704,9 @@ impl App {
         self.update();
         let light = self.dome_light();
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
-        let Display::Desktop { surface, config } = &mut opened.display else { return Ok(()) };
+        let Display::Desktop { surface, config } = &mut opened.display else {
+            return Ok(());
+        };
         use wgpu::CurrentSurfaceTexture::*;
         let output = match surface.get_current_texture() {
             Success(output) | Suboptimal(output) => output,
@@ -637,7 +727,11 @@ impl App {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
             let cam_rotation = self.sim.state.orientation * head_rotation;
-            (Vec3::ZERO, cam_rotation * Vec3::NEG_Z, cam_rotation * Vec3::Y)
+            (
+                Vec3::ZERO,
+                cam_rotation * Vec3::NEG_Z,
+                cam_rotation * Vec3::Y,
+            )
         } else {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
@@ -678,14 +772,18 @@ impl App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 let opened = self.window.as_mut().ok_or("No window to resize")?;
-                let Display::Desktop { surface, config } = &mut opened.display else { return Ok(()) };
+                let Display::Desktop { surface, config } = &mut opened.display else {
+                    return Ok(());
+                };
                 let size = size.to_logical::<u32>(opened.window.scale_factor());
                 config.width = size.width.max(1);
                 config.height = size.height.max(1);
                 surface.configure(opened.renderer.device(), config);
                 opened.renderer.resize(config.width, config.height)?;
             }
-            WindowEvent::RedrawRequested if !self.xr && !self.bench => self.draw_desktop()?,
+            WindowEvent::RedrawRequested if !self.xr && !self.bench && self.shot.is_none() => {
+                self.draw_desktop()?
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -693,7 +791,9 @@ impl App {
             } if !self.captured => self.capture(true)?,
             WindowEvent::Focused(false) if self.captured => self.capture(false)?,
             WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else { return Ok(()) };
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return Ok(());
+                };
                 match (event.state, code) {
                     (ElementState::Pressed, KeyCode::Escape) if self.captured => {
                         self.capture(false)?;
@@ -708,7 +808,8 @@ impl App {
                         if !self.in_cockpit {
                             // Step out onto the ground beside the left door, facing the plane.
                             let left = self.sim.state.orientation * Vec3::new(-3.2, 0.0, -0.4);
-                            self.walk_offset = Vec3::new(left.x, 1.65 - self.sim.state.position.y, left.z);
+                            self.walk_offset =
+                                Vec3::new(left.x, 1.65 - self.sim.state.position.y, left.z);
                             self.head_yaw = -std::f32::consts::FRAC_PI_2;
                             self.head_pitch = -0.05;
                         } else {
@@ -819,6 +920,11 @@ impl ApplicationHandler for App {
 
     #[cfg(xr)]
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let (Some(path), true) = (self.shot.clone(), self.window.is_some()) {
+            let shot = self.run_shot(event_loop, &path);
+            self.fail(event_loop, shot);
+            return;
+        }
         if self.bench && self.window.is_some() {
             let ran = self.run_bench(event_loop);
             self.fail(event_loop, ran);
@@ -841,14 +947,17 @@ impl ApplicationHandler for App {
             if self.in_cockpit {
                 self.head_yaw = self.head_yaw.clamp(-HEAD_YAW_LIMIT, HEAD_YAW_LIMIT);
             }
-            self.head_pitch =
-                (self.head_pitch - delta.1 as f32 * TURN).clamp(-HEAD_PITCH_LIMIT, HEAD_PITCH_LIMIT);
+            self.head_pitch = (self.head_pitch - delta.1 as f32 * TURN)
+                .clamp(-HEAD_PITCH_LIMIT, HEAD_PITCH_LIMIT);
         }
     }
 }
 
 fn main() -> Result<(), String> {
     let mut app = App::new();
-    EventLoop::new().map_err(|e| e.to_string())?.run_app(&mut app).map_err(|e| e.to_string())?;
+    EventLoop::new()
+        .map_err(|e| e.to_string())?
+        .run_app(&mut app)
+        .map_err(|e| e.to_string())?;
     app.error.map_or(Ok(()), Err)
 }
