@@ -16,7 +16,7 @@ use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
     build_cockpit_mesh, build_world_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{FlightSim, FIXED_DT};
+use flight_core::{FlightSim, MagnetoSwitch, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
 use std::path::Path;
@@ -134,8 +134,11 @@ impl App {
             shadow_softness: 0.35,
             ..Default::default()
         };
+        let cold = std::env::args().any(|a| a == "--cold");
+        let sim = if cold { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
+        let initial_mixture = sim.controls.mixture;
         Self {
-            sim: FlightSim::new_on_runway(),
+            sim,
             window: None,
             held: HashSet::new(),
             captured: false,
@@ -152,7 +155,7 @@ impl App {
             flaps: DetentControl::new(4),
             rudder: 0.0,
             trim: 0.0,
-            mixture: 1.0,
+            mixture: initial_mixture,
             was_on_ground: true,
             audio: FlightAudio::start(),
             recorder: {
@@ -290,6 +293,7 @@ impl App {
         if roll != 0.0 {
             self.yoke_roll = (self.yoke_roll + roll * YOKE_RATE * dt).clamp(-1.0, 1.0);
         } else {
+            // Roll commands roll rate, so centering when A/D is released holds the current bank angle.
             let decay = 1.6 * dt;
             if self.yoke_roll.abs() <= decay {
                 self.yoke_roll = 0.0;
@@ -297,15 +301,10 @@ impl App {
                 self.yoke_roll -= self.yoke_roll.signum() * decay;
             }
         }
+        // Pitch stays where you leave it (relative) so you can hold a steady climb/glide on keyboard;
+        // Space still centers pitch, roll, and rudder.
         if pitch != 0.0 {
             self.yoke_pitch = (self.yoke_pitch + pitch * YOKE_RATE * dt).clamp(-1.0, 1.0);
-        } else {
-            let decay = 1.6 * dt;
-            if self.yoke_pitch.abs() <= decay {
-                self.yoke_pitch = 0.0;
-            } else {
-                self.yoke_pitch -= self.yoke_pitch.signum() * decay;
-            }
         }
         self.yoke.set_desktop(self.yoke_roll, self.yoke_pitch);
         self.yoke.update(dt);
@@ -378,17 +377,25 @@ impl App {
         let controls = &self.sim.controls;
         let ground = if self.sim.state.on_ground { "GND" } else { "AIR" };
         let rec = if self.recorder.is_recording() { " · REC" } else { "" };
+        let mag = match controls.magnetos {
+            MagnetoSwitch::Off => "OFF",
+            MagnetoSwitch::Right => "R",
+            MagnetoSwitch::Left => "L",
+            MagnetoSwitch::Both => "BOTH",
+            MagnetoSwitch::Start => "START",
+        };
+        let mstr = if controls.master_switch { "ON" } else { "OFF" };
         opened.window.set_title(&format!(
-            "Cessna 172 · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} fpm · {:.0} RPM · THR {:.0}% · P{:+.0}/R{:+.0}/Y{:+.0} · FLAPS {} · {}{}",
+            "C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {}{}",
             instruments.airspeed_kts,
             instruments.altitude_ft,
             instruments.vsi_fpm,
             instruments.rpm,
             controls.throttle * 100.0,
-            controls.pitch * 100.0,
-            controls.roll * 100.0,
-            controls.yaw * 100.0,
-            controls.flaps,
+            controls.mixture * 100.0,
+            self.sim.state.flap_deg,
+            mstr,
+            mag,
             ground,
             rec,
         ));
@@ -437,6 +444,8 @@ impl App {
             self.sim.state.on_ground,
             self.sim.controls.ignition,
         );
+        self.audio.set_starter(self.sim.state.starter_active);
+        self.audio.set_flap_motor(self.sim.state.flap_motor_active);
         let use_greybox_cockpit = self
             .window
             .as_ref()
@@ -581,9 +590,34 @@ impl App {
                         self.yoke_pitch = 0.0;
                         self.rudder = 0.0;
                     }
-                    (ElementState::Pressed, KeyCode::KeyI) if !event.repeat => {
-                        self.sim.controls.ignition = !self.sim.controls.ignition;
+                    (ElementState::Pressed, KeyCode::KeyK) if !event.repeat => {
+                        self.sim.controls.master_switch = !self.sim.controls.master_switch;
                         self.audio.trigger_switch_click();
+                        self.set_title();
+                    }
+                    (ElementState::Pressed, KeyCode::KeyI) if !event.repeat => {
+                        self.sim.controls.magnetos = match self.sim.controls.magnetos {
+                            MagnetoSwitch::Off => MagnetoSwitch::Right,
+                            MagnetoSwitch::Right => MagnetoSwitch::Left,
+                            MagnetoSwitch::Left => MagnetoSwitch::Both,
+                            MagnetoSwitch::Both | MagnetoSwitch::Start => MagnetoSwitch::Off,
+                        };
+                        self.sim.controls.ignition =
+                            self.sim.controls.magnetos != MagnetoSwitch::Off;
+                        self.audio.trigger_switch_click();
+                        self.set_title();
+                    }
+                    (ElementState::Pressed, KeyCode::KeyH) if !event.repeat => {
+                        self.sim.controls.magnetos = MagnetoSwitch::Start;
+                        self.sim.controls.ignition = true;
+                        self.audio.trigger_switch_click();
+                        self.set_title();
+                    }
+                    (ElementState::Released, KeyCode::KeyH) => {
+                        if self.sim.controls.magnetos == MagnetoSwitch::Start {
+                            self.sim.controls.magnetos = MagnetoSwitch::Both;
+                            self.set_title();
+                        }
                     }
                     (ElementState::Pressed, KeyCode::F9) if !event.repeat => {
                         let _ = self.recorder.toggle();

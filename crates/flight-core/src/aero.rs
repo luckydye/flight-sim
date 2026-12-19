@@ -22,6 +22,8 @@ pub const STALL_ALPHA: f32 = 15.0_f32 * std::f32::consts::PI / 180.0;
 pub const POST_STALL_DROP: f32 = 4.0;
 pub const CD0_PANEL: f32 = 0.010;
 pub const SIDE_FORCE_GAIN: f32 = 0.9;
+/// Camber lift added per radian of flap deflection, scaled by panel flap_gain.
+pub const FLAP_LIFT_GAIN: f32 = CL_ALPHA * 0.25;
 
 /// ISA density in kg/m^3 for a geometric altitude in metres.
 pub fn isa_density(altitude_m: f32) -> f32 {
@@ -114,9 +116,10 @@ impl SurfaceElement {
         } else {
             ctl.control * self.control_gain
         };
-        let a_eff = alpha + control + ctl.flap * self.flap_gain;
+        let a_eff = alpha + control;
+        let flap_cl = ctl.flap * self.flap_gain * FLAP_LIFT_GAIN;
 
-        let cl = self.panel_cl(a_eff);
+        let cl = self.panel_cl(a_eff) + flap_cl;
         let cd = self.panel_cd(cl, a_eff, flow.ground);
 
         let q = 0.5 * flow.rho * speed * speed * self.area;
@@ -245,12 +248,7 @@ pub fn fuselage(v_body: Vec3, rho: f32) -> Vec3 {
     drag + side
 }
 
-/// Convert a flap setting (0..=3) into flap angle in radians.
-pub fn flap_angle(flaps: u8) -> f32 {
-    match flaps {
-        0 => 0.0,
-        1 => 10f32.to_radians(),
-        2 => 20f32.to_radians(),
-        _ => 30f32.to_radians(),
-    }
+/// Convert a flap position in degrees into radians for the lifting surfaces.
+pub fn flap_angle(flap_deg: f32) -> f32 {
+    flap_deg.to_radians()
 }

@@ -36,6 +36,8 @@ struct Controls {
     airspeed_kts: AtomicU32,
     on_ground: AtomicBool,
     ignition: AtomicBool,
+    starter: AtomicBool,
+    flap_motor: AtomicBool,
     switch_clicks: AtomicU32,
     flap_detents: AtomicU32,
     touchdowns: AtomicU32,
@@ -51,6 +53,8 @@ impl Controls {
             airspeed_kts: sanitised(&self.airspeed_kts, 400.0),
             on_ground: self.on_ground.load(Ordering::Relaxed),
             ignition: self.ignition.load(Ordering::Relaxed),
+            starter: self.starter.load(Ordering::Relaxed),
+            flap_motor: self.flap_motor.load(Ordering::Relaxed),
         }
     }
 
@@ -82,6 +86,8 @@ struct EngineState {
     airspeed_kts: f32,
     on_ground: bool,
     ignition: bool,
+    starter: bool,
+    flap_motor: bool,
 }
 
 /// A one-pole parameter follower, so a step never becomes a click.
@@ -121,6 +127,17 @@ impl Lowpass {
 /// White noise from a xorshift generator: cheap, deterministic, allocation-free.
 struct Noise(u32);
 
+/// Follows a system on/off flag, snapping fully silent once the fade is inaudible.
+fn fade(follower: &mut Smooth, active: bool) -> f32 {
+    let gain = follower.process(if active { 1.0 } else { 0.0 });
+    if !active && gain < 1e-4 {
+        follower.value = 0.0;
+        0.0
+    } else {
+        gain
+    }
+}
+
 impl Noise {
     fn new(seed: u32) -> Self {
         Self(seed | 1)
@@ -149,6 +166,14 @@ struct Synth {
     // Wind.
     wind_gain: Smooth,
     wind: Lowpass,
+    // Starter motor.
+    starter_gain: Smooth,
+    starter_phase: f32,
+    starter_chug_phase: f32,
+    starter_thump_phase: f32,
+    // Flap motor.
+    flap_motor_gain: Smooth,
+    flap_motor_phase: f32,
     // One-shots.
     switch_time: f32,
     switch_highpass: Lowpass,
@@ -177,6 +202,12 @@ impl Synth {
             ground_rumble: Lowpass::new(rate, 90.0),
             wind_gain: Smooth::new(rate, 0.15),
             wind: Lowpass::new(rate, 1200.0),
+            starter_gain: Smooth::new(rate, SLEW_TIME),
+            starter_phase: 0.0,
+            starter_chug_phase: 0.0,
+            starter_thump_phase: 0.0,
+            flap_motor_gain: Smooth::new(rate, SLEW_TIME),
+            flap_motor_phase: 0.0,
             switch_time: CLICK_SECONDS,
             switch_highpass: Lowpass::new(rate, 700.0),
             flap_time: FLAP_SECONDS,
@@ -214,7 +245,11 @@ impl Synth {
     }
 
     fn sample(&mut self, state: EngineState) -> f32 {
-        let mix = self.engine(state) + self.wind(state) + self.one_shots();
+        let mix = self.engine(state)
+            + self.wind(state)
+            + self.starter(state)
+            + self.flap_motor(state)
+            + self.one_shots();
         mix.tanh() * MASTER_GAIN
     }
 
@@ -250,6 +285,42 @@ impl Synth {
         let gain = self.wind_gain.process(speed * speed * 0.5);
         let noise = self.noise.next();
         self.wind.process(noise) * gain
+    }
+
+    /// Electric starter motor and four-cylinder compression chug.
+    fn starter(&mut self, state: EngineState) -> f32 {
+        let gain = fade(&mut self.starter_gain, state.starter);
+        if gain == 0.0 {
+            return 0.0;
+        }
+
+        self.starter_chug_phase = (self.starter_chug_phase + 4.0 * self.dt).fract();
+        let chug = (self.starter_chug_phase * TAU).sin();
+        let frequency = 270.0 + 48.0 * chug;
+        self.starter_phase = (self.starter_phase + frequency * self.dt).fract();
+        let angle = self.starter_phase * TAU;
+        let whine = (angle.sin() + 0.35 * (2.0 * angle).sin() + 0.15 * (3.0 * angle).sin())
+            * (0.72 + 0.28 * chug);
+
+        let cycle = self.starter_chug_phase;
+        let pulse = (-cycle * 9.0).exp() * (cycle / 0.02).min(1.0);
+        self.starter_thump_phase =
+            (self.starter_thump_phase + (56.0 + 6.0 * chug) * self.dt).fract();
+        let thump = (self.starter_thump_phase * TAU).sin() * pulse;
+        (whine * 0.5 + thump * 0.5) * gain
+    }
+
+    /// Electric flap actuator: a subtle whir at 160 Hz with its 320 Hz harmonic.
+    fn flap_motor(&mut self, state: EngineState) -> f32 {
+        let gain = fade(&mut self.flap_motor_gain, state.flap_motor);
+        if gain == 0.0 {
+            return 0.0;
+        }
+
+        self.flap_motor_phase = (self.flap_motor_phase + 160.0 * self.dt).fract();
+        let angle = self.flap_motor_phase * TAU;
+        let hum = angle.sin() * 0.6 + (2.0 * angle).sin() * 0.35 + (3.0 * angle).sin() * 0.08;
+        hum * gain * 0.35
     }
 
     fn one_shots(&mut self) -> f32 {
@@ -322,6 +393,16 @@ impl FlightAudio {
         self.controls.airspeed_kts.store(airspeed_kts.to_bits(), Ordering::Relaxed);
         self.controls.on_ground.store(on_ground, Ordering::Relaxed);
         self.controls.ignition.store(ignition, Ordering::Relaxed);
+    }
+
+    /// Whether the starter motor is cranking.
+    pub fn set_starter(&self, active: bool) {
+        self.controls.starter.store(active, Ordering::Relaxed);
+    }
+
+    /// Whether the electric flap motor is running.
+    pub fn set_flap_motor(&self, active: bool) {
+        self.controls.flap_motor.store(active, Ordering::Relaxed);
     }
 
     /// A panel switch clicking over.
@@ -479,6 +560,55 @@ mod tests {
         let frames = (TOUCHDOWN_SECONDS * RATE) as usize + 1;
         assert!(rms(&samples[..frames]) > 0.001, "the thump should be audible");
         assert!(samples[frames..].iter().all(|s| *s == 0.0), "the thump should stop after 120 ms");
+    }
+
+    #[test]
+    fn starter_motor_is_audible_and_fades_to_silence() {
+        let mut synth = Synth::new(RATE);
+        let controls = Controls::default();
+        controls.starter.store(true, Ordering::Relaxed);
+        let mut samples = render(&mut synth, &controls, 0.5);
+        assert_clean(&samples);
+        assert!(rms(&samples) > 0.005, "the starter should be audible");
+
+        controls.starter.store(false, Ordering::Relaxed);
+        samples.extend(render(&mut synth, &controls, 0.5));
+        assert_clean(&samples);
+        let step = samples.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.05, "the starter produced a discontinuity of {step}");
+        let tail = &samples[samples.len() - (RATE * 0.05) as usize..];
+        assert!(tail.iter().all(|s| *s == 0.0), "the starter should fade to silence");
+    }
+
+    #[test]
+    fn flap_motor_is_audible_and_fades_to_silence() {
+        let mut synth = Synth::new(RATE);
+        let controls = Controls::default();
+        controls.flap_motor.store(true, Ordering::Relaxed);
+        let mut samples = render(&mut synth, &controls, 0.5);
+        assert_clean(&samples);
+        assert!(rms(&samples) > 0.003, "the flap motor should be audible");
+
+        controls.flap_motor.store(false, Ordering::Relaxed);
+        samples.extend(render(&mut synth, &controls, 0.5));
+        assert_clean(&samples);
+        let step = samples.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.05, "the flap motor produced a discontinuity of {step}");
+        let tail = &samples[samples.len() - (RATE * 0.05) as usize..];
+        assert!(tail.iter().all(|s| *s == 0.0), "the flap motor should fade to silence");
+    }
+
+    #[test]
+    fn system_state_setters_publish_to_the_device_thread() {
+        let audio = FlightAudio { controls: Arc::new(Controls::default()), stream: None };
+        audio.set_starter(true);
+        audio.set_flap_motor(true);
+        assert!(audio.controls.starter.load(Ordering::Relaxed));
+        assert!(audio.controls.flap_motor.load(Ordering::Relaxed));
+        audio.set_starter(false);
+        audio.set_flap_motor(false);
+        assert!(!audio.controls.starter.load(Ordering::Relaxed));
+        assert!(!audio.controls.flap_motor.load(Ordering::Relaxed));
     }
 
     #[test]

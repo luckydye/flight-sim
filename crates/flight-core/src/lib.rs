@@ -37,6 +37,25 @@ const AIRFRAME_MAX_FORCE: f32 = 100_000.0;
 const AIRFRAME_MU: f32 = 0.55;
 const AIRFRAME_FRICTION_STIFFNESS: f32 = 20_000.0;
 
+const INITIAL_FUEL_KG: f32 = 110.0;
+const FLAP_SPEED_DEG_PER_S: f32 = 8.0;
+const FLAP_MOTOR_DEADBAND_DEG: f32 = 0.2;
+/// Fuel flow in kg/s is BASE_FUEL_FLOW_KG_S + PER_RPM_FUEL_FLOW_KG_S * rpm,
+/// giving roughly 0.008 kg/s at a 2400 RPM cruise.
+const BASE_FUEL_FLOW_KG_S: f32 = 0.00025;
+const PER_RPM_FUEL_FLOW_KG_S: f32 = 0.000_003_3;
+
+/// Ignition key position selecting the magnetos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MagnetoSwitch {
+    Off,
+    Right,
+    Left,
+    #[default]
+    Both,
+    Start,
+}
+
 /// Pilot inputs. Pitch/roll/yaw/trim are -1..=1, throttle/mixture/brakes 0..=1,
 /// flaps 0..=3 for 0/10/20/30 degrees.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,6 +69,8 @@ pub struct ControlInput {
     pub trim: f32,
     pub brakes: f32,
     pub ignition: bool,
+    pub master_switch: bool,
+    pub magnetos: MagnetoSwitch,
 }
 
 /// Instrument readouts derived from the current state.
@@ -75,6 +96,10 @@ pub struct AircraftState {
     pub rpm: f32,
     pub on_ground: bool,
     pub aoa_rad: f32,
+    pub flap_deg: f32,
+    pub fuel_kg: f32,
+    pub starter_active: bool,
+    pub flap_motor_active: bool,
 }
 
 struct Gear {
@@ -122,10 +147,16 @@ impl FlightSim {
                 rpm: IDLE_RPM,
                 on_ground: true,
                 aoa_rad: 0.0,
+                flap_deg: 0.0,
+                fuel_kg: INITIAL_FUEL_KG,
+                starter_active: false,
+                flap_motor_active: false,
             },
             controls: ControlInput {
                 mixture: 1.0,
                 ignition: true,
+                master_switch: true,
+                magnetos: MagnetoSwitch::Both,
                 ..ControlInput::default()
             },
             instruments: Instruments {
@@ -141,6 +172,20 @@ impl FlightSim {
             engine: Engine::new(),
             panels: aero::cessna_surfaces(),
         };
+        sim.update_instruments();
+        sim
+    }
+
+    /// Place the aircraft on the runway with all electrical and engine systems off.
+    pub fn new_cold_and_dark() -> Self {
+        let mut sim = Self::new_on_runway();
+        sim.controls.master_switch = false;
+        sim.controls.magnetos = MagnetoSwitch::Off;
+        sim.controls.ignition = false;
+        sim.controls.throttle = 0.0;
+        sim.controls.mixture = 0.0;
+        sim.state.rpm = 0.0;
+        sim.engine.rpm = 0.0;
         sim.update_instruments();
         sim
     }
@@ -162,6 +207,7 @@ impl FlightSim {
     }
 
     fn substep(&mut self, h: f32) {
+        self.update_systems(h);
         self.update_engine(h);
 
         let (aero_force, aero_torque) = self.aero_forces();
@@ -190,11 +236,42 @@ impl FlightSim {
         self.state.aoa_rad = body_alpha(v_body);
     }
 
+    fn update_systems(&mut self, h: f32) {
+        self.state.starter_active =
+            self.controls.master_switch && self.controls.magnetos == MagnetoSwitch::Start;
+
+        let target_flap_deg = self.controls.flaps.min(3) as f32 * 10.0;
+        let delta = target_flap_deg - self.state.flap_deg;
+        if self.controls.master_switch {
+            let max_step = FLAP_SPEED_DEG_PER_S * h;
+            if delta.abs() > max_step {
+                self.state.flap_deg += delta.signum() * max_step;
+            } else {
+                self.state.flap_deg = target_flap_deg;
+            }
+        }
+        self.state.flap_deg = self.state.flap_deg.clamp(0.0, 30.0);
+        self.state.flap_motor_active = self.controls.master_switch
+            && (self.state.flap_deg - target_flap_deg).abs() > FLAP_MOTOR_DEADBAND_DEG;
+    }
+
     fn update_engine(&mut self, h: f32) {
         let rho_ratio = aero::isa_density(self.state.position.y) / aero::RHO_SL;
-        self.engine
-            .update(h, self.controls.throttle, self.controls.ignition, rho_ratio);
+        let running = self.engine.update(
+            h,
+            self.controls.throttle,
+            self.controls.mixture,
+            self.controls.magnetos,
+            self.controls.ignition,
+            self.state.starter_active,
+            self.state.fuel_kg > 0.0,
+            rho_ratio,
+        );
         self.state.rpm = self.engine.rpm;
+        if running {
+            let fuel_flow = BASE_FUEL_FLOW_KG_S + PER_RPM_FUEL_FLOW_KG_S * self.engine.rpm;
+            self.state.fuel_kg = (self.state.fuel_kg - fuel_flow * h).max(0.0);
+        }
     }
 
     fn aero_forces(&self) -> (Vec3, Vec3) {
@@ -213,7 +290,7 @@ impl FlightSim {
             downwash: 0.0,
         };
 
-        let flap = aero::flap_angle(self.controls.flaps);
+        let flap = aero::flap_angle(self.state.flap_deg);
         let roll = (self.controls.roll.clamp(-1.0, 1.0) + AILERON_RIGGING).clamp(-1.0, 1.0);
         let elevator = -(self.controls.pitch + self.controls.trim * 0.5).clamp(-1.5, 1.5);
         let rudder = (self.controls.yaw.clamp(-1.0, 1.0) + RUDDER_RIGGING).clamp(-1.0, 1.0);
@@ -221,7 +298,7 @@ impl FlightSim {
 
         let propulsion = self
             .engine
-            .propulsion(v_body, omega, mixture, rho_ratio);
+            .propulsion(v_body, omega, mixture, rho_ratio, self.controls.magnetos);
         let mut force = propulsion.force;
         let mut torque = propulsion.torque;
 
@@ -257,9 +334,9 @@ impl FlightSim {
                 continue;
             }
             let distance = (panel.offset.z - propulsion::PROP_Z).abs();
-            let slipstream =
-                self.engine
-                    .propwash(speed, distance, mixture, rho_ratio);
+            let slipstream = self
+                .engine
+                .propwash(speed, distance, mixture, rho_ratio, self.controls.magnetos);
             let (panel_force, panel_moment, _) =
                 panel.evaluate(&flow, controls_for(panel), slipstream);
             force += panel_force;
@@ -637,8 +714,8 @@ mod tests {
         assert!(aero::isa_density(-50.0) > 0.0);
 
         let engine = Engine { rpm: 2700.0 };
-        let sea_thrust = engine.thrust(40.0, 1.0, 1.0);
-        let high_thrust = engine.thrust(40.0, 1.0, mid / sea);
+        let sea_thrust = engine.thrust(40.0, 1.0, 1.0, MagnetoSwitch::Both);
+        let high_thrust = engine.thrust(40.0, 1.0, mid / sea, MagnetoSwitch::Both);
         assert!(high_thrust < sea_thrust * 0.8, "thrust must lapse with density");
     }
 
@@ -686,6 +763,167 @@ mod tests {
             lowest = lowest.min(sim.state.position.y);
         }
         (sim, lowest)
+    }
+
+    #[test]
+    fn cold_and_dark_startup_sequence() {
+        let mut sim = FlightSim::new_cold_and_dark();
+        assert!(!sim.controls.master_switch);
+        assert_eq!(sim.controls.magnetos, MagnetoSwitch::Off);
+        assert!(!sim.controls.ignition);
+        assert_eq!(sim.controls.throttle, 0.0);
+        assert_eq!(sim.controls.mixture, 0.0);
+        assert_eq!(sim.state.rpm, 0.0);
+        assert_eq!(sim.state.flap_deg, 0.0);
+        assert_eq!(sim.state.fuel_kg, INITIAL_FUEL_KG);
+
+        sim.controls.master_switch = true;
+        sim.controls.ignition = true;
+        sim.controls.mixture = 1.0;
+        sim.step(1.0);
+        assert_eq!(sim.state.rpm, 0.0, "engine must not fire without magnetos");
+
+        sim.controls.magnetos = MagnetoSwitch::Start;
+        sim.step(FIXED_DT);
+        assert!(sim.state.starter_active, "starter should crank with magneto key in Start");
+        sim.step(1.5);
+        assert!(
+            sim.state.rpm > 400.0,
+            "starter should crank and engine catch, got {} rpm",
+            sim.state.rpm
+        );
+
+        sim.controls.magnetos = MagnetoSwitch::Both;
+        sim.step(5.0);
+        assert!(!sim.state.starter_active);
+        assert!(
+            (600.0..800.0).contains(&sim.state.rpm),
+            "engine should settle at idle, got {} rpm",
+            sim.state.rpm
+        );
+        assert!(sim.state.fuel_kg < INITIAL_FUEL_KG, "running engine should burn fuel");
+    }
+
+    #[test]
+    fn electric_flap_motor_runs_only_with_master_switch() {
+        let mut sim = FlightSim::new_on_runway();
+        sim.controls.flaps = 3;
+        sim.controls.master_switch = false;
+        for _ in 0..(4.0 / FIXED_DT) as usize {
+            sim.step(FIXED_DT);
+        }
+        assert_eq!(sim.state.flap_deg, 0.0, "unpowered flaps must not move");
+        assert!(!sim.state.flap_motor_active);
+
+        sim.controls.master_switch = true;
+        sim.step(1.0);
+        assert!(
+            sim.state.flap_deg > 5.0 && sim.state.flap_deg < 12.0,
+            "flaps should extend at ~8 deg/s, got {} deg",
+            sim.state.flap_deg
+        );
+        assert!(sim.state.flap_motor_active);
+
+        sim.step(3.0);
+        assert!(
+            (sim.state.flap_deg - 30.0).abs() < 0.01,
+            "flaps should reach 30 deg, got {}",
+            sim.state.flap_deg
+        );
+        assert!(!sim.state.flap_motor_active);
+
+        sim.controls.flaps = 0;
+        sim.step(0.5);
+        assert!(sim.state.flap_deg < 30.0 && sim.state.flap_deg > 25.0);
+        assert!(sim.state.flap_motor_active);
+    }
+
+    #[test]
+    fn magneto_check_drops_rpm_slightly() {
+        let mut sim = FlightSim::new_on_runway();
+        sim.controls.throttle = 0.55;
+        sim.controls.mixture = 1.0;
+        sim.step(4.0);
+        let both = sim.state.rpm;
+
+        sim.controls.magnetos = MagnetoSwitch::Left;
+        sim.step(4.0);
+        let left = sim.state.rpm;
+
+        sim.controls.magnetos = MagnetoSwitch::Right;
+        sim.step(4.0);
+        let right = sim.state.rpm;
+
+        let drop_left = both - left;
+        let drop_right = both - right;
+        assert!(
+            (60.0..=110.0).contains(&drop_left),
+            "left mag check should drop ~75-100 rpm, got {drop_left:.1} (both {both:.1}, left {left:.1})"
+        );
+        assert!(
+            (drop_left - drop_right).abs() < 1.0,
+            "left and right magnetos should be symmetric: {drop_left:.1} vs {drop_right:.1}"
+        );
+    }
+
+    fn stall_speed_kts(flap_deg: f32) -> f32 {
+        let weight = MASS * GRAVITY;
+        let alpha = aero::STALL_ALPHA;
+        for k in 0..=700 {
+            let v = 10.0 + k as f32 * 0.05;
+            let mut sim = airborne(1500.0, v, alpha);
+            sim.engine.rpm = 0.0;
+            sim.controls.throttle = 0.0;
+            sim.state.flap_deg = flap_deg;
+            let (force, _) = sim.aero_forces();
+            if force.y >= weight {
+                return v * 1.943_844_4;
+            }
+        }
+        panic!("wing must lift its weight at stall with flaps {flap_deg} deg");
+    }
+
+    #[test]
+    fn poh_stall_speeds() {
+        let clean = stall_speed_kts(0.0);
+        let full = stall_speed_kts(30.0);
+        assert!(
+            (42.0..=54.0).contains(&clean),
+            "clean stall speed {clean:.1} kt outside 42-54 kt range"
+        );
+        assert!(
+            full < clean - 2.0,
+            "full-flaps stall {full:.1} kt should be lower than clean stall {clean:.1} kt"
+        );
+    }
+
+    #[test]
+    fn poh_level_cruise_speed() {
+        let mut sim = FlightSim::new_on_runway();
+        sim.controls.throttle = 0.88;
+        sim.controls.mixture = 1.0;
+        sim.state.position = Vec3::new(0.0, 1500.0, 0.0);
+        sim.state.orientation = Quat::IDENTITY;
+        sim.state.velocity = Vec3::new(0.0, 0.0, -50.0);
+        sim.state.on_ground = false;
+        sim.engine.rpm = 2425.0;
+        let target_alt = 1500.0;
+        for _ in 0..(60.0 / FIXED_DT) as usize {
+            let alt_error = target_alt - sim.state.position.y;
+            sim.controls.pitch =
+                (alt_error * 0.002 - sim.state.velocity.y * 0.05).clamp(-1.0, 1.0);
+            sim.step(FIXED_DT);
+        }
+        let rpm = sim.state.rpm;
+        let kts = sim.instruments.airspeed_kts;
+        assert!(
+            (2400.0..=2500.0).contains(&rpm),
+            "expected 2400-2500 rpm cruise, got {rpm:.1} rpm"
+        );
+        assert!(
+            (95.0..=125.0).contains(&kts),
+            "level cruise at {rpm:.1} rpm was {kts:.1} kt, outside 95-125 kt range"
+        );
     }
 
     #[test]
