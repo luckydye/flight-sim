@@ -10,6 +10,10 @@
 //! The window stays open, small, for the keyboard controls and the
 //! telemetry title. Your head is put at the pilot's eye on the first tracked
 //! frame; press A/X on a controller (or C) to recenter the seat there again.
+//! Squeeze a grip at the yoke, throttle, mixture or flap lever to take it;
+//! the triggers are the rudder pedals (both together brake), and the right
+//! stick's y winds the trim.
+mod hands;
 mod telemetry;
 
 use cheet_renderer::{
@@ -64,6 +68,8 @@ const WALK_FAST: f32 = 3.0;
 /// the yoke come close to the eyes.
 const XR_NEAR: f32 = 0.05;
 const XR_FAR: f32 = 4000.0;
+/// Controller stick travel ignored around centre.
+const STICK_DEADZONE: f32 = 0.12;
 
 /// Where frames go.
 enum Display {
@@ -88,6 +94,16 @@ struct App {
     seat: Option<Mat4>,
     /// Whether a recentre button was down last frame.
     recenter_held: bool,
+    /// Whether the headset had input focus last frame: gaining it (putting
+    /// the headset on) recentres the seat.
+    xr_focused: bool,
+    /// Which controls the headset's hands hold.
+    cockpit_hands: hands::CockpitHands,
+    /// This frame's controller sticks, triggers and buttons.
+    xr_input: cheet_xr::Input,
+    /// Whether the triggers moved the rudder last frame, so letting them go
+    /// centres the rudder without fighting Q/E.
+    stick_rudder: bool,
     window: Option<Opened>,
     held: HashSet<KeyCode>,
     captured: bool,
@@ -165,6 +181,10 @@ impl App {
             xr: std::env::args().any(|a| a == "--xr"),
             seat: None,
             recenter_held: false,
+            xr_focused: false,
+            cockpit_hands: hands::CockpitHands::default(),
+            xr_input: cheet_xr::Input::default(),
+            stick_rudder: false,
             window: None,
             held: HashSet::new(),
             captured: false,
@@ -178,7 +198,7 @@ impl App {
             yoke_pitch: 0.0,
             throttle: Slide1D::new(PLUNGER_TRAVEL),
             brakes: Slide1D::new(1.0),
-            flaps: DetentControl::new(4),
+            flaps: hands::flap_lever(),
             rudder: 0.0,
             trim: 0.0,
             mixture: initial_mixture,
@@ -350,19 +370,37 @@ impl App {
         if pitch != 0.0 {
             self.yoke_pitch = (self.yoke_pitch + pitch * YOKE_RATE * dt).clamp(-1.0, 1.0);
         }
-        self.yoke.set_desktop(self.yoke_roll, self.yoke_pitch);
+        if !self.yoke.is_grabbed() {
+            self.yoke.set_desktop(self.yoke_roll, self.yoke_pitch);
+        }
         self.yoke.update(dt);
         if throttle != 0.0 {
             self.throttle.nudge(throttle * THROTTLE_RATE * dt);
         }
         self.throttle.update(dt);
-        self.brakes.set_desktop(if down(&[KeyCode::KeyB]) { 1.0 } else { 0.0 });
+        // The triggers are the pedals: each pushes its own side's rudder, and
+        // pressing both together is the toe brakes. B brakes fully.
+        let [left, right] = self.xr_input.trigger;
+        let brake = if down(&[KeyCode::KeyB]) { 1.0 } else { left.min(right) };
+        self.brakes.set_desktop(brake);
         self.brakes.update(dt);
         self.flaps.update(dt);
 
         if yaw != 0.0 {
             self.rudder = (self.rudder + yaw * RUDDER_RATE * dt).clamp(-1.0, 1.0);
         }
+        // Releasing both triggers centres the rudder.
+        let pedals = right - left;
+        if pedals.abs() > STICK_DEADZONE {
+            self.rudder = pedals.clamp(-1.0, 1.0);
+            self.stick_rudder = true;
+        } else if self.stick_rudder {
+            self.rudder = 0.0;
+            self.stick_rudder = false;
+        }
+        // The right stick's y winds the trim: forward is nose down, as T is.
+        let wheel = self.xr_input.sticks[1][1];
+        let trim_input = if wheel.abs() > STICK_DEADZONE { -wheel } else { trim_input };
         if trim_input != 0.0 {
             self.trim = (self.trim + trim_input * TRIM_RATE * dt).clamp(-1.0, 1.0);
         }
@@ -459,7 +497,9 @@ impl App {
         self.yoke_pitch = 0.0;
         self.throttle = Slide1D::new(PLUNGER_TRAVEL);
         self.brakes = Slide1D::new(1.0);
-        self.flaps = DetentControl::new(4);
+        self.flaps = hands::flap_lever();
+        // The new controls are held by no one.
+        self.cockpit_hands = hands::CockpitHands::default();
         self.rudder = 0.0;
         self.trim = 0.0;
         self.mixture = 1.0;
@@ -558,11 +598,18 @@ impl App {
             cheet_xr::Status::Idle => return Ok(()),
             cheet_xr::Status::Running => {}
         }
+        // A pose taken while the headset sat on the desk faces anywhere:
+        // recentre once it is worn.
+        let focused = xr.focused();
+        if focused && !self.xr_focused {
+            self.seat = None;
+        }
+        self.xr_focused = focused;
         let Some(time) = xr.wait()? else { return Ok(()) };
         let input = controllers.read(&xr.session)?;
         let head = xr.head(time)?;
 
-        // Recentre on the first tracked frame, and on A/X.
+        // Recentre on the first tracked frame after focus, and on A/X.
         let recenter = input.primary[0] || input.primary[1];
         if let Some(head) = head {
             if self.seat.is_none() || (recenter && !self.recenter_held) {
@@ -570,6 +617,25 @@ impl App {
             }
         }
         self.recenter_held = recenter;
+        self.xr_input = input;
+
+        // Hands work the controls in the cockpit frame (the seat's), before
+        // the controls spring and feed the flight model this frame.
+        let controls = hands::Controls {
+            yoke: &mut self.yoke,
+            throttle: &mut self.throttle,
+            mixture: &mut self.mixture,
+            flaps: &mut self.flaps,
+        };
+        match self.seat.filter(|_| self.in_cockpit) {
+            Some(seat) => {
+                let local = controllers.poses(&xr.session, &xr.stage, time, seat)?;
+                if self.cockpit_hands.update(local, input.squeeze, controls) {
+                    self.audio.trigger_flap_detent();
+                }
+            }
+            None => self.cockpit_hands.release_all(controls),
+        }
 
         self.update();
         let light = self.dome_light();
