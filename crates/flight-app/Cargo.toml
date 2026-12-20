@@ -13,9 +13,9 @@ cheet-renderer.workspace = true
 glam.workspace = true
 winit.workspace = true
 pollster.workspace = true
+cheet-hud.workspace = true
 
 # `--xr`: the cockpit in a headset, through OpenXR (SteamVR) and Vulkan,
 # where OpenXR is: build.rs sets `cfg(xr)` on the same targets.
 [target.'cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))'.dependencies]
 cheet-xr.workspace = true
-cheet-hud.workspace = true

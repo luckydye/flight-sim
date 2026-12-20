@@ -23,7 +23,6 @@ mod bench;
 mod hands;
 #[cfg(xr)]
 mod headset;
-#[cfg(xr)]
 mod meter;
 mod photo;
 mod walker;
@@ -140,7 +139,6 @@ struct App {
     xr_focused: bool,
     /// Whether the last headset frame was foveated (eyes tracked).
     foveated: bool,
-    #[cfg(xr)]
     meter: meter::Meter,
     /// Which controls the headset's hands hold.
     cockpit_hands: hands::CockpitHands,
@@ -279,7 +277,6 @@ impl App {
             recenter_held: false,
             xr_focused: false,
             foveated: false,
-            #[cfg(xr)]
             meter: meter::Meter::default(),
             cockpit_hands: hands::CockpitHands::default(),
             pedals: [0.0; 2],
@@ -690,7 +687,8 @@ impl App {
             gauge: None,
             meter: None,
         };
-        hud.update(&model, config.width, config.height, opened.window.scale_factor() as f32);
+        // The surface is sized in logical pixels: the HUD's are the same.
+        hud.update(&model, config.width, config.height, 1.0);
         if let Err(error) = opened.renderer.upload_hud(&hud.drawing()) {
             eprintln!("HUD: {error}");
         }
@@ -1181,6 +1179,8 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<(), String> {
+    // Assets are read relative to the workspace root, wherever cargo runs from.
+    std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).map_err(|e| e.to_string())?;
     let mut app = App::new();
     EventLoop::new()
         .map_err(|e| e.to_string())?
