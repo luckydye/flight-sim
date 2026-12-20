@@ -921,7 +921,9 @@ impl App {
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, result: Result<(), String>) {
         if let Err(error) = result {
-            self.error = Some(error);
+            // The first error is the cause; what fails after it, as an event
+            // for the window it never opened, is only its echo.
+            self.error.get_or_insert(error);
             event_loop.exit();
         }
     }

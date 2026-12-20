@@ -62,6 +62,8 @@ pub struct World {
     meshes: Vec<u32>,
     /// A real place's ground, drawn as the aircraft's distance picks.
     terrain: Option<Terrain>,
+    /// A real place's woods.
+    forest: Option<Forest>,
 }
 
 /// How near a tile must be, in its own widths, to give way to its four
@@ -149,7 +151,8 @@ impl Mesh {
         }
     }
 
-    fn upload(self, renderer: &mut Renderer, materials: &[Material]) -> Result<u32, String> {
+    /// Its vertices, indices and ranges, as an asset mesh takes them.
+    fn flatten(self) -> (Vec<AssetVertex>, Vec<u32>, Vec<DrawRange>) {
         let mut vertices = Vec::new();
         let mut ranges = Vec::new();
         for (material, part) in self.parts.into_iter().enumerate() {
@@ -160,6 +163,11 @@ impl Mesh {
             vertices.extend(part);
         }
         let indices: Vec<u32> = (0..vertices.len() as u32).collect();
+        (vertices, indices, ranges)
+    }
+
+    fn upload(self, renderer: &mut Renderer, materials: &[Material]) -> Result<u32, String> {
+        let (vertices, indices, ranges) = self.flatten();
         let mesh = renderer.create_asset_mesh(&vertices, &indices, &ranges, materials)?.untraced();
         let id = crate::assets::next_mesh_id();
         renderer.set_instance_mesh(id, mesh)?;
@@ -222,6 +230,7 @@ impl World {
         let terrain = Terrain { half: number("half_extent")? as f32, levels, detail, reflected };
         // Only the runway's paint: the imagery has the paving, taxiways,
         // aprons and buildings.
+        let mut woods = None;
         let mut out = Vec::new();
         build_world_markings(&mut out, Pose::IDENTITY);
         let mut airfield = Mesh::default();
@@ -234,12 +243,10 @@ impl World {
             info["forest"]["cell"].as_f64(),
         ) {
             let forest = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
-            // A mesh per tile, so a shadow page draws only the trees over it.
-            let (tiles, count) = grow_forest(&forest);
-            eprintln!("Forest: {count} trees in {} tiles", tiles.len());
-            for trees in tiles {
-                meshes.push(trees.upload(renderer, &[Material { roughness: 0.9, double_sided: false, ..Default::default() }])?);
-            }
+            // Impostor tiles, so a shadow page draws only the trees over it.
+            let grown = Forest::grow(renderer, &forest)?;
+            eprintln!("Forest: {} trees in {} tiles", grown.trees.len(), grown.tiles.len());
+            woods = Some(grown);
         }
         if let (Ok(map), Some(half), Some(cell)) = (
             read("water.bin"),
@@ -254,7 +261,7 @@ impl World {
             let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
             meshes.push(surface.upload(renderer, &[material])?);
         }
-        Ok(Self { meshes, terrain: Some(terrain) })
+        Ok(Self { meshes, terrain: Some(terrain), forest: woods })
     }
 
     fn generated(renderer: &mut Renderer) -> Result<Self, String> {
@@ -274,7 +281,7 @@ impl World {
         build_airfield(&mut airfield);
         // The greybox builders' winding is not to be trusted.
         meshes.push(airfield.upload(renderer, &[Material { double_sided: true, ..ground() }])?);
-        Ok(Self { meshes, terrain: None })
+        Ok(Self { meshes, terrain: None, forest: None })
     }
 
     /// The world's instances, shifted so the aircraft is at the origin.
@@ -288,6 +295,9 @@ impl World {
             if let Some(mesh) = terrain.reflected {
                 out.push(AssetInstance { reflected_only: true, ..AssetInstance::new(mesh, transform) });
             }
+        }
+        if let Some(forest) = &self.forest {
+            forest.instances(aircraft, transform, out);
         }
     }
 }
@@ -436,70 +446,186 @@ fn water_level(water: &ForestMap, wet: &dyn Fn(usize, usize) -> bool, ground: &d
     level
 }
 
-/// Spruce, larch and pine at Alpine colours, sRGB.
-// Real needles reflect 5-10% of light: darker still, and the sky's
-// reflection is all a crown shows.
-const NEEDLES: [Vec3; 3] = [Vec3::new(0.20, 0.30, 0.14), Vec3::new(0.25, 0.33, 0.14), Vec3::new(0.17, 0.26, 0.15)];
+/// The species tools/build_trees.py makes, as assets/trees names them.
+const SPECIES: [&str; 4] = ["spruce", "larch", "pine", "beech"];
+/// Within this many metres of the aircraft a tree is its real model; beyond,
+/// its impostor.
+const TREE_NEAR: f32 = 220.0;
+/// The impostors' tiles, metres: a mesh each, culled whole.
+const FOREST_TILE: f32 = 1000.0;
+/// The real trees are found by cells this wide.
+const TREE_CELL: f32 = 100.0;
 
-/// Trees on the forest map: dense near the airfield, where they are seen up
-/// close, sparser and larger further out, where the imagery's own colour
-/// carries the woods and the trees give them relief. A mesh per kilometre
-/// tile, which the renderer culls whole. Returns them and how many trees
-/// they hold.
-fn grow_forest(forest: &ForestMap) -> (Vec<Mesh>, usize) {
-    const TILE: f32 = 1000.0;
-    let mut meshes = Vec::new();
-    let tiles = (2.0 * forest.half / TILE) as i32;
-    let mut count = 0;
-    for tz in 0..tiles {
-        for tx in 0..tiles {
-            let (x0, z0) = (tx as f32 * TILE - forest.half, tz as f32 * TILE - forest.half);
-            let centre = Vec3::new(x0 + TILE * 0.5, 0.0, z0 + TILE * 0.5);
-            let far = (centre.length() - 3_000.0).max(0.0) / 5_000.0;
-            let spacing = 11.0 + 13.0 * far.min(1.0);
-            let steps = (TILE / spacing) as i32;
-            let mut mesh = Mesh::default();
-            for iz in 0..steps {
-                for ix in 0..steps {
-                    let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
-                    let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
-                    let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
-                    let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
-                    if hash(gx, gz, 7) >= forest.density(x, z) {
+/// One tree: where it stands, its size against the model's, its turn about
+/// the vertical and its species.
+struct Tree {
+    base: Vec3,
+    scale: f32,
+    turn: f32,
+    species: usize,
+}
+
+/// The woods: every tree, drawn near as its species' model and far as
+/// impostor tiles.
+pub(crate) struct Forest {
+    trees: Vec<Tree>,
+    /// The trees by TREE_CELL cell.
+    cells: std::collections::HashMap<(i32, i32), Vec<u32>>,
+    /// Per species, its model's mesh.
+    models: [u32; 4],
+    tiles: Vec<u32>,
+    /// Holds the impostor atlases the tiles draw with.
+    _atlases: Option<cheet_renderer::AssetMesh>,
+}
+
+impl Forest {
+    /// The trees on the forest map, their species by height above the
+    /// valley: broadleaf and pine low down, spruce on the slopes, larch up to
+    /// the tree line. Dense near the airfield, sparser and taller further out.
+    fn grow(renderer: &mut Renderer, forest: &ForestMap) -> Result<Self, String> {
+        let dir = std::path::Path::new("assets/trees");
+        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e} (run tools/build_trees.py)", dir.join(name).display()));
+        let info: serde_json::Value = serde_json::from_slice(&read("trees.json")?).map_err(|e| e.to_string())?;
+        let decode = |name: &str| cheet_scene::cheetmesh::decode(&read(name)?, &mut |name| Err(format!("no library {name}")));
+        let mut models = [0; 4];
+        for (k, name) in SPECIES.iter().enumerate() {
+            let mesh = decode(&format!("{name}.cheetmesh"))?.upload(renderer)?.untraced();
+            models[k] = crate::assets::next_mesh_id();
+            renderer.set_instance_mesh(models[k], mesh)?;
+        }
+        let impostors = SPECIES.iter().map(|name| decode(&format!("{name}-impostor.cheetmesh"))).collect::<Result<Vec<_>, _>>()?;
+        let shape = |k: usize| -> (Vec3, f32) {
+            let s = &info[SPECIES[k]];
+            let c = |i: usize| s["centre"][i].as_f64().unwrap_or(0.0) as f32;
+            (Vec3::new(c(0), c(1), c(2)), s["radius"].as_f64().unwrap_or(10.0) as f32)
+        };
+        let valley = ground_height(0.0, 0.0);
+        let mut trees = Vec::new();
+        let tiles_across = (2.0 * forest.half / FOREST_TILE) as i32;
+        let mut tile_meshes = Vec::new();
+        let mut template: Option<cheet_renderer::AssetMesh> = None;
+        let impostor_materials = |textured: bool| -> Result<Vec<Material>, String> {
+            impostors
+                .iter()
+                .map(|m| {
+                    let source = &m.materials[0];
+                    let mut material = source.material(|i| {
+                        Ok::<_, String>(if textured && i >= 0 {
+                            let t = &m.textures[i as usize];
+                            Some(cheet_renderer::TextureData { width: t.width, height: t.height, pixels: &t.pixels[..] })
+                        } else {
+                            None
+                        })
+                    })?;
+                    material.impostor_near = TREE_NEAR;
+                    Ok(material)
+                })
+                .collect()
+        };
+        let spacing_at = |far: f32| 11.0 + 13.0 * far.min(1.0);
+        for tz in 0..tiles_across {
+            for tx in 0..tiles_across {
+                let (x0, z0) = (tx as f32 * FOREST_TILE - forest.half, tz as f32 * FOREST_TILE - forest.half);
+                let centre = Vec3::new(x0 + FOREST_TILE * 0.5, 0.0, z0 + FOREST_TILE * 0.5);
+                let far = (centre.length() - 3_000.0).max(0.0) / 5_000.0;
+                let spacing = spacing_at(far);
+                let steps = (FOREST_TILE / spacing) as i32;
+                let mut mesh = Mesh::default();
+                for iz in 0..steps {
+                    for ix in 0..steps {
+                        let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
+                        let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
+                        let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
+                        let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
+                        if hash(gx, gz, 7) >= forest.density(x, z) {
+                            continue;
+                        }
+                        let ground = ground_height(x, z);
+                        let above = ground - valley;
+                        let roll = hash(gx, gz, 23);
+                        let species = if above < 150.0 {
+                            if roll < 0.45 { 3 } else if roll < 0.8 { 0 } else { 2 }
+                        } else if above < 700.0 {
+                            if roll < 0.7 { 0 } else if roll < 0.85 { 1 } else { 2 }
+                        } else if roll < 0.45 {
+                            1
+                        } else if roll < 0.8 {
+                            0
+                        } else {
+                            2
+                        };
+                        let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
+                        let tree = Tree { base: Vec3::new(x, ground - 0.4, z), scale: tall / 20.0, turn: hash(gx, gz, 19) * TAU, species };
+                        // The impostor: every corner at the crown's centre, its UV
+                        // the corner's signed half-size, which the shader turns
+                        // toward the view.
+                        let (c, r) = shape(species);
+                        let at = tree.base + c * tree.scale;
+                        let half = r * tree.scale;
+                        let tint = Vec3::splat(0.85 + 0.15 * hash(gx, gz, 17));
+                        let corner = |sx: f32, sy: f32| AssetVertex {
+                            position: at.to_array(),
+                            normal: [0.0, 1.0, 0.0],
+                            color: tint.to_array(),
+                            material: 0.0,
+                            uv: [sx * half, sy * half],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                        };
+                        if mesh.parts.len() < SPECIES.len() {
+                            mesh.parts.resize_with(SPECIES.len(), Vec::new);
+                        }
+                        let part = &mut mesh.parts[species];
+                        part.extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)]);
+                        part.extend([corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
+                        trees.push(tree);
+                    }
+                }
+                if mesh.parts.iter().all(Vec::is_empty) {
+                    continue;
+                }
+                // The atlases upload once, with the first tile; the others
+                // draw with its materials.
+                let (vertices, indices, ranges) = mesh.flatten();
+                if template.is_none() {
+                    template = Some(renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(true)?)?.untraced());
+                }
+                let first = template.as_ref().expect("made above");
+                let gpu = renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(false)?)?.untraced().sharing_materials(first)?;
+                let id = crate::assets::next_mesh_id();
+                renderer.set_instance_mesh(id, gpu)?;
+                tile_meshes.push(id);
+            }
+        }
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<u32>> = std::collections::HashMap::new();
+        for (i, t) in trees.iter().enumerate() {
+            cells.entry(((t.base.x / TREE_CELL).floor() as i32, (t.base.z / TREE_CELL).floor() as i32)).or_default().push(i as u32);
+        }
+        Ok(Self { trees, cells, models, tiles: tile_meshes, _atlases: template })
+    }
+
+    /// The impostor tiles, and the real trees near the aircraft, shifted as
+    /// the world is.
+    fn instances(&self, aircraft: Vec3, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
+        out.extend(self.tiles.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
+        let reach = (TREE_NEAR / TREE_CELL).ceil() as i32 + 1;
+        let (cx, cz) = ((aircraft.x / TREE_CELL).floor() as i32, (aircraft.z / TREE_CELL).floor() as i32);
+        for z in cz - reach..=cz + reach {
+            for x in cx - reach..=cx + reach {
+                let Some(list) = self.cells.get(&(x, z)) else { continue };
+                for &i in list {
+                    let t = &self.trees[i as usize];
+                    // As the impostor measures it: from the crown's middle.
+                    let middle = t.base + Vec3::Y * 10.0 * t.scale;
+                    if middle.distance(aircraft) >= TREE_NEAR {
                         continue;
                     }
-                    let base = Vec3::new(x, ground_height(x, z) - 0.4, z);
-                    let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
-                    let color = NEEDLES[(hash(gx, gz, 13) * 3.0) as usize % 3] * (0.8 + 0.4 * hash(gx, gz, 17));
-                    push_conifer(&mut mesh, base, tall * 0.2, tall, hash(gx, gz, 19) * TAU, color);
-                    count += 1;
+                    let m = Mat4::from_scale_rotation_translation(Vec3::splat(t.scale), Quat::from_rotation_y(t.turn), t.base - aircraft);
+                    out.push(AssetInstance::new(self.models[t.species], m.to_cols_array()));
                 }
-            }
-            if !mesh.parts.iter().all(Vec::is_empty) {
-                meshes.push(mesh);
             }
         }
     }
-    (meshes, count)
 }
-
-/// A conifer as a five-sided cone, crown to the ground: no trunk, no
-/// underside, which nothing sees.
-fn push_conifer(mesh: &mut Mesh, base: Vec3, radius: f32, height: f32, turn: f32, color: Vec3) {
-    let sides = 5;
-    let top = base + Vec3::Y * height;
-    let skirt = base + Vec3::Y * (height * 0.12);
-    let ring = |i: usize| {
-        let a = turn + TAU * i as f32 / sides as f32;
-        skirt + Vec3::new(a.cos() * radius, 0.0, a.sin() * radius)
-    };
-    let out = |v: Vec3| ((v - skirt).normalize() + Vec3::Y * 0.35).normalize();
-    for i in 0..sides {
-        let (p, q) = (ring(i), ring(i + 1));
-        mesh.tri(0, [top, q, p], [(out(p) + out(q)).normalize(), out(q), out(p)], color);
-    }
-}
-
 /// What grows at (`x`, `z`), as the ground's colour.
 fn land_color(x: f32, z: f32) -> Vec3 {
     let height = ground_height(x, z);
