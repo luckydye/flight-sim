@@ -789,7 +789,8 @@ impl App {
                 self.sim.state.rpm,
                 &mut self.instances,
             );
-            opened.world.instances(self.sim.state.position, &mut self.instances);
+            let eye = self.sim.state.position + self.view_offset();
+            opened.world.instances(self.sim.state.position, eye, &mut self.instances);
         }
 
         self.options.time = elapsed;

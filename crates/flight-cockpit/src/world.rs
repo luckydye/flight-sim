@@ -296,7 +296,9 @@ impl World {
     }
 
     /// The world's instances, shifted so the aircraft is at the origin.
-    pub fn instances(&self, aircraft: Vec3, out: &mut Vec<AssetInstance>) {
+    /// `eye` is the camera in the world: the real trees stand around it, as
+    /// the impostors fade out near it.
+    pub fn instances(&self, aircraft: Vec3, eye: Vec3, out: &mut Vec<AssetInstance>) {
         let transform = Mat4::from_translation(-aircraft).to_cols_array();
         out.extend(self.meshes.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
         if let Some(terrain) = &self.terrain {
@@ -308,7 +310,7 @@ impl World {
             }
         }
         if let Some(forest) = &self.forest {
-            forest.instances(aircraft, transform, out);
+            forest.instances(aircraft, eye, transform, out);
         }
     }
 }
@@ -836,12 +838,12 @@ impl Forest {
         Ok(Self { trees, cells, models, tiles: tile_meshes, _atlases: template })
     }
 
-    /// The impostor tiles, and the real trees near the aircraft, shifted as
+    /// The impostor tiles, and the real trees near the eye, shifted as
     /// the world is.
-    fn instances(&self, aircraft: Vec3, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
+    fn instances(&self, aircraft: Vec3, eye: Vec3, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
         out.extend(self.tiles.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
         let reach = (TREE_NEAR / TREE_CELL).ceil() as i32 + 1;
-        let (cx, cz) = ((aircraft.x / TREE_CELL).floor() as i32, (aircraft.z / TREE_CELL).floor() as i32);
+        let (cx, cz) = ((eye.x / TREE_CELL).floor() as i32, (eye.z / TREE_CELL).floor() as i32);
         for z in cz - reach..=cz + reach {
             for x in cx - reach..=cx + reach {
                 let Some(list) = self.cells.get(&(x, z)) else { continue };
@@ -849,7 +851,7 @@ impl Forest {
                     let t = &self.trees[i as usize];
                     // As the impostor measures it: from the crown's middle.
                     let middle = t.base + Vec3::Y * 10.0 * t.scale;
-                    if middle.distance(aircraft) >= TREE_NEAR {
+                    if middle.distance(eye) >= TREE_NEAR {
                         continue;
                     }
                     let m = Mat4::from_scale_rotation_translation(Vec3::splat(t.scale), Quat::from_rotation_y(t.turn), t.base - aircraft);
