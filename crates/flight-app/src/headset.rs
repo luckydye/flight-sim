@@ -377,6 +377,13 @@ impl App {
                     Vec3::new(-3_000.0, 120.0, -4_500.0),
                     0.75,
                 ),
+                // Low over the river (at Innsbruck), up it: what the water mirrors.
+                (
+                    "river",
+                    Vec3::new(725.0, 12.0, -800.0),
+                    Vec3::new(690.0, 4.0, -3_500.0),
+                    0.75,
+                ),
             ];
             for (view, eye, target, half) in views {
                 let eye = aircraft.transform_point3(eye);
@@ -408,10 +415,13 @@ impl App {
                 };
                 let camera = cheet_xr::eye_camera(to_world, fov, 0.1, XR_FAR);
                 // A few frames, for the history the reflections and exposure use.
+                // Each waited on, so the shadow pages the frame before marked
+                // are drawn by the next.
                 for _ in 0..8 {
                     opened
                         .renderer
                         .render_views(&[(&target_view, camera)], &frame)?;
+                    let _ = opened.renderer.device().poll(wgpu::PollType::wait_indefinitely());
                 }
                 let [width, height] = bench::SIZE;
                 let row = (width * 4).div_ceil(256) * 256;

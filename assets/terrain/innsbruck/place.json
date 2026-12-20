@@ -4,9 +4,22 @@
   "step": 50.0,
   "half_extent": 12000.0,
   "elevation": 579.0535281304066,
-  "chunks": 4,
+  "tiles": {
+    "levels": 4,
+    "cells": 60
+  },
   "detail": 10,
+  "detail_area": [
+    -800.0,
+    -2400.0,
+    800.0,
+    1600.0
+  ],
   "forest": {
+    "half_extent": 8000.0,
+    "cell": 10.0
+  },
+  "water": {
     "half_extent": 8000.0,
     "cell": 10.0
   }

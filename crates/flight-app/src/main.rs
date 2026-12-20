@@ -241,6 +241,7 @@ impl App {
             shadow_bias: 0.004,
             shadow_normal_bias: 0.004,
             shadow_softness: 0.35,
+            virtual_shadows: true,
             ..Default::default()
         };
         let cold = std::env::args().any(|a| a == "--cold");
@@ -695,18 +696,22 @@ impl App {
         }
 
         self.options.time = elapsed;
+        // The world is drawn around the aircraft: the shadow pages stay put
+        // in the world as it moves.
+        self.options.origin = self.sim.state.position.as_dvec3().to_array();
         if (now - self.last_title).as_secs_f32() >= TITLE_INTERVAL {
             self.set_title();
             self.last_title = now;
         }
     }
 
-    /// The cabin dome light, which turns with the aircraft.
+    /// The cabin dome light, which turns with the aircraft. Off: by day the
+    /// sun and sky light the cabin.
     fn dome_light(&self) -> Light {
         Light {
             position: (self.sim.state.orientation * Vec3::new(0.0, 0.22, 0.15)).to_array(),
             color: [1.0, 0.98, 0.94],
-            intensity: 2.2,
+            intensity: 0.0,
             radius: 3.0,
             source_radius: 0.2,
             shadow_clearance: 0.15,

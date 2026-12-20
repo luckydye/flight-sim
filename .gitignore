@@ -3,7 +3,9 @@ telemetry-*.csv
 *.ppm
 .DS_Store
 
-# Real-world terrain: downloaded tiles and the meshes built from them (imagery © Esri).
+# Real-world terrain: downloaded tiles and the meshes built from them (imagery ï¿½ Esri).
 assets/terrain/cache/
 assets/terrain/*/terrain-*.cheetmesh
 assets/terrain/*/detail-*.cheetmesh
+assets/terrain/*/tile-*.cheetmesh
+assets/terrain/*/reflect.cheetmesh

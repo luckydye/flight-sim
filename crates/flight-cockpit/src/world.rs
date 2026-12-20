@@ -58,7 +58,51 @@ const ROOFS: [Vec3; 3] = [Vec3::new(0.58, 0.24, 0.16), Vec3::new(0.42, 0.20, 0.1
 
 /// The world's meshes, registered with the renderer.
 pub struct World {
+    /// Drawn every frame.
     meshes: Vec<u32>,
+    /// A real place's ground, drawn as the aircraft's distance picks.
+    terrain: Option<Terrain>,
+}
+
+/// How near a tile must be, in its own widths, to give way to its four
+/// children: at 2, every tile spans at most half its distance, so its
+/// samples lie at most 1/120 of the way to it apart.
+const SPLIT: f32 = 2.0;
+
+/// A real place's ground as tools/fetch_terrain.py writes it: a quadtree
+/// of tiles, the place at level 0, each level's tiles row by row.
+struct Terrain {
+    half: f32,
+    levels: Vec<Vec<u32>>,
+    /// The sharp patches' rectangle (x0, z0, x1, z1), cut out of the leaves:
+    /// tiles over it always give way down to them, as the patches always draw.
+    detail: [f32; 4],
+    /// The whole place, coarse and coloured, for the traced reflections.
+    reflected: Option<u32>,
+}
+
+impl Terrain {
+    /// The tiles to draw from tile (tx, tz) of level down.
+    fn pick(&self, aircraft: Vec3, level: usize, tx: usize, tz: usize, out: &mut Vec<u32>) {
+        let across = 1usize << level;
+        let side = 2.0 * self.half / across as f32;
+        let (x0, z0) = (-self.half + tx as f32 * side, -self.half + tz as f32 * side);
+        let (x1, z1) = (x0 + side, z0 + side);
+        let away = Vec3::new(
+            (x0 - aircraft.x).max(aircraft.x - x1).max(0.0),
+            aircraft.y.max(0.0),
+            (z0 - aircraft.z).max(aircraft.z - z1).max(0.0),
+        );
+        let [dx0, dz0, dx1, dz1] = self.detail;
+        let detail = x0 < dx1 && dx0 < x1 && z0 < dz1 && dz0 < z1;
+        if level + 1 < self.levels.len() && (detail || away.length() < SPLIT * side) {
+            for child in 0..4 {
+                self.pick(aircraft, level + 1, 2 * tx + (child & 1), 2 * tz + (child >> 1), out);
+            }
+        } else {
+            out.push(self.levels[level][tz * across + tx]);
+        }
+    }
 }
 
 /// Triangles by material, as one asset mesh draws them.
@@ -147,38 +191,70 @@ impl World {
             half_extent: number("half_extent")? as f32,
             heights,
         });
-        let mut meshes = Vec::new();
-        // The chunks, then the sharp patches around the airport cut out of them.
-        let detail = info["detail"].as_u64().unwrap_or(0) as usize;
-        let files = (0..number("chunks")? as usize)
-            .map(|i| format!("terrain-{i}.cheetmesh"))
-            .chain((0..detail).map(|i| format!("detail-{i}.cheetmesh")));
-        for name in files {
-            let file = read(&name)?;
+        let mut load = |name: &str, traced: bool| -> Result<u32, String> {
+            let file = read(name)?;
             let mesh = cheet_scene::cheetmesh::decode(&file, &mut |name| Err(format!("no library {name}")))?;
+            let mesh = mesh.upload(renderer)?;
             let id = crate::assets::next_mesh_id();
-            renderer.set_instance_mesh(id, mesh.upload(renderer)?.untraced())?;
-            meshes.push(id);
+            renderer.set_instance_mesh(id, if traced { mesh } else { mesh.untraced() })?;
+            Ok(id)
+        };
+        let tiles = &info["tiles"];
+        let levels = tiles["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
+        let levels = (0..levels)
+            .map(|level| {
+                let across = 1usize << level;
+                (0..across * across).map(|i| load(&format!("tile-{level}-{}-{}.cheetmesh", i / across, i % across), false)).collect()
+            })
+            .collect::<Result<Vec<Vec<u32>>, String>>()?;
+        // The sharp patches around the airport, cut out of the leaves.
+        let mut meshes = Vec::new();
+        for i in 0..info["detail"].as_u64().unwrap_or(0) {
+            meshes.push(load(&format!("detail-{i}.cheetmesh"), false)?);
         }
+        let area = |i: usize| info["detail_area"][i].as_f64().map(|v| v as f32);
+        let detail = match (area(0), area(1), area(2), area(3)) {
+            (Some(x0), Some(z0), Some(x1), Some(z1)) => [x0, z0, x1, z1],
+            _ => [0.0; 4],
+        };
+        // The mountains a river or the glass shows, coarse enough to trace.
+        let reflected = load("reflect.cheetmesh", true).ok();
+        let terrain = Terrain { half: number("half_extent")? as f32, levels, detail, reflected };
         // Only the runway's paint: the imagery has the paving, taxiways,
         // aprons and buildings.
         let mut out = Vec::new();
         build_world_markings(&mut out, Pose::IDENTITY);
         let mut airfield = Mesh::default();
         airfield.greybox(&out);
-        meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, ..Default::default() }])?);
+        // Paint on the runway, which casts no shadow of its own.
+        meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?);
         if let (Ok(map), Some(half), Some(cell)) = (
             read("forest.bin"),
             info["forest"]["half_extent"].as_f64(),
             info["forest"]["cell"].as_f64(),
         ) {
             let forest = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
-            let mut trees = Mesh::default();
-            let count = grow_forest(&forest, &mut trees);
-            eprintln!("Forest: {count} trees");
-            meshes.push(trees.upload(renderer, &[Material { roughness: 0.9, double_sided: false, ..Default::default() }])?);
+            // A mesh per tile, so a shadow page draws only the trees over it.
+            let (tiles, count) = grow_forest(&forest);
+            eprintln!("Forest: {count} trees in {} tiles", tiles.len());
+            for trees in tiles {
+                meshes.push(trees.upload(renderer, &[Material { roughness: 0.9, double_sided: false, ..Default::default() }])?);
+            }
         }
-        Ok(Self { meshes })
+        if let (Ok(map), Some(half), Some(cell)) = (
+            read("water.bin"),
+            info["water"]["half_extent"].as_f64(),
+            info["water"]["cell"].as_f64(),
+        ) {
+            let water = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
+            let mut surface = Mesh::default();
+            let area = build_water(&water, &mut surface);
+            eprintln!("Water: {:.2} km²", area / 1e6);
+            // Glacial meltwater: green-grey, not the blue of a lake.
+            let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
+            meshes.push(surface.upload(renderer, &[material])?);
+        }
+        Ok(Self { meshes, terrain: Some(terrain) })
     }
 
     fn generated(renderer: &mut Renderer) -> Result<Self, String> {
@@ -198,13 +274,21 @@ impl World {
         build_airfield(&mut airfield);
         // The greybox builders' winding is not to be trusted.
         meshes.push(airfield.upload(renderer, &[Material { double_sided: true, ..ground() }])?);
-        Ok(Self { meshes })
+        Ok(Self { meshes, terrain: None })
     }
 
     /// The world's instances, shifted so the aircraft is at the origin.
     pub fn instances(&self, aircraft: Vec3, out: &mut Vec<AssetInstance>) {
         let transform = Mat4::from_translation(-aircraft).to_cols_array();
         out.extend(self.meshes.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
+        if let Some(terrain) = &self.terrain {
+            let mut tiles = Vec::new();
+            terrain.pick(aircraft, 0, 0, 0, &mut tiles);
+            out.extend(tiles.into_iter().map(|mesh| AssetInstance::new(mesh, transform)));
+            if let Some(mesh) = terrain.reflected {
+                out.push(AssetInstance { reflected_only: true, ..AssetInstance::new(mesh, transform) });
+            }
+        }
     }
 }
 
@@ -227,6 +311,131 @@ impl ForestMap {
     }
 }
 
+/// How far the water lies above the ground it covers at least: deep enough
+/// that its body hides the imagery's river beneath, so it reads dark rather
+/// than shallow, yet too little to see as a ledge.
+const WATER_DEPTH: f32 = 2.0;
+/// The water's level is the highest ground within this many metres along it,
+/// averaged over as far again: a river's surface runs smooth over its bed,
+/// and the elevation data's bumps would otherwise tilt it as steeply as the
+/// water shader takes for a fall, whitening it.
+const WATER_LEVEL_REACH: f32 = 150.0;
+
+/// The water map's (a place's rivers and lakes) surface: a sheet over the
+/// ground, at WATER_DEPTH over the highest of it nearby, sloping down the
+/// river smoothly. The map holds each cell's share of water; between cell
+/// centres the share is taken as linear and the sheet cut where it crosses
+/// one half (marching triangles), so the shore runs smoothly instead of in
+/// steps. Returns the area, m².
+fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
+    const SHORE: f32 = 0.5;
+    let n = water.size;
+    let share = |c: usize, r: usize| f32::from(water.map[r * n + c]) / 255.0 - SHORE;
+    let centre = |i: usize| (i as f32 + 0.5) * water.cell - water.half;
+    let level = water_level(water, &|c, r| share(c, r) > -SHORE * 0.5, &|c, r| ground_height(centre(c), centre(r)));
+    let at = |x: f32, z: f32| {
+        // Between the cells' levels, as the share is.
+        let (gx, gz) = ((x + water.half) / water.cell - 0.5, (z + water.half) / water.cell - 0.5);
+        let (c, r) = ((gx.floor().max(0.0) as usize).min(n - 2), (gz.floor().max(0.0) as usize).min(n - 2));
+        let (u, v) = ((gx - c as f32).clamp(0.0, 1.0), (gz - r as f32).clamp(0.0, 1.0));
+        let l = |c: usize, r: usize| level[r * n + c];
+        let y = (l(c, r) * (1.0 - u) + l(c + 1, r) * u) * (1.0 - v) + (l(c, r + 1) * (1.0 - u) + l(c + 1, r + 1) * u) * v;
+        Vec3::new(x, y, z)
+    };
+    let mut area = 0.0;
+    let mut part = |corners: [(f32, f32, f32); 3], mesh: &mut Mesh| {
+        // The triangle clipped to where the share is over one half.
+        let mut poly: Vec<(f32, f32)> = Vec::with_capacity(4);
+        for i in 0..3 {
+            let (x0, z0, s0) = corners[i];
+            let (x1, z1, s1) = corners[(i + 1) % 3];
+            if s0 >= 0.0 {
+                poly.push((x0, z0));
+            }
+            if (s0 >= 0.0) != (s1 >= 0.0) {
+                let t = s0 / (s0 - s1);
+                poly.push((x0 + (x1 - x0) * t, z0 + (z1 - z0) * t));
+            }
+        }
+        for k in 1..poly.len().saturating_sub(1) {
+            let [a, b, c] = [poly[0], poly[k], poly[k + 1]].map(|(x, z)| at(x, z));
+            area += 0.5 * ((b - a).cross(c - a)).y.abs();
+            // Calm water faces straight up whatever the river's fall.
+            mesh.tri(0, [a, b, c], [Vec3::Y; 3], Vec3::ONE);
+        }
+    };
+    for r in 0..n - 1 {
+        for c in 0..n - 1 {
+            let s = [share(c, r), share(c, r + 1), share(c + 1, r + 1), share(c + 1, r)];
+            if s.iter().all(|&v| v < 0.0) {
+                continue;
+            }
+            let (x0, x1, z0, z1) = (centre(c), centre(c + 1), centre(r), centre(r + 1));
+            // a (x0,z0), b (x0,z1), c (x1,z1), d (x1,z0): counter-clockwise
+            // from above, as the terrain's.
+            let (a, b, cc, d) = ((x0, z0, s[0]), (x0, z1, s[1]), (x1, z1, s[2]), (x1, z0, s[3]));
+            part([a, b, cc], mesh);
+            part([a, cc, d], mesh);
+        }
+    }
+    area
+}
+
+/// Per cell of the water map, the water's level: over each wet cell, the
+/// highest ground of the wet cells within WATER_LEVEL_REACH, averaged over
+/// the wet cells as far again, plus WATER_DEPTH. Each wet cell lies within
+/// reach of every cell averaged, so the level is never under its own ground.
+/// Dry cells next to water take their wet neighbours' level, for the shore.
+fn water_level(water: &ForestMap, wet: &dyn Fn(usize, usize) -> bool, ground: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
+    let n = water.size;
+    let reach = (WATER_LEVEL_REACH / water.cell).round() as usize;
+    let mut top = vec![f32::NEG_INFINITY; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            if wet(c, r) {
+                top[r * n + c] = ground(c, r);
+            }
+        }
+    }
+    // Highest, along rows then columns (a square window).
+    let window_max = |grid: &[f32], along_rows: bool| -> Vec<f32> {
+        let mut out = vec![f32::NEG_INFINITY; n * n];
+        for a in 0..n {
+            for b in 0..n {
+                let at = |k: usize| if along_rows { a * n + k } else { k * n + a };
+                let mut m = f32::NEG_INFINITY;
+                for k in b.saturating_sub(reach)..(b + reach + 1).min(n) {
+                    m = m.max(grid[at(k)]);
+                }
+                out[at(b)] = m;
+            }
+        }
+        out
+    };
+    let top = window_max(&window_max(&top, true), false);
+    // Mean of the wet cells' highest, the same window, by summed areas.
+    let mut sum = vec![0.0f64; (n + 1) * (n + 1)];
+    let mut count = vec![0u32; (n + 1) * (n + 1)];
+    for r in 0..n {
+        for c in 0..n {
+            let (v, k) = if wet(c, r) { (top[r * n + c] as f64, 1) } else { (0.0, 0) };
+            let i = (r + 1) * (n + 1) + c + 1;
+            sum[i] = v + sum[i - 1] + sum[i - n - 1] - sum[i - n - 2];
+            count[i] = k + count[i - 1] + count[i - n - 1] - count[i - n - 2];
+        }
+    }
+    let mut level = vec![0.0; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            let (r0, r1, c0, c1) = (r.saturating_sub(reach), (r + reach + 1).min(n), c.saturating_sub(reach), (c + reach + 1).min(n));
+            let box_of = |g: &dyn Fn(usize) -> f64| g(r1 * (n + 1) + c1) - g(r0 * (n + 1) + c1) - g(r1 * (n + 1) + c0) + g(r0 * (n + 1) + c0);
+            let k = box_of(&|i| f64::from(count[i]));
+            level[r * n + c] = if k > 0.0 { (box_of(&|i| sum[i]) / k) as f32 + WATER_DEPTH } else { ground(c, r) + WATER_DEPTH };
+        }
+    }
+    level
+}
+
 /// Spruce, larch and pine at Alpine colours, sRGB.
 // Real needles reflect 5-10% of light: darker still, and the sky's
 // reflection is all a crown shows.
@@ -234,11 +443,12 @@ const NEEDLES: [Vec3; 3] = [Vec3::new(0.20, 0.30, 0.14), Vec3::new(0.25, 0.33, 0
 
 /// Trees on the forest map: dense near the airfield, where they are seen up
 /// close, sparser and larger further out, where the imagery's own colour
-/// carries the woods and the trees give them relief. Tile by tile, so each
-/// stretch of the mesh's index buffer is one patch of ground the renderer
-/// can cull. Returns how many it grew.
-fn grow_forest(forest: &ForestMap, mesh: &mut Mesh) -> usize {
-    const TILE: f32 = 500.0;
+/// carries the woods and the trees give them relief. A mesh per kilometre
+/// tile, which the renderer culls whole. Returns them and how many trees
+/// they hold.
+fn grow_forest(forest: &ForestMap) -> (Vec<Mesh>, usize) {
+    const TILE: f32 = 1000.0;
+    let mut meshes = Vec::new();
     let tiles = (2.0 * forest.half / TILE) as i32;
     let mut count = 0;
     for tz in 0..tiles {
@@ -248,6 +458,7 @@ fn grow_forest(forest: &ForestMap, mesh: &mut Mesh) -> usize {
             let far = (centre.length() - 3_000.0).max(0.0) / 5_000.0;
             let spacing = 11.0 + 13.0 * far.min(1.0);
             let steps = (TILE / spacing) as i32;
+            let mut mesh = Mesh::default();
             for iz in 0..steps {
                 for ix in 0..steps {
                     let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
@@ -260,13 +471,16 @@ fn grow_forest(forest: &ForestMap, mesh: &mut Mesh) -> usize {
                     let base = Vec3::new(x, ground_height(x, z) - 0.4, z);
                     let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
                     let color = NEEDLES[(hash(gx, gz, 13) * 3.0) as usize % 3] * (0.8 + 0.4 * hash(gx, gz, 17));
-                    push_conifer(mesh, base, tall * 0.2, tall, hash(gx, gz, 19) * TAU, color);
+                    push_conifer(&mut mesh, base, tall * 0.2, tall, hash(gx, gz, 19) * TAU, color);
                     count += 1;
                 }
             }
+            if !mesh.parts.iter().all(Vec::is_empty) {
+                meshes.push(mesh);
+            }
         }
     }
-    count
+    (meshes, count)
 }
 
 /// A conifer as a five-sided cone, crown to the ground: no trunk, no
