@@ -365,7 +365,8 @@ def write_bmp(path, rgb):
 # this big. Each cell holds the share of it that is water, 0 to 255. The
 # imagery alone can't tell the glacial Inn's milky grey from roads and roofs.
 WATER_CELL = 10.0
-OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
+OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter",
+                 "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
 
 
 def water_areas(place):
@@ -456,10 +457,277 @@ def water_map(place, imagery, ox, oy, debug=None):
 WATER_SUPERSAMPLE = 4
 
 
+# Buildings: OpenStreetMap's footprints (ODbL), raised to the heights Land
+# Tirol's airborne laser scan measures over them (CC BY 4.0, © Land Tirol):
+# the surface model, roofs and all, less the bare ground beneath. Within each
+# footprint the scan gives the eaves (a low percentile), the ridge (a high
+# one), and whether the roof is flat or pitched and which way its ridge runs:
+# whichever of the footprint's two axes the heights fall away from best.
+# Written as buildings.bin, the footprints in engine (x, z), which the game
+# raises into walls and roofs.
+BUILDING_HALF = FOREST_HALF
+ALS_WCS = "https://gis.tirol.gv.at/arcgis/services/Service_Public/terrain/MapServer/WCSServer"
+# The scan in tiles this many degrees across (about 750 m), at about 1 m.
+ALS_TILE = (0.007, 0.01)
+ALS_PIXELS = (780, 755)
+# Roof colours the imagery's are matched to (sRGB): tiled, weathered,
+# slate, metal, gravel, and the dark of a tar roof.
+ROOF_PALETTE = np.array([(150, 78, 58), (112, 74, 60), (92, 92, 96), (140, 142, 144), (175, 170, 160), (70, 68, 66)], np.float32)
+
+
+def overpass(query, path, label, attempts=9):
+    """An Overpass query's elements, cached at path; tiles too large for one
+    query are the caller's to split."""
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))["elements"]
+    for attempt in range(attempts):
+        url = OVERPASS_URLS[attempt % len(OVERPASS_URLS)]
+        try:
+            request = urllib.request.Request(url, data=("data=" + urllib.parse.quote(query)).encode(),
+                                             headers={"User-Agent": AGENT})
+            with urllib.request.urlopen(request, timeout=400) as response:
+                body = response.read()
+            elements = json.loads(body)["elements"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return elements
+        except Exception as error:  # noqa: BLE001
+            print(f"[{label}] {url}: {str(error)[:100]}", flush=True)
+            if attempt + 1 < attempts:
+                time.sleep(5 + 5 * attempt)
+    raise RuntimeError(f"[{label}] Overpass failed")
+
+
+def building_footprints(place):
+    """OSM buildings around the place: (outer ring as (lat, lon) arrays, tags)."""
+    h = BUILDING_HALF + 500
+    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    split = 4
+    la = np.linspace(lat.min(), lat.max(), split + 1)
+    lo = np.linspace(lon.min(), lon.max(), split + 1)
+    seen = {}
+
+    def area(name, la0, la1, lo0, lo1, depth):
+        # A tile the servers can't answer in one go (the city's centre),
+        # in quarters.
+        bbox = f"{la0:.5f},{lo0:.5f},{la1:.5f},{lo1:.5f}"
+        query = f"[out:json][timeout:180];(way[building]({bbox});relation[building]({bbox}););out tags geom;"
+        try:
+            elements = overpass(query, CACHE / "osm" / f"{place.key}-buildings-{name}.json", "buildings", 3 if depth < 2 else 9)
+        except RuntimeError:
+            if depth >= 2:
+                raise
+            ma, mo = (la0 + la1) / 2, (lo0 + lo1) / 2
+            for q, (a0, a1, o0, o1) in enumerate([(la0, ma, lo0, mo), (la0, ma, mo, lo1), (ma, la1, lo0, mo), (ma, la1, mo, lo1)]):
+                area(f"{name}-{q}", a0, a1, o0, o1, depth + 1)
+            return
+        for e in elements:
+            seen[(e["type"], e["id"])] = e
+
+    for i in range(split):
+        for j in range(split):
+            area(f"{i}-{j}", la[i], la[i + 1], lo[j], lo[j + 1], 0)
+    out = []
+    for e in seen.values():
+        if e["type"] == "way":
+            rings = [e.get("geometry", [])]
+        else:
+            rings = [m.get("geometry", []) for m in e.get("members", []) if m.get("type") == "way" and m.get("role") == "outer"]
+        for ring in rings:
+            if len(ring) >= 4:
+                out.append((np.array([p["lat"] for p in ring]), np.array([p["lon"] for p in ring]), e.get("tags", {})))
+    return out
+
+
+def als_tile(key, kind, ti, tj):
+    """One tile of the laser scan's ground (7) or surface (8) model, heights
+    top-down, and its (lat top, lon left)."""
+    lat0, lon0 = ti * ALS_TILE[0], tj * ALS_TILE[1]
+    lat1, lon1 = lat0 + ALS_TILE[0], lon0 + ALS_TILE[1]
+    url = (f"{ALS_WCS}?service=WCS&version=1.0.0&request=GetCoverage&coverage={kind}&crs=EPSG:4326&response_crs=EPSG:4326"
+           f"&bbox={lon0:.4f},{lat0:.4f},{lon1:.4f},{lat1:.4f}&width={ALS_PIXELS[1]}&height={ALS_PIXELS[0]}&format=GeoTIFF")
+    path = fetch(url, CACHE / "als" / f"{kind}-{ti}-{tj}.tif")
+    return read_tiff(path.read_bytes()), lat1, lon0
+
+
+def read_tiff(b):
+    """An uncompressed single-band GeoTIFF's samples, as float32 rows."""
+    if b[:4] != b"II*\0":
+        raise RuntimeError(f"not a TIFF: {b[:80]!r}")
+    off = struct.unpack_from("<I", b, 4)[0]
+    tags = {}
+    size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 11: 4, 12: 8, 16: 8}
+    fmt = {1: "B", 3: "H", 4: "I", 11: "f", 12: "d", 16: "Q"}
+    for i in range(struct.unpack_from("<H", b, off)[0]):
+        tag, typ, count, value = struct.unpack_from("<HHII", b, off + 2 + 12 * i)
+        if typ in fmt:
+            at = off + 2 + 12 * i + 8 if size[typ] * count <= 4 else value
+            tags[tag] = struct.unpack_from("<" + fmt[typ] * count, b, at)
+    w, h = tags[256][0], tags[257][0]
+    if tags.get(259, (1,))[0] != 1:
+        raise RuntimeError("compressed TIFF")
+    dtype = {(32, 3): "<f4", (16, 2): "<i2", (32, 2): "<i4", (16, 1): "<u2"}[(tags[258][0], tags.get(339, (1,))[0])]
+    if 273 in tags:
+        data = b"".join(b[o:o + c] for o, c in zip(tags[273], tags[279]))
+        return np.frombuffer(data, dtype).reshape(h, w).astype(np.float32)
+    tw, th = tags[322][0], tags[323][0]
+    across = (w + tw - 1) // tw
+    a = np.zeros((((h + th - 1) // th) * th, across * tw), dtype)
+    for k, (o, c) in enumerate(zip(tags[324], tags[325])):
+        r, q = divmod(k, across)
+        a[r * th:(r + 1) * th, q * tw:(q + 1) * tw] = np.frombuffer(b[o:o + c], dtype).reshape(th, tw)
+    return a[:h, :w].astype(np.float32)
+
+
+def polygon_mask(px, py, w, h):
+    """Pixels (w, h) whose centre is inside the ring of pixel coordinates."""
+    flips = np.zeros((h, w + 1), np.int32)
+    for i in range(len(px) - 1):
+        x0, y0, x1, y1 = px[i] - 0.5, py[i] - 0.5, px[i + 1] - 0.5, py[i + 1] - 0.5
+        if y0 == y1:
+            continue
+        rows = np.arange(max(math.ceil(min(y0, y1)), 0), min(math.ceil(max(y0, y1)), h))
+        if len(rows):
+            xs = x0 + (rows - y0) * (x1 - x0) / (y1 - y0)
+            np.add.at(flips, (rows, np.clip(np.ceil(xs).astype(int), 0, w)), 1)
+    return (np.cumsum(flips, 1)[:, :w] % 2).astype(bool)
+
+
+def buildings(place, imagery, ox, oy):
+    """buildings.bin: per building, its kind, heights, colours and ring."""
+    footprints = building_footprints(place)
+    metres_lat = math.radians(1) * EARTH
+    metres_lon = metres_lat * math.cos(math.radians(place.lat))
+    # Group by scan tile, so each tile is read once.
+    by_tile = {}
+    for k, (lat, lon, tags) in enumerate(footprints):
+        x, z = engine_xz(place, lat, lon)
+        if np.abs(x).max() > BUILDING_HALF or np.abs(z).max() > BUILDING_HALF:
+            continue
+        by_tile.setdefault((int(math.floor(lat.mean() / ALS_TILE[0])), int(math.floor(lon.mean() / ALS_TILE[1]))), []).append(k)
+    print(f"[buildings] {len(footprints)} footprints, {sum(map(len, by_tile.values()))} in range over {len(by_tile)} scan tiles", flush=True)
+    records = []
+    kinds = [0, 0, 0]
+    for done, ((ti, tj), members) in enumerate(sorted(by_tile.items())):
+        try:
+            (ground, top, left), (surface, _, _) = als_tile(place.key, 7, ti, tj), als_tile(place.key, 8, ti, tj)
+        except Exception as error:  # noqa: BLE001
+            print(f"[buildings] scan tile {ti},{tj}: {error}", flush=True)
+            ground = surface = None
+        if ground is not None:
+            above = surface - ground
+            above[~np.isfinite(above) | (np.abs(above) > 400)] = np.nan
+            sy, sx = ALS_TILE[0] / ALS_PIXELS[0], ALS_TILE[1] / ALS_PIXELS[1]
+        for k in members:
+            lat, lon, tags = footprints[k]
+            x, z = engine_xz(place, lat, lon)
+            # The footprint's own axes: the longest edge's direction, and
+            # across it, in metres east and north.
+            east, north = (lon - lon.mean()) * metres_lon, (lat - lat.mean()) * metres_lat
+            edges = np.hypot(np.diff(east), np.diff(north))
+            e = int(np.argmax(edges))
+            angle = math.atan2(north[e + 1] - north[e], east[e + 1] - east[e])
+            area = abs(np.sum(east[:-1] * north[1:] - east[1:] * north[:-1])) / 2
+            if area < 12:
+                continue
+            eave, ridge, kind, along = 0.0, 0.0, 0, True
+            if ground is not None:
+                px, py = (lon - left) / sx, (top - lat) / sy
+                c0, c1 = max(int(px.min()) - 1, 0), min(int(px.max()) + 2, above.shape[1])
+                r0, r1 = max(int(py.min()) - 1, 0), min(int(py.max()) + 2, above.shape[0])
+                if c1 - c0 > 1 and r1 - r0 > 1:
+                    mask = polygon_mask(px - c0, py - r0, c1 - c0, r1 - r0)
+                    # A pixel in from the walls, so eaves and gutters' edges
+                    # don't read as ground.
+                    inner = mask.copy()
+                    inner[1:-1, 1:-1] &= mask[:-2, 1:-1] & mask[2:, 1:-1] & mask[1:-1, :-2] & mask[1:-1, 2:]
+                    if inner.sum() >= 6:
+                        mask = inner
+                    values = above[r0:r1, c0:c1][mask]
+                    ok = np.isfinite(values)
+                    if ok.sum() >= 4:
+                        v = values[ok]
+                        eave, ridge = float(np.percentile(v, 15)), float(np.percentile(v, 97))
+                        # Which axis the roof falls across: the heights'
+                        # spread explained by distance from each midline.
+                        yy, xx = np.nonzero(mask)
+                        yy, xx = yy[ok], xx[ok]
+                        pe = (xx + c0 + 0.5) * sx + left
+                        pn = top - (yy + r0 + 0.5) * sy
+                        de = (pe - lon.mean()) * metres_lon
+                        dn = (pn - lat.mean()) * metres_lat
+                        u = de * math.cos(angle) + dn * math.sin(angle)
+                        w = -de * math.sin(angle) + dn * math.cos(angle)
+                        def fit(d):
+                            d = np.abs(d - (d.max() + d.min()) / 2)
+                            if np.ptp(d) < 1:
+                                return 0.0
+                            return float(abs(np.corrcoef(d, v)[0, 1])) if np.std(v) > 0 else 0.0
+                        fu, fw = fit(u), fit(w)
+                        pitched = ridge - eave > 1.2 and max(fu, fw) > 0.45 and area < 2500
+                        shape = tags.get("roof:shape")
+                        if shape == "flat":
+                            pitched = False
+                        elif shape in ("gabled", "hipped", "half-hipped") and ridge - eave > 0.8:
+                            pitched = True
+                        kind = 1 if pitched else 0
+                        along = fw >= fu
+                        if not pitched:
+                            eave = ridge = float(np.percentile(v, 60))
+            if eave < 2.0:
+                # No scan, or the scan sees only ground (a building since
+                # torn down, or mapped where none stands yet): from the tags.
+                levels = tags.get("building:levels", "")
+                height = tags.get("height", "").replace("m", "").strip()
+                try:
+                    eave = ridge = float(height) if height else 3.0 * float(levels) + 1.0
+                except ValueError:
+                    eave = ridge = 7.0 if area > 60 else 3.0
+                kind = 0
+            kinds[kind] += 1
+            # Roof colour: the imagery's mean over the footprint, matched to
+            # the palette.
+            mx, my = mercator(lat, lon, IMAGE_ZOOM)
+            ix = np.clip((mx - ox).astype(int), 0, imagery.shape[1] - 1)
+            iy = np.clip((my - oy).astype(int), 0, imagery.shape[0] - 1)
+            box = imagery[iy.min():iy.max() + 1, ix.min():ix.max() + 1].reshape(-1, 3).astype(np.float32)
+            mean = box.mean(0) if len(box) else ROOF_PALETTE[2]
+            roof = int(np.argmin(np.sum((ROOF_PALETTE - mean) ** 2, 1) / np.maximum(ROOF_PALETTE.sum(1), 1)))
+            wall = k % 4
+            ring = np.stack([x, z], 1).astype("<f4")
+            if np.allclose(ring[0], ring[-1]):
+                ring = ring[:-1]
+            # Counter-clockwise seen from above (+y): in (x, z), clockwise.
+            signed = np.sum(ring[:, 0] * np.roll(ring[:, 1], -1) - np.roll(ring[:, 0], -1) * ring[:, 1])
+            if signed > 0:
+                ring = ring[::-1]
+            # Ridge direction in engine (x, z): the footprint's axis.
+            ax, az = engine_xz(place, lat.mean() + math.sin(angle) / metres_lat, lon.mean() + math.cos(angle) / metres_lon)
+            cx, cz = engine_xz(place, lat.mean(), lon.mean())
+            direction = math.atan2(float(az - cz), float(ax - cx)) + (0 if along else math.pi / 2)
+            records.append(struct.pack("<HBBBxff f", len(ring), kind, roof, wall, eave, ridge, direction) + ring.tobytes())
+        if done % 20 == 0:
+            print(f"[buildings] {done + 1}/{len(by_tile)} scan tiles, {len(records)} buildings", flush=True)
+    print(f"[buildings] {len(records)} buildings: {kinds[0]} flat, {kinds[1]} pitched", flush=True)
+    return b"BLDG" + struct.pack("<II", 1, len(records)) + b"".join(records)
+
+
+def buildings_only(key):
+    """Remake only buildings.bin."""
+    places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
+    place = Place(key, places[key])
+    out = ROOT / "assets" / "terrain" / key
+    imagery, ox, oy = mosaic(place, IMAGE_ZOOM, IMAGE_URL, "imagery", raw=False)
+    (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
+    print(f"[done] {out / 'buildings.bin'}", flush=True)
+
+
 def main():
     key = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "innsbruck"
     if "--water" in sys.argv:
         return water_only(key)
+    if "--buildings" in sys.argv:
+        return buildings_only(key)
     places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
     place = Place(key, places[key])
     out = ROOT / "assets" / "terrain" / key
@@ -516,6 +784,7 @@ def main():
     write_chunk(out / "reflect.cheetmesh", grid[every, every], normals[every, every], samples, samples, None, colors=colors)
     (out / "forest.bin").write_bytes(forest_map(place, imagery, ox, oy, grid).tobytes())
     (out / "water.bin").write_bytes(water_map(place, imagery, ox, oy).tobytes())
+    (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
     del imagery
 
     detail, ox, oy = mosaic(place, DETAIL_ZOOM, IMAGE_URL, "imagery", raw=False, area=(dx0, dx1, dz0, dz1))

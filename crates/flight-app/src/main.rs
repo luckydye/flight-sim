@@ -254,7 +254,7 @@ impl App {
             virtual_shadows: true,
             ..Default::default()
         };
-        let cold = std::env::args().any(|a| a == "--cold");
+        let cold = cold_start();
         let sim = if cold {
             FlightSim::new_cold_and_dark()
         } else {
@@ -711,7 +711,8 @@ impl App {
     }
 
     fn reset(&mut self) {
-        self.sim.reset_on_runway();
+        // Back to how the game started: cold and dark, or running.
+        self.sim = if cold_start() { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
         self.yoke = Grab2Axis::new(YOKE_RADIUS);
         self.yoke_roll = 0.0;
         self.yoke_pitch = 0.0;
@@ -1089,4 +1090,10 @@ fn main() -> Result<(), String> {
         .run_app(&mut app)
         .map_err(|e| e.to_string())?;
     app.error.map_or(Ok(()), Err)
+}
+
+/// Cold and dark unless asked otherwise (--running): the engine is started
+/// from the cockpit. Shots and the bench want it turning, as they always had.
+fn cold_start() -> bool {
+    !std::env::args().any(|a| a == "--running" || a == "--shot" || a.starts_with("--bench"))
 }

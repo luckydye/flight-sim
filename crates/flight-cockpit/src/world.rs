@@ -261,6 +261,17 @@ impl World {
             let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
             meshes.push(surface.upload(renderer, &[material])?);
         }
+        if let Ok(bytes) = read("buildings.bin") {
+            let tiles = build_buildings(&bytes)?;
+            let walls = || Material { roughness: 0.9, double_sided: true, ..Default::default() };
+            let roofs = || Material { roughness: 0.75, double_sided: true, ..Default::default() };
+            let mut count = 0;
+            for (n, mesh) in tiles {
+                count += n;
+                meshes.push(mesh.upload(renderer, &[walls(), roofs()])?);
+            }
+            eprintln!("Buildings: {count}");
+        }
         Ok(Self { meshes, terrain: Some(terrain), forest: woods })
     }
 
@@ -347,7 +358,9 @@ fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
     let smoothed = smooth_share(water);
     let share = |c: usize, r: usize| smoothed[r * n + c] - SHORE;
     let centre = |i: usize| (i as f32 + 0.5) * water.cell - water.half;
-    let level = water_level(water, &|c, r| share(c, r) > -SHORE * 0.5, &|c, r| ground_height(centre(c), centre(r)));
+    // The level from the river as mapped, not as blurred: the blur reaches up
+    // the banks, and their ground would lift it.
+    let level = water_level(water, &|c, r| water.map[r * n + c] >= 128, &|c, r| ground_height(centre(c), centre(r)));
     let at = |x: f32, z: f32| {
         // Between the cells' levels, as the share is.
         let (gx, gz) = ((x + water.half) / water.cell - 0.5, (z + water.half) / water.cell - 0.5);
@@ -401,6 +414,181 @@ fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
         }
     }
     area
+}
+
+/// Buildings are grouped into square tiles this wide, a mesh each.
+const BUILDING_TILE: f32 = 1000.0;
+/// Roof colours, as tools/fetch_terrain.py's ROOF_PALETTE (sRGB).
+const ROOF_PALETTE: [[u8; 3]; 6] = [[150, 78, 58], [112, 74, 60], [92, 92, 96], [140, 142, 144], [175, 170, 160], [70, 68, 66]];
+
+/// buildings.bin (tools/fetch_terrain.py) raised into walls and roofs, one
+/// mesh per BUILDING_TILE square: (buildings, mesh) per tile. Each stands
+/// on the lowest ground under its corners, its heights measured from the
+/// mean; a pitched roof has its ridge along its stored direction, over the
+/// footprint's middle, and falls to the eaves at its sides, the walls rising
+/// to meet it, gables and all.
+fn build_buildings(bytes: &[u8]) -> Result<Vec<(usize, Mesh)>, String> {
+    let bad = || "buildings.bin: truncated".to_string();
+    if bytes.get(..4) != Some(b"BLDG".as_slice()) {
+        return Err("buildings.bin: not a buildings file".into());
+    }
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(bad);
+    let f32_at = |at: usize| u32_at(at).map(f32::from_bits);
+    let count = u32_at(8)? as usize;
+    let mut tiles = std::collections::BTreeMap::<(i32, i32), (usize, Mesh)>::new();
+    let mut at = 12;
+    for _ in 0..count {
+        let head = bytes.get(at..at + 6).ok_or_else(bad)?;
+        let n = u16::from_le_bytes([head[0], head[1]]) as usize;
+        let (pitched, roof, wall) = (head[2] == 1, head[3] as usize, head[4] as usize);
+        let (eave, ridge, direction) = (f32_at(at + 6)?, f32_at(at + 10)?, f32_at(at + 14)?);
+        at += 18;
+        let mut ring = Vec::with_capacity(n);
+        for i in 0..n {
+            ring.push((f32_at(at + 8 * i)?, f32_at(at + 8 * i + 4)?));
+        }
+        at += 8 * n;
+        if n < 3 {
+            continue;
+        }
+        let (cx, cz) = ring.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0 / n as f32, s.1 + p.1 / n as f32));
+        let key = ((cx / BUILDING_TILE).floor() as i32, (cz / BUILDING_TILE).floor() as i32);
+        let entry = tiles.entry(key).or_default();
+        entry.0 += 1;
+        let wall_color = WALLS[wall % WALLS.len()];
+        let r = ROOF_PALETTE[roof.min(ROOF_PALETTE.len() - 1)];
+        let roof_color = Vec3::new(r[0] as f32, r[1] as f32, r[2] as f32) / 255.0;
+        push_building(&mut entry.1, &ring, pitched, eave, ridge, direction, wall_color, roof_color);
+    }
+    Ok(tiles.into_values().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_building(mesh: &mut Mesh, ring: &[(f32, f32)], pitched: bool, eave: f32, ridge: f32, direction: f32, wall: Vec3, roof: Vec3) {
+    let grounds: Vec<f32> = ring.iter().map(|&(x, z)| ground_height(x, z)).collect();
+    let base = grounds.iter().cloned().fold(f32::MAX, f32::min) - 0.5;
+    let level = grounds.iter().sum::<f32>() / grounds.len() as f32;
+    // Across the ridge, and where the ridge runs over the footprint.
+    let across = (-direction.sin(), direction.cos());
+    let v = |p: (f32, f32)| p.0 * across.0 + p.1 * across.1;
+    let (lo, hi) = ring.iter().fold((f32::MAX, f32::MIN), |s, &p| (s.0.min(v(p)), s.1.max(v(p))));
+    let (mid, half) = ((lo + hi) / 2.0, ((hi - lo) / 2.0).max(0.5));
+    let pitched = pitched && ridge > eave + 0.5;
+    let height = |p: (f32, f32)| {
+        if pitched {
+            level + ridge - (ridge - eave) * ((v(p) - mid).abs() / half).min(1.0)
+        } else {
+            level + eave
+        }
+    };
+    // The ring with a corner wherever it crosses the ridge line, so the
+    // walls' tops follow the roof.
+    let mut outline = Vec::with_capacity(ring.len() + 4);
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        outline.push(a);
+        let (va, vb) = (v(a) - mid, v(b) - mid);
+        if pitched && va * vb < 0.0 {
+            let t = va / (va - vb);
+            outline.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    // Walls, facing out of the ring whichever way it winds.
+    let area: f32 = (0..outline.len()).map(|i| {
+        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+        a.0 * b.1 - b.0 * a.1
+    }).sum();
+    let sign = area.signum();
+    for i in 0..outline.len() {
+        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+        let (ex, ez) = (b.0 - a.0, b.1 - a.1);
+        let normal = Vec3::new(ez * sign, 0.0, -ex * sign).normalize_or(Vec3::X);
+        let (a0, b0) = (Vec3::new(a.0, base, a.1), Vec3::new(b.0, base, b.1));
+        let (a1, b1) = (Vec3::new(a.0, height(a), a.1), Vec3::new(b.0, height(b), b.1));
+        mesh.tri(0, [a0, b0, b1], [normal; 3], wall);
+        mesh.tri(0, [a0, b1, a1], [normal; 3], wall);
+    }
+    // The roof: each side of the ridge one plane, the outline clipped to it.
+    let sides: &[f32] = if pitched { &[1.0, -1.0] } else { &[0.0] };
+    for &side in sides {
+        let part: Vec<(f32, f32)> = if pitched { clip_half(&outline, &|p| (v(p) - mid) * side) } else { outline.clone() };
+        if part.len() < 3 {
+            continue;
+        }
+        let normal = if pitched {
+            let slope = (ridge - eave) / half * side;
+            Vec3::new(across.0 * slope, 1.0, across.1 * slope).normalize()
+        } else {
+            Vec3::Y
+        };
+        for [a, b, c] in triangulate(&part) {
+            let p = |q: (f32, f32)| Vec3::new(q.0, height(q), q.1);
+            mesh.tri(1, [p(part[a]), p(part[b]), p(part[c])], [normal; 3], roof);
+        }
+    }
+}
+
+/// The polygon's part where side(p) >= 0 (Sutherland-Hodgman).
+fn clip_half(poly: &[(f32, f32)], side: &dyn Fn((f32, f32)) -> f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        let (sa, sb) = (side(a), side(b));
+        if sa >= 0.0 {
+            out.push(a);
+        }
+        if (sa >= 0.0) != (sb >= 0.0) {
+            let t = sa / (sa - sb);
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    out
+}
+
+/// A simple polygon's triangles by ear clipping, either winding; a fan if
+/// it is too tangled to clip.
+fn triangulate(poly: &[(f32, f32)]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    let area: f32 = (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum();
+    let sign = area.signum();
+    let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut out = Vec::with_capacity(n);
+    let mut guard = 0;
+    while left.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = left.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (left[(i + m - 1) % m], left[i], left[(i + 1) % m]);
+            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+            if cross(a, b, c) * sign <= 1e-6 {
+                continue;
+            }
+            let inside = left.iter().any(|&j| {
+                if j == ia || j == ib || j == ic {
+                    return false;
+                }
+                let p = poly[j];
+                cross(a, b, p) * sign > 0.0 && cross(b, c, p) * sign > 0.0 && cross(c, a, p) * sign > 0.0
+            });
+            if !inside {
+                out.push([ia, ib, ic]);
+                left.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if left.len() >= 3 {
+        for i in 1..left.len() - 1 {
+            out.push([left[0], left[i], left[i + 1]]);
+        }
+    }
+    out
 }
 
 /// The water map's shares, 0 to 1, blurred over about SHORE_SOFTEN metres
