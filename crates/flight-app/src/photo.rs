@@ -84,17 +84,6 @@ impl World {
         let held = Vec3::new(sun.x, sun.y.max(0.02), sun.z).normalize();
         options.sun.direction = held.to_array();
         options.sun.intensity = base.sun.intensity * day;
-        // The clouds and the fog's glow take the fog's sun colour, which
-        // replaces the one the renderer reddens by the air the light crosses.
-        // Authored for the authored sun, it changes as that colour does:
-        // the same at that hour, redder and dimmer toward sunset.
-        if let Some(authored) = base.fog.sun_color {
-            let colour = |direction: [f32; 3]| cheet_renderer::Sun { direction, intensity: 1.0 }.resolved().map(|(_, c)| c);
-            if let (Ok(then), Ok(now)) = (colour(base.sun.direction), colour(sun.to_array())) {
-                let shift = |i: usize| if then[i] > 1e-4 { now[i] / then[i] } else { 0.0 };
-                options.fog.sun_color = Some(std::array::from_fn(|i| authored[i] * shift(i)));
-            }
-        }
         options.ambient = base.ambient.map(|v| v * sky);
         options.background = base.background.map(|v| v * sky);
         options.exposure = base.exposure + self.exposure;

@@ -576,9 +576,30 @@ pub fn build_airspeed_gauge(out: &mut Vec<Vertex>, center: Vec3, needle_angle: f
     push_cylinder(out, &pose, Vec3::new(0.0, 0.0, 0.030), Vec3::new(0.0, 0.0, 0.037), 0.0065, 16, C_RIM);
 }
 
+/// What the model cockpit (assets/cessna-172) can't move itself: its parts
+/// turn every needle, but the attitude indicator is painted on the shell.
+/// The moving face is laid just in front of that paint, at the same place
+/// on the panel as the greybox gauge.
+pub fn build_model_cockpit_overlay(instruments: &Instruments, time_s: f32, rpm: f32, out: &mut Vec<Vertex>) {
+    // The painted face is about at the needles' pivots (z -0.5625); the
+    // card goes 1.5 mm in front of it.
+    const FACE_Z: f32 = -0.561;
+    let readouts = GaugeReadouts::from_instruments(instruments, rpm);
+    let shake = needle_vibration(time_s, rpm, 1.1) * 0.35;
+    let pose = Pose::at(Vec3::new(GAUGE_COLUMN_CENTER, GAUGE_ROW_TOP, FACE_Z - (GAUGE_DIAL_Z + 0.002)));
+    build_attitude_face(out, pose, readouts.attitude_roll + shake, readouts.attitude_horizon_shift);
+}
+
 /// Attitude indicator: clipped sky/ground horizon card plus fixed aircraft symbol.
 pub fn build_attitude_gauge(out: &mut Vec<Vertex>, center: Vec3, roll: f32, horizon_shift: f32) {
     let pose = build_gauge_base(out, center);
+    build_attitude_face(out, pose, roll, horizon_shift);
+}
+
+/// The attitude indicator's face alone, without bezel or dial: the horizon
+/// card, bank ticks and index, and the miniature aircraft. The model cockpit
+/// paints a still face, so this is drawn over it.
+pub fn build_attitude_face(out: &mut Vec<Vertex>, pose: Pose, roll: f32, horizon_shift: f32) {
     let card_radius = 0.0362;
     let card_z = GAUGE_DIAL_Z + 0.002;
     let shift = horizon_shift.clamp(-card_radius, card_radius);

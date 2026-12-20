@@ -195,9 +195,6 @@ impl App {
         // at its default half, it washes dark surfaces (forest, tyres,
         // shadowed paint) to the sky's grey.
         composite.specular = 0.12;
-        // The game's mist screens everything past 30 m a tenth to white,
-        // which a room wants and a valley does not: the fog hazes the distance.
-        composite.mist.screen = 0.0;
 
         let options = Options {
             time: 0.0,
@@ -227,11 +224,11 @@ impl App {
                 base_height: 0.0,
                 scattering: 0.9,
                 anisotropy: 0.7,
-                color: Some([0.62, 0.60, 0.62]),
-                sun_color: Some([1.0, 0.62, 0.28]),
+                // Its own colour; toward the sun it takes the sun's, which the
+                // renderer reddens through the air the light crosses.
+                color: [0.62, 0.60, 0.62],
             },
             composite,
-            bloom: true,
             bloom_strength: 0.25,
             // Nothing that darkens or blurs the edges: in a headset they are
             // the edges of sight, not of a picture.
@@ -251,7 +248,6 @@ impl App {
             shadow_bias: 0.004,
             shadow_normal_bias: 0.004,
             shadow_softness: 0.35,
-            virtual_shadows: true,
             ..Default::default()
         };
         let cold = cold_start();
@@ -770,8 +766,17 @@ impl App {
         if use_greybox_cockpit {
             self.build_meshes(elapsed);
         } else {
+            // The model's painted attitude indicator, made to move.
             self.dynamic_verts.clear();
-
+            self.cockpit_verts.clear();
+            flight_cockpit::build_model_cockpit_overlay(&self.sim.instruments, elapsed, self.sim.state.rpm, &mut self.cockpit_verts);
+            let rotation = self.sim.state.orientation;
+            self.dynamic_verts.extend(self.cockpit_verts.iter().map(|vertex| Vertex {
+                position: (rotation * Vec3::from_array(vertex.position)).to_array(),
+                normal: (rotation * Vec3::from_array(vertex.normal)).to_array(),
+                color: vertex.color,
+                material: vertex.material,
+            }));
         }
         self.instances.clear();
         if let Some(opened) = self.window.as_ref() {
@@ -859,7 +864,6 @@ impl App {
             to_world: Mat4::IDENTITY.to_cols_array(),
             forward: forward.to_array(),
             fov_y: FOV_Y,
-            depth_of_field: 0.0,
         };
 
         opened.renderer.set_local_lights(&[light])?;
