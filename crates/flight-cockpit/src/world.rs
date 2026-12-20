@@ -286,7 +286,7 @@ impl WorldLoader {
             }
             Stage::Airfield => {
                 // The sharp patches around the airport, cut out of the leaves.
-                for i in 0..self.info["detail"].as_u64().unwrap_or(0) {
+                for i in 0..number(&self.info, "detail")? as u64 {
                     let id = self.load(renderer, &format!("detail-{i}.cheetmesh"), false)?;
                     self.meshes.push(id);
                 }
@@ -334,11 +334,8 @@ impl WorldLoader {
                     }
                     eprintln!("Buildings: {count}");
                 }
-                let area = |i: usize| self.info["detail_area"][i].as_f64().map(|v| v as f32);
-                let detail = match (area(0), area(1), area(2), area(3)) {
-                    (Some(x0), Some(z0), Some(x1), Some(z1)) => [x0, z0, x1, z1],
-                    _ => [0.0; 4],
-                };
+                let area = |i: usize| self.info["detail_area"][i].as_f64().map(|v| v as f32).ok_or("place.json: no detail_area".to_string());
+                let detail = [area(0)?, area(1)?, area(2)?, area(3)?];
                 let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
                 return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take() }));
             }
