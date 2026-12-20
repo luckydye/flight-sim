@@ -18,3 +18,4 @@ pollster.workspace = true
 # where OpenXR is: build.rs sets `cfg(xr)` on the same targets.
 [target.'cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))'.dependencies]
 cheet-xr.workspace = true
+cheet-hud.workspace = true

@@ -86,6 +86,9 @@ impl World {
         options.sun.intensity = base.sun.intensity * day;
         options.ambient = base.ambient.map(|v| v * sky);
         options.background = base.background.map(|v| v * sky);
+        // The haze is lit by the sky as everything else is: left at its
+        // daylight grey it glows along the horizon all night.
+        options.fog.color = base.fog.color.map(|v| v * sky);
         options.exposure = base.exposure + self.exposure;
         let mut lgg = base.grade.lift_gamma_gain;
         if (self.gamma - 1.0).abs() > 1e-3 {

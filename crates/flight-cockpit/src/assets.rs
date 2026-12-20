@@ -177,7 +177,11 @@ impl AircraftModelSet {
             if !path.is_file() {
                 continue;
             }
-            let mesh = assets.mesh(stem)?;
+            let mesh = if kind == PartKind::Propeller {
+                rounded_propeller(dir, stem)?
+            } else {
+                assets.mesh(stem)?
+            };
             let uploaded = mesh
                 .upload(renderer)
                 .map_err(|e| format!("{}: {e}", spec.mesh))?;
@@ -314,4 +318,61 @@ impl AircraftModelSet {
 
 fn needle_transform(pivot: Vec3, angle: f32) -> Mat4 {
     Mat4::from_translation(pivot) * Mat4::from_quat(Quat::from_rotation_z(angle))
+}
+
+/// Narrower than this, in metres, a triangle is one of the blade's edge faces.
+const PROPELLER_EDGE: f32 = 0.012;
+
+/// The propeller with its blades' edges shaded as rounded. Exported, an edge
+/// is a flat face thinner than a pixel: when it faces the sun's reflection it
+/// lights up whole, and a glossy blade drew a dotted white line along it. A
+/// real edge is rounded, its normal sweeping from one face's to the other's,
+/// so the glint is a thin line that fades out on either side. Each edge face's
+/// corners take the mean normal of every face meeting there; across the face
+/// the normal then sweeps as a rounded edge's does, and the shading's specular
+/// antialiasing widens the highlight by that sweep. The broad faces keep
+/// their own normals. Loaded apart from the shared cache, so it is this mesh's
+/// only owner and can change before upload.
+fn rounded_propeller(dir: &Path, stem: &str) -> Result<std::rc::Rc<cheet_scene::cheetmesh::CheetMesh>, String> {
+    let mesh = Assets::new(dir).mesh(stem)?;
+    let mut mesh = std::rc::Rc::try_unwrap(mesh).map_err(|_| format!("{stem}: shared before its edges were rounded"))?;
+    let key = |p: [f32; 3]| p.map(|v| (v * 10_000.0).round() as i64);
+    let corners = |mesh: &cheet_scene::cheetmesh::CheetMesh, t: usize| {
+        [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[mesh.indices[t * 3 + k] as usize].position))
+    };
+    // Each corner's mean normal over the faces meeting there, area-weighted.
+    let mut meeting: std::collections::HashMap<[i64; 3], Vec3> = std::collections::HashMap::new();
+    let triangles = mesh.indices.len() / 3;
+    for t in 0..triangles {
+        let [a, b, c] = corners(&mesh, t);
+        let face = (b - a).cross(c - a);
+        for p in [a, b, c] {
+            *meeting.entry(key(p.to_array())).or_insert(Vec3::ZERO) += face;
+        }
+    }
+    let mut rounded = 0;
+    for t in 0..triangles {
+        let [a, b, c] = corners(&mesh, t);
+        let area2 = (b - a).cross(c - a).length();
+        let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+        if longest <= 0.0 || area2 / longest > PROPELLER_EDGE {
+            continue;
+        }
+        rounded += 1;
+        // Corners of their own, so the broad faces sharing them keep theirs.
+        for k in 0..3 {
+            let mut vertex = mesh.vertices[mesh.indices[t * 3 + k] as usize];
+            let mean = meeting[&key(vertex.position)].normalize_or_zero();
+            let own = Vec3::from_array(vertex.normal);
+            if mean != Vec3::ZERO && mean.dot(own) > 0.0 {
+                vertex.normal = mean.to_array();
+            }
+            mesh.indices[t * 3 + k] = mesh.vertices.len() as u32;
+            mesh.vertices.push(vertex);
+        }
+    }
+    if std::env::var_os("PROPELLER_DEBUG").is_some() {
+        eprintln!("{stem}: {rounded} of {triangles} triangles shaded as rounded edges");
+    }
+    Ok(std::rc::Rc::new(mesh))
 }

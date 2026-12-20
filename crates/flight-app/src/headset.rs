@@ -43,6 +43,7 @@ impl App {
             renderer,
             models,
             world,
+            hud: None,
             display: Display::Headset(Headset { controllers, xr }),
         })
     }
@@ -61,6 +62,7 @@ impl App {
             renderer,
             models,
             world,
+            hud: None,
             display: Display::Bench { eyes },
         })
     }
@@ -149,7 +151,7 @@ impl App {
             self.sim.controls.ignition =
                 self.sim.controls.magnetos != flight_core::MagnetoSwitch::Off;
             self.audio.trigger_switch_click();
-            self.set_title();
+            self.refresh_hud();
         }
 
         self.update();

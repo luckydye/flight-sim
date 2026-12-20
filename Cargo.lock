@@ -541,6 +541,7 @@ name = "flight-app"
 version = "0.1.0"
 dependencies = [
  "cheet-core",
+ "cheet-hud",
  "cheet-renderer",
  "cheet-xr",
  "flight-audio",

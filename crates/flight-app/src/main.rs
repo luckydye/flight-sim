@@ -31,7 +31,7 @@ mod telemetry;
 
 use cheet_renderer::{
     wgpu, Sun, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
-    Light, Options, Renderer, Sky, Vertex, Vignette,
+    Light, Options, Overlay, Renderer, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::PLUNGER_TRAVEL;
@@ -112,6 +112,8 @@ struct Opened {
     models: AircraftModelSet,
     /// Terrain, scenery and the airfield, built once.
     world: flight_cockpit::world::World,
+    /// The readouts over the view on a screen; a headset has none.
+    hud: Option<cheet_hud::Hud>,
     display: Display,
 }
 
@@ -179,6 +181,9 @@ struct App {
     started: Instant,
     last: Instant,
     last_title: Instant,
+    /// Frames since the title last changed, and the rate they made.
+    title_frames: u32,
+    fps: f32,
     accumulator: f32,
     error: Option<String>,
 }
@@ -247,7 +252,9 @@ impl App {
             chromatic_aberration: 0.0,
             shadow_bias: 0.004,
             shadow_normal_bias: 0.004,
-            shadow_softness: 0.35,
+            // The 3x3 filter's tap spacing in shadow texels: under 1 the taps
+            // share a texel and its stairs show on the cockpit's close faces.
+            shadow_softness: 1.25,
             ..Default::default()
         };
         let cold = cold_start();
@@ -314,6 +321,8 @@ impl App {
             started: now,
             last: now,
             last_title: now,
+            title_frames: 0,
+            fps: 0.0,
             accumulator: 0.0,
             error: None,
         }
@@ -389,6 +398,11 @@ impl App {
         };
         let mut renderer = Renderer::new(device, queue, format, config.width, config.height)?;
         surface.configure(renderer.device(), &config);
+        // A low-DPI screen's pixels are large enough to see each step of an
+        // edge, which four samples a pixel only soften: the scene is drawn at
+        // twice the size and each pixel averages four. A high-DPI screen's
+        // pixels are small enough already. The headset sets its own size.
+        renderer.set_render_scale(render_scale(window.scale_factor(), config.width, config.height))?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
@@ -397,6 +411,7 @@ impl App {
             renderer,
             models,
             world,
+            hud: Some(cheet_hud::Hud::new(hud_fonts()?)),
             display: Display::Desktop { surface, config },
         })
     }
@@ -584,22 +599,23 @@ impl App {
             }));
     }
 
-    fn set_title(&self) {
-        let Some(opened) = self.window.as_ref() else {
+    /// The HUD over the view: the frame rate, the view and the clock, the
+    /// world settings, and the cockpit's readouts. Laid out again as often as
+    /// the readouts change, and whenever the window does.
+    fn refresh_hud(&mut self) {
+        let Some(opened) = self.window.as_mut() else {
+            return;
+        };
+        let Some(hud) = opened.hud.as_mut() else {
+            return;
+        };
+        let Display::Desktop { config, .. } = &opened.display else {
             return;
         };
         let instruments = &self.sim.instruments;
         let controls = &self.sim.controls;
-        let ground = if self.sim.state.on_ground {
-            "GND"
-        } else {
-            "AIR"
-        };
-        let rec = if self.recorder.is_recording() {
-            " · REC"
-        } else {
-            ""
-        };
+        let ground = if self.sim.state.on_ground { "GND" } else { "AIR" };
+        let rec = if self.recorder.is_recording() { " · REC" } else { "" };
         let mag = match controls.magnetos {
             MagnetoSwitch::Off => "OFF",
             MagnetoSwitch::Right => "R",
@@ -621,24 +637,44 @@ impl App {
             (None, None) => "SEAT",
         };
         let settings = &self.world_settings;
-        opened.window.set_title(&format!(
-            "{view} · {} · EV {:+.2} · γ {:.2} · C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {} · {}{}",
-            settings.clock(),
-            settings.exposure,
-            settings.gamma,
-            instruments.airspeed_kts,
-            instruments.altitude_ft,
-            instruments.vsi_fpm,
-            instruments.rpm,
-            controls.throttle * 100.0,
-            controls.mixture * 100.0,
-            self.sim.state.flap_deg,
-            mstr,
-            mag,
-            wx,
-            ground,
-            rec,
-        ));
+        let model = cheet_hud::Model {
+            metrics: Some(format!("{:.0} fps · {:.1} ms", self.fps, 1000.0 / self.fps.max(0.001))),
+            mode: String::new(),
+            timer: String::new(),
+            feed: Vec::new(),
+            scoreboard: None,
+            score_title: String::new(),
+            player: None,
+            radar: false,
+            hints: Vec::new(),
+            radial: None,
+            objective: Some(cheet_hud::Objective {
+                lines: vec![
+                    format!("{view} · {}", settings.clock()),
+                    format!(
+                        "IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0}",
+                        instruments.airspeed_kts, instruments.altitude_ft, instruments.vsi_fpm
+                    ),
+                    format!(
+                        "{:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}°",
+                        instruments.rpm,
+                        controls.throttle * 100.0,
+                        controls.mixture * 100.0,
+                        self.sim.state.flap_deg
+                    ),
+                    format!("MSTR {mstr} · MAG {mag} · {wx} · {ground}{rec}"),
+                    format!("EV {:+.2} · Gamma {:.2}", settings.exposure, settings.gamma),
+                ],
+            }),
+            banner: None,
+            theme: None,
+            gauge: None,
+            meter: None,
+        };
+        hud.update(&model, config.width, config.height, opened.window.scale_factor() as f32);
+        if let Err(error) = opened.renderer.upload_hud(&hud.drawing()) {
+            eprintln!("HUD: {error}");
+        }
     }
 
     /// In the pilot's seat, looking from it.
@@ -685,7 +721,7 @@ impl App {
             }
             Some(_) => {}
         }
-        self.set_title();
+        self.refresh_hud();
     }
 
     /// Into photo mode from wherever the eye is, or back to it.
@@ -703,7 +739,7 @@ impl App {
             self.photo = Some(photo::Photo::at(eye));
         }
         self.held.clear();
-        self.set_title();
+        self.refresh_hud();
     }
 
     fn reset(&mut self) {
@@ -798,8 +834,12 @@ impl App {
         // The world is drawn around the aircraft: the shadow pages stay put
         // in the world as it moves.
         self.options.origin = self.sim.state.position.as_dvec3().to_array();
-        if (now - self.last_title).as_secs_f32() >= TITLE_INTERVAL {
-            self.set_title();
+        self.title_frames += 1;
+        let since = (now - self.last_title).as_secs_f32();
+        if since >= TITLE_INTERVAL {
+            self.fps = self.title_frames as f32 / since;
+            self.title_frames = 0;
+            self.refresh_hud();
             self.last_title = now;
         }
     }
@@ -877,6 +917,12 @@ impl App {
                 instances: &self.instances,
                 options: self.options,
                 dynamic: &self.dynamic_verts,
+                // The HUD, over the whole screen.
+                overlay: opened.hud.is_some().then_some(Overlay {
+                    world_space: false,
+                    radar: &[],
+                    panel: [[-1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]],
+                }),
                 ..Default::default()
             },
         )?;
@@ -897,7 +943,10 @@ impl App {
                 config.width = size.width.max(1);
                 config.height = size.height.max(1);
                 surface.configure(opened.renderer.device(), config);
+                let scale = render_scale(opened.window.scale_factor(), config.width, config.height);
+                opened.renderer.set_render_scale(scale)?;
                 opened.renderer.resize(config.width, config.height)?;
+                self.refresh_hud();
             }
             WindowEvent::RedrawRequested if !self.xr && !self.bench && self.shot.is_none() => {
                 self.draw_desktop()?
@@ -934,7 +983,7 @@ impl App {
                         if let Some(photo) = self.photo.as_mut() {
                             photo.running = !photo.running;
                         }
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     // The world's settings: 1/2 the time of day, 3/4 the
                     // exposure, 5/6 the gamma, 0 back to as authored.
@@ -949,7 +998,7 @@ impl App {
                             KeyCode::Digit6 => w.gamma = (w.gamma + 0.05).min(3.0),
                             _ => *w = photo::World::default(),
                         }
-                        self.set_title();
+                        self.refresh_hud();
                     }                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit() => {
                         self.yoke_roll = 0.0;
                         self.yoke_pitch = 0.0;
@@ -958,7 +1007,7 @@ impl App {
                     (ElementState::Pressed, KeyCode::KeyK) if !event.repeat => {
                         self.sim.controls.master_switch = !self.sim.controls.master_switch;
                         self.audio.trigger_switch_click();
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     (ElementState::Pressed, KeyCode::KeyI) if !event.repeat => {
                         self.sim.controls.magnetos = match self.sim.controls.magnetos {
@@ -970,18 +1019,18 @@ impl App {
                         self.sim.controls.ignition =
                             self.sim.controls.magnetos != MagnetoSwitch::Off;
                         self.audio.trigger_switch_click();
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     (ElementState::Pressed, KeyCode::KeyH) if !event.repeat => {
                         self.sim.controls.magnetos = MagnetoSwitch::Start;
                         self.sim.controls.ignition = true;
                         self.audio.trigger_switch_click();
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     (ElementState::Released, KeyCode::KeyH) => {
                         if self.sim.controls.magnetos == MagnetoSwitch::Start {
                             self.sim.controls.magnetos = MagnetoSwitch::Both;
-                            self.set_title();
+                            self.refresh_hud();
                         }
                     }
                     (ElementState::Pressed, KeyCode::F5) if !event.repeat => {
@@ -993,11 +1042,11 @@ impl App {
                             _ => Weather::gusty_crosswind(),
                         };
                         self.audio.trigger_switch_click();
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     (ElementState::Pressed, KeyCode::F9) if !event.repeat => {
                         let _ = self.recorder.toggle();
-                        self.set_title();
+                        self.refresh_hud();
                     }
                     (ElementState::Pressed, KeyCode::Backspace) if !event.repeat => self.reset(),
                     (ElementState::Pressed, KeyCode::BracketLeft) if !event.repeat => {
@@ -1101,4 +1150,28 @@ fn main() -> Result<(), String> {
 /// from the cockpit. Shots and the bench want it turning, as they always had.
 fn cold_start() -> bool {
     !std::env::args().any(|a| a == "--running" || a == "--shot" || a.starts_with("--bench"))
+}
+
+/// How much larger than the window the scene is drawn. On a low-DPI screen
+/// each step of an edge is large enough to see, so the scene is supersampled,
+/// up to one and a half times the window's size but no more
+/// than SUPERSAMPLE_PIXELS in all: a large or maximised window gets less,
+/// as its pixels are drawn at a lower frame rate already. A high-DPI screen's
+/// pixels are small enough as they are. --render-scale picks one (0.25 to 2).
+fn render_scale(scale_factor: f64, width: u32, height: u32) -> f32 {
+    const SUPERSAMPLE_PIXELS: f32 = 6.0e6;
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(chosen) = args.iter().position(|a| a == "--render-scale").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok()) {
+        return chosen.clamp(0.25, 2.0);
+    }
+    if scale_factor >= 1.5 {
+        return 1.0;
+    }
+    (SUPERSAMPLE_PIXELS / (width.max(1) * height.max(1)) as f32).sqrt().clamp(1.0, 1.5)
+}
+
+/// The HUD's typefaces: Barlow (SIL Open Font License, assets/fonts/OFL.txt).
+fn hud_fonts() -> Result<cheet_hud::Fonts, String> {
+    let read = |name: &str| std::fs::read(Path::new("assets/fonts").join(name)).map_err(|e| format!("assets/fonts/{name}: {e}"));
+    cheet_hud::Fonts::new(read("Barlow-Regular.ttf")?, read("Barlow-SemiBold.ttf")?, read("BarlowCondensed-SemiBold.ttf")?)
 }

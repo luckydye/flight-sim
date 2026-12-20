@@ -13,6 +13,7 @@ cheet-renderer = { path = "../cheet/packages/renderer" }
 cheet-core = { path = "../cheet/packages/core" }
 cheet-scene = { path = "../cheet/packages/scene" }
 cheet-xr = { path = "../cheet/packages/xr" }
+cheet-hud = { path = "../cheet/packages/hud" }
 winit = "0.30"
 pollster = "0.4"
 
