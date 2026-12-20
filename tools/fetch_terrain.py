@@ -372,29 +372,13 @@ OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://overpass.pr
 def water_areas(place):
     """OSM water areas around the place, each a list of rings' (lat, lon)
     point lists (cached)."""
-    path = CACHE / "osm" / f"{place.key}-water.json"
-    if not path.exists():
-        h = place.half + 500
-        lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
-        bbox = f"{lat.min():.5f},{lon.min():.5f},{lat.max():.5f},{lon.max():.5f}"
-        query = (f"[out:json][timeout:120];(way[natural=water]({bbox});relation[natural=water]({bbox});"
-                 f"way[waterway=riverbank]({bbox});relation[waterway=riverbank]({bbox}););out geom;")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        for attempt in range(6):
-            url = OVERPASS_URLS[attempt % len(OVERPASS_URLS)]
-            try:
-                request = urllib.request.Request(url, data=("data=" + urllib.parse.quote(query)).encode(),
-                                                 headers={"User-Agent": AGENT})
-                with urllib.request.urlopen(request, timeout=180) as response:
-                    path.write_bytes(response.read())
-                break
-            except Exception as error:  # noqa: BLE001
-                print(f"[water] {url}: {error}", flush=True)
-                if attempt == 5:
-                    raise
-                time.sleep(5 * (attempt + 1))
+    h = place.half + 500
+    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    bbox = f"{lat.min():.5f},{lon.min():.5f},{lat.max():.5f},{lon.max():.5f}"
+    query = (f"[out:json][timeout:120];(way[natural=water]({bbox});relation[natural=water]({bbox});"
+             f"way[waterway=riverbank]({bbox});relation[waterway=riverbank]({bbox}););out geom;")
     areas = []
-    for element in json.loads(path.read_text(encoding="utf-8"))["elements"]:
+    for element in overpass(query, CACHE / "osm" / f"{place.key}-water.json", "water"):
         if element["type"] == "way":
             rings = [element.get("geometry", [])]
         else:
@@ -818,10 +802,8 @@ def main():
     write_chunk(out / "reflect.cheetmesh", grid[every, every], normals[every, every], samples, samples, None, colors=colors)
     (out / "forest.bin").write_bytes(forest_map(place, imagery, ox, oy, grid).tobytes())
     (out / "water.bin").write_bytes(water_map(place, imagery, ox, oy).tobytes())
-    (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
-    del imagery
 
-    detail, ox, oy = mosaic(place, DETAIL_ZOOM, IMAGE_URL, "imagery", raw=False, area=(dx0, dx1, dz0, dz1))
+    detail, dox, doy = mosaic(place, DETAIL_ZOOM, IMAGE_URL, "imagery", raw=False, area=(dx0, dx1, dz0, dz1))
     cells = int(round(DETAIL_PATCH / STEP))
     patches = 0
     for pz in np.arange(dz0, dz1 - 1, DETAIL_PATCH):
@@ -830,7 +812,7 @@ def main():
             r0 = int(round((pz + place.half) / STEP))
             rows, cols = slice(r0, r0 + cells + 1), slice(c0, c0 + cells + 1)
             xa, za = axis[cols], axis[rows]
-            texture = texture_for(place, detail, ox, oy, DETAIL_ZOOM, xa, za, DETAIL_TEXTURE)
+            texture = texture_for(place, detail, dox, doy, DETAIL_ZOOM, xa, za, DETAIL_TEXTURE)
             write_chunk(out / f"detail-{patches}.cheetmesh", grid[rows, cols], normals[rows, cols], xa, za, texture)
             patches += 1
     info = json.loads((out / "place.json").read_text())
@@ -839,6 +821,8 @@ def main():
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)
     (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
+    # Last, as the slowest: Overpass takes minutes a query.
+    (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
     print(f"[done] {out}", flush=True)
 
 
