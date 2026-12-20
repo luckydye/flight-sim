@@ -27,6 +27,7 @@ import gzip
 import importlib.util
 import json
 import math
+import os
 import random
 import struct
 from pathlib import Path
@@ -46,7 +47,7 @@ BARK_TEXTURE = 256
 FRAMES = 12            # Impostor views along each side of the atlas.
 CELL = 256             # Texels along each view.
 SUPERSAMPLE = 2        # Each view is rendered this much finer, then averaged.
-OCCLUSION_SAMPLES = 32 # Cycles samples a texel of the occlusion bake.
+OCCLUSION_SAMPLES = 16 # Cycles samples a texel of the occlusion bake.
 CROWN_SHADOW = 0.6     # How much of the occlusion darkens the impostor's colour.
 
 # ---------------------------------------------------------------------------
@@ -492,6 +493,48 @@ def bake_material(source, mode, distance, radius):
     return mat
 
 
+def use_gpu():
+    """Cycles on the first GPU backend this machine has, else the CPU."""
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    for backend in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+        try:
+            prefs.compute_device_type = backend
+        except TypeError:
+            continue
+        prefs.get_devices()
+        gpus = [d for d in prefs.devices if d.type == backend]
+        if gpus:
+            for d in prefs.devices:
+                d.use = d.type == backend
+            bpy.context.scene.cycles.device = "GPU"
+            print(f"[cycles] {backend}: {', '.join(d.name for d in gpus)}", flush=True)
+            return
+    print("[cycles] CPU", flush=True)
+
+
+def single_sided(obj):
+    """A copy of a foliage object with each card's back face (every second
+    face, as card() adds them) taken away, its custom normals kept."""
+    mesh = obj.data.copy()
+    keep = [i for i in range(len(mesh.polygons)) if i % 2 == 0]
+    normals = [tuple(mesh.corner_normals[loop].vector) for i in keep for loop in mesh.polygons[i].loop_indices]
+    verts = [v.co.copy() for v in mesh.vertices]
+    faces = [tuple(mesh.polygons[i].vertices) for i in keep]
+    uvs = [tuple(mesh.uv_layers[0].data[loop].uv) for i in keep for loop in mesh.polygons[i].loop_indices]
+    single = bpy.data.meshes.new(f"{obj.name}-single")
+    single.from_pydata([tuple(v) for v in verts], [], faces)
+    layer = single.uv_layers.new(name="UVMap")
+    for k, uv in enumerate(uvs):
+        layer.data[k].uv = uv
+    single.normals_split_custom_set(normals)
+    single.materials.append(obj.material_slots[0].material)
+    bpy.data.meshes.remove(mesh)
+    copy = bpy.data.objects.new(single.name, single)
+    copy.matrix_world = obj.matrix_world
+    bpy.context.scene.collection.objects.link(copy)
+    return copy
+
+
 def bake(objects, centre, radius, name):
     scene = bpy.context.scene
     for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
@@ -534,12 +577,30 @@ def bake(objects, centre, radius, name):
     scene.cycles.use_denoising = False
     scene.cycles.max_bounces = 0
     scene.cycles.transparent_max_bounces = 128
+    # The scene stays built between the views, and the GPU traces if it can.
+    scene.render.use_persistent_data = True
+    use_gpu()
+    # A card is two faces in one place, one per side, both with the crown's
+    # normal: a sky ray from the face turned away from that normal goes
+    # straight into its twin. The occlusion pass sees one face per card.
+    twins = {o.name: single_sided(o) for o in objects if o.name.endswith("-foliage")}
     for mode in ("color", "normal", "occlusion"):
         scene.render.engine = "CYCLES" if mode == "occlusion" else eevee
+        # Occlusion has no fine detail: it renders at the atlas's own size.
+        k = 1 if mode == "occlusion" else SUPERSAMPLE
+        size = CELL * k
+        scene.render.resolution_x = scene.render.resolution_y = size
         scene.view_settings.view_transform = "Standard" if mode == "color" else "Raw"
+        for o in objects:
+            single = twins.get(o.name)
+            if single:
+                o.hide_render = mode == "occlusion"
+                single.hide_render = mode != "occlusion"
         for o, mats in zip(objects, originals):
             for slot, m in zip(o.material_slots, mats):
                 slot.material = bake_material(m, mode, distance, radius)
+            if o.name in twins:
+                twins[o.name].material_slots[0].material = o.material_slots[0].material
         atlas = np.zeros((FRAMES * CELL, FRAMES * CELL, 4), np.float32)
         for j in range(FRAMES):
             for i in range(FRAMES):
@@ -562,7 +623,6 @@ def bake(objects, centre, radius, name):
                 px = px.reshape(size, size, 4)[::-1]  # rows top-down
                 a = px[..., 3:4]
                 # Averaged down, the colour weighted by coverage.
-                k = SUPERSAMPLE
                 cov = a.reshape(CELL, k, CELL, k, 1).mean((1, 3))
                 rgb = (px[..., :3] * a).reshape(CELL, k, CELL, k, 3).mean((1, 3)) / np.maximum(cov, 1e-6)
                 cell = np.concatenate([rgb, cov], -1)
@@ -587,6 +647,10 @@ def bake(objects, centre, radius, name):
             slot.material = m
     path.unlink(missing_ok=True)
     bpy.data.objects.remove(camera)
+    for o in objects:
+        o.hide_render = False
+    for single in twins.values():
+        bpy.data.objects.remove(single)
     bpy.data.worlds.remove(world)
     scene.render.engine = eevee
     second = atlases["normal"].copy()
@@ -650,7 +714,13 @@ def clear():
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     info = {}
+    # TREES_ONLY=spruce,pine re-bakes just those, keeping the others' entries.
+    only = [n for n in os.environ.get("TREES_ONLY", "").split(",") if n]
+    if only and (OUT / "trees.json").exists():
+        info = json.loads((OUT / "trees.json").read_text())
     for name, s in SPECIES.items():
+        if only and name not in only:
+            continue
         clear()
         rng = random.Random(name)
         if "leaves" in s:
