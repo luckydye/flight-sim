@@ -12,7 +12,9 @@ Writes assets/trees/:
     FRAMES x FRAMES views of the tree over the upper hemisphere, laid out
     hemi-octahedrally (see cheet's impostor.wgsl): colour and cut-out in the
     base-colour texture, the surface's direction (engine frame, 0.5 + 0.5 n)
-    and its depth toward the viewer (1 nearest) in the second.
+    and its depth toward the viewer (1 nearest) in the second, and in a
+    third how much sky each texel sees, ray-traced by Cycles, which also
+    darkens the colour inside the crown.
   - trees.json: per species the impostor's centre and radius.
 
 Every texture is painted here: nothing is downloaded.
@@ -44,6 +46,8 @@ BARK_TEXTURE = 256
 FRAMES = 12            # Impostor views along each side of the atlas.
 CELL = 256             # Texels along each view.
 SUPERSAMPLE = 2        # Each view is rendered this much finer, then averaged.
+OCCLUSION_SAMPLES = 32 # Cycles samples a texel of the occlusion bake.
+CROWN_SHADOW = 0.6     # How much of the occlusion darkens the impostor's colour.
 
 # ---------------------------------------------------------------------------
 # Painting
@@ -53,6 +57,11 @@ SUPERSAMPLE = 2        # Each view is rendered this much finer, then averaged.
 def srgb_to_linear(c):
     c = np.asarray(c, np.float32)
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(c):
+    c = np.clip(np.asarray(c, np.float32), 0, None)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
 
 
 def stamp(rgba, points, colors, radius):
@@ -456,6 +465,13 @@ def bake_material(source, mode, distance, radius):
     links.new(mix.outputs[0], out.inputs["Surface"])
     if mode == "color":
         links.new(tex.outputs["Color"], emission.inputs["Color"])
+    elif mode == "occlusion":
+        # White, lit only by a white sky: what reaches the film is how much
+        # of the sky the surface sees about its (crown) normal, the cards'
+        # cut-outs letting it through.
+        diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+        diffuse.inputs["Color"].default_value = (1, 1, 1, 1)
+        links.new(diffuse.outputs[0], mix.inputs[2])
     elif mode == "normal":
         geometry = nodes.new("ShaderNodeNewGeometry")
         scale = nodes.new("ShaderNodeVectorMath")
@@ -507,7 +523,19 @@ def bake(objects, centre, radius, name):
     originals = [[slot.material for slot in o.material_slots] for o in objects]
     atlases = {}
     path = OUT / "bake.png"
-    for mode in ("color", "normal"):
+    eevee = scene.render.engine
+    world = bpy.data.worlds.new("sky")
+    world.use_nodes = True
+    background = world.node_tree.nodes["Background"]
+    background.inputs["Color"].default_value = (1, 1, 1, 1)
+    background.inputs["Strength"].default_value = 1.0
+    scene.world = world
+    scene.cycles.samples = OCCLUSION_SAMPLES
+    scene.cycles.use_denoising = False
+    scene.cycles.max_bounces = 0
+    scene.cycles.transparent_max_bounces = 128
+    for mode in ("color", "normal", "occlusion"):
+        scene.render.engine = "CYCLES" if mode == "occlusion" else eevee
         scene.view_settings.view_transform = "Standard" if mode == "color" else "Raw"
         for o, mats in zip(objects, originals):
             for slot, m in zip(o.material_slots, mats):
@@ -559,14 +587,25 @@ def bake(objects, centre, radius, name):
             slot.material = m
     path.unlink(missing_ok=True)
     bpy.data.objects.remove(camera)
+    bpy.data.worlds.remove(world)
+    scene.render.engine = eevee
     second = atlases["normal"].copy()
     second[..., 3] = 1.0
-    return atlases["color"], second
+    occlusion = np.clip(atlases["occlusion"][..., 0], 0, 1)
+    # The occlusion map, as glTF packs it: occlusion in red, roughness and
+    # metalness left to the material's factors. It dims the sky's light.
+    packed = np.stack([occlusion, np.ones_like(occlusion), np.zeros_like(occlusion), np.ones_like(occlusion)], -1)
+    # The sun's light inside the crown, which the real tree's own shadows
+    # dim and the impostor's flat quad cannot: baked into the colour.
+    color = atlases["color"].copy()
+    shade = (1 - CROWN_SHADOW) + CROWN_SHADOW * occlusion[..., None]
+    color[..., :3] = linear_to_srgb(srgb_to_linear(color[..., :3]) * shade)
+    return color, second, packed
 
 
-def write_impostor(path, color, second):
-    """One quad whose material carries the atlases: base colour, then the
-    normals and depth in the normal slot."""
+def write_impostor(path, color, second, packed):
+    """One quad whose material carries the atlases: base colour, the normals
+    in the normal slot, and the sky occlusion in the metal-rough slot's red."""
     to8 = lambda a: (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)
     positions = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32)
     uv = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32)
@@ -578,13 +617,16 @@ def write_impostor(path, color, second):
     color_attr = np.full((4, 4), 255, np.uint8)
     color_attr[:, 3] = 0  # The material index.
     indices = np.array([0, 1, 2, 0, 2, 3], np.uint16)
-    pixels = [to8(color).tobytes(), to8(second).tobytes()]
+    pixels = [to8(color).tobytes(), to8(second).tobytes(), to8(packed).tobytes()]
     side = color.shape[0]
-    textures = [dict(width=side, height=side, name=f"{path.stem}-color", offset=0, length=len(pixels[0])),
-                dict(width=side, height=side, name=f"{path.stem}-normal", offset=len(pixels[0]), length=len(pixels[1]))]
+    textures = []
+    offset = 0
+    for kind, data in zip(("color", "normal", "occlusion"), pixels):
+        textures.append(dict(width=side, height=side, name=f"{path.stem}-{kind}", offset=offset, length=len(data)))
+        offset += len(data)
     material = dict(
         baseColor=[1, 1, 1, 1], roughness=0.9, metallic=0, normalScale=1, emissive=[0, 0, 0],
-        alphaCutoff=0.5, baseColorTexture=0, normalTexture=1, metallicRoughnessTexture=-1,
+        alphaCutoff=0.5, baseColorTexture=0, normalTexture=1, metallicRoughnessTexture=2,
         emissiveTexture=-1, transmissionTexture=-1, transmission=[0.55, 0.75, 0.25], transmissionStrength=0.45,
         windAmplitude=0, cuticle=0, cuticleRoughness=0.35, water=False, overlay=False, doubleSided=True,
         impostor=FRAMES)
@@ -627,8 +669,8 @@ def main():
         lo, hi = points.min(0), points.max(0)
         centre = (lo + hi) / 2
         radius = float(np.linalg.norm(points - centre, axis=1).max()) * 1.02
-        color, second = bake(objects, centre, radius, name)
-        write_impostor(OUT / f"{name}-impostor.cheetmesh", color, second)
+        color, second, packed = bake(objects, centre, radius, name)
+        write_impostor(OUT / f"{name}-impostor.cheetmesh", color, second, packed)
         # Engine frame: (x, y, z) -> (x, z, -y).
         info[name] = dict(centre=[float(centre[0]), float(centre[2]), float(-centre[1])], radius=radius,
                           height=HEIGHT, frames=FRAMES, triangles=triangles)
