@@ -325,6 +325,10 @@ impl ForestMap {
 /// that its body hides the imagery's river beneath, so it reads dark rather
 /// than shallow, yet too little to see as a ledge.
 const WATER_DEPTH: f32 = 2.0;
+/// Over this much of the (smoothed) share past the shore's half, the water
+/// shoals from its level to SHORE_FILM over the ground.
+const SHORE_FRINGE: f32 = 0.35;
+const SHORE_FILM: f32 = 0.3;
 /// The water's level is the highest ground within this many metres along it,
 /// averaged over as far again: a river's surface runs smooth over its bed,
 /// and the elevation data's bumps would otherwise tilt it as steeply as the
@@ -340,7 +344,8 @@ const WATER_LEVEL_REACH: f32 = 150.0;
 fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
     const SHORE: f32 = 0.5;
     let n = water.size;
-    let share = |c: usize, r: usize| f32::from(water.map[r * n + c]) / 255.0 - SHORE;
+    let smoothed = smooth_share(water);
+    let share = |c: usize, r: usize| smoothed[r * n + c] - SHORE;
     let centre = |i: usize| (i as f32 + 0.5) * water.cell - water.half;
     let level = water_level(water, &|c, r| share(c, r) > -SHORE * 0.5, &|c, r| ground_height(centre(c), centre(r)));
     let at = |x: f32, z: f32| {
@@ -349,7 +354,14 @@ fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
         let (c, r) = ((gx.floor().max(0.0) as usize).min(n - 2), (gz.floor().max(0.0) as usize).min(n - 2));
         let (u, v) = ((gx - c as f32).clamp(0.0, 1.0), (gz - r as f32).clamp(0.0, 1.0));
         let l = |c: usize, r: usize| level[r * n + c];
-        let y = (l(c, r) * (1.0 - u) + l(c + 1, r) * u) * (1.0 - v) + (l(c, r + 1) * (1.0 - u) + l(c + 1, r + 1) * u) * v;
+        let bilinear = |f: &dyn Fn(usize, usize) -> f32| (f(c, r) * (1.0 - u) + f(c + 1, r) * u) * (1.0 - v) + (f(c, r + 1) * (1.0 - u) + f(c + 1, r + 1) * u) * v;
+        let full = bilinear(&l);
+        // Shallow toward the shore: over the last of the share the surface
+        // comes down to just above the ground, so the bank shows through
+        // thin water and the edge fades instead of cutting off deep.
+        let inland = (bilinear(&|c, r| share(c, r)) / SHORE_FRINGE).clamp(0.0, 1.0);
+        let shallow = (ground_height(x, z) + SHORE_FILM).min(full);
+        let y = shallow + (full - shallow) * inland * inland * (3.0 - 2.0 * inland);
         Vec3::new(x, y, z)
     };
     let mut area = 0.0;
@@ -389,6 +401,39 @@ fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
         }
     }
     area
+}
+
+/// The water map's shares, 0 to 1, blurred over about SHORE_SOFTEN metres
+/// (three box passes, near enough a Gaussian): the mapped outlines' notches,
+/// spikes and stray pools a cell or two across, which the shore traced
+/// through them shows as ragged banks, melt away, while a river many cells
+/// wide keeps its edge where it was, the half-share line of a straight bank
+/// staying put under a symmetric blur.
+fn smooth_share(water: &ForestMap) -> Vec<f32> {
+    const SHORE_SOFTEN: f32 = 15.0;
+    let n = water.size;
+    let radius = ((SHORE_SOFTEN / water.cell) / 1.5).round().max(1.0) as usize;
+    let mut grid: Vec<f32> = water.map.iter().map(|&v| f32::from(v) / 255.0).collect();
+    let pass = |grid: &mut Vec<f32>, along_rows: bool| {
+        let mut out = vec![0.0; n * n];
+        for a in 0..n {
+            // A running sum along the line, the edges held at their value.
+            let at = |k: usize| if along_rows { a * n + k } else { k * n + a };
+            let width = (2 * radius + 1) as f32;
+            let value = |k: isize| grid[at(k.clamp(0, n as isize - 1) as usize)];
+            let mut sum: f32 = (-(radius as isize)..=radius as isize).map(value).sum();
+            for b in 0..n {
+                out[at(b)] = sum / width;
+                sum += value(b as isize + radius as isize + 1) - value(b as isize - radius as isize);
+            }
+        }
+        *grid = out;
+    };
+    for _ in 0..3 {
+        pass(&mut grid, true);
+        pass(&mut grid, false);
+    }
+    grid
 }
 
 /// Per cell of the water map, the water's level: over each wet cell, the
