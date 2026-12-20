@@ -25,6 +25,8 @@ mod hands;
 mod headset;
 #[cfg(xr)]
 mod meter;
+mod photo;
+mod walker;
 mod telemetry;
 
 use cheet_renderer::{
@@ -73,8 +75,6 @@ const YOKE_RADIUS: f32 = 0.12;
 const HEAD_YAW_LIMIT: f32 = 2.7;
 const HEAD_PITCH_LIMIT: f32 = 1.35;
 /// Walk-around speed in metres per second (Shift for faster).
-const WALK_SPEED: f32 = 3.5;
-const WALK_FAST: f32 = 3.0;
 /// Headset near and far planes: nearer than the desktop's, since hands and
 /// the yoke come close to the eyes.
 #[cfg(xr)]
@@ -151,10 +151,14 @@ struct App {
     captured: bool,
     head_yaw: f32,
     head_pitch: f32,
-    in_cockpit: bool,
-    /// Walk-around eye position relative to the aircraft's floating origin.
-    walk_offset: Vec3,
-    walk_vel_y: f32,
+    /// On foot outside the aircraft, the engine's player; `None` in the seat.
+    walker: Option<walker::Walker>,
+    /// Photo mode's free camera, over whichever of those it was entered from.
+    photo: Option<photo::Photo>,
+    /// The time of day, exposure and gamma.
+    world_settings: photo::World,
+    /// The look as authored, which `world_settings` adjusts.
+    base_options: Options,
     yoke: Grab2Axis,
     yoke_roll: f32,
     yoke_pitch: f32,
@@ -277,9 +281,17 @@ impl App {
             captured: false,
             head_yaw: 0.0,
             head_pitch: 0.0,
-            in_cockpit: true,
-            walk_offset: Vec3::ZERO,
-            walk_vel_y: 0.0,
+            walker: None,
+            photo: None,
+            world_settings: photo::World {
+                hour: std::env::args()
+                    .skip_while(|a| a != "--time")
+                    .nth(1)
+                    .and_then(|h| h.parse().ok())
+                    .unwrap_or(photo::World::default().hour),
+                ..photo::World::default()
+            },
+            base_options: options,
             yoke: Grab2Axis::new(YOKE_RADIUS),
             yoke_roll: 0.0,
             yoke_pitch: 0.0,
@@ -424,41 +436,36 @@ impl App {
             f32::from(down(positive)) - f32::from(down(negative))
         };
 
-        if !self.in_cockpit {
-            let yaw_rot = Quat::from_rotation_y(self.head_yaw);
-            let forward = yaw_rot * Vec3::NEG_Z;
-            let right = yaw_rot * Vec3::X;
-            let move_dir = forward
-                * axis(
-                    &[KeyCode::KeyS, KeyCode::ArrowDown],
-                    &[KeyCode::KeyW, KeyCode::ArrowUp],
-                )
-                + right
-                    * axis(
-                        &[KeyCode::KeyA, KeyCode::ArrowLeft],
-                        &[KeyCode::KeyD, KeyCode::ArrowRight],
-                    );
-            let speed = if down(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
-                WALK_SPEED * WALK_FAST
-            } else {
-                WALK_SPEED
-            };
-            self.walk_offset += move_dir.normalize_or_zero() * speed * dt;
-            // Grounded character controller with gravity and Space to jump.
-            let ground_eye_y = 1.65 - self.sim.state.position.y;
-            let grounded = self.walk_offset.y <= ground_eye_y + 0.01;
-            if grounded && down(&[KeyCode::Space]) {
-                self.walk_vel_y = 4.6;
-            }
-            self.walk_vel_y -= 9.81 * dt;
-            self.walk_offset.y += self.walk_vel_y * dt;
-            if self.walk_offset.y < ground_eye_y {
-                self.walk_offset.y = ground_eye_y;
-                self.walk_vel_y = 0.0;
-            }
+        let look = Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch) * Vec3::NEG_Z;
+        let fast = down(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let slow = down(&[KeyCode::ControlLeft, KeyCode::ControlRight]);
+        if let Some(photo) = self.photo.as_mut() {
+            photo.fly(
+                dt,
+                look,
+                axis(&[KeyCode::KeyS, KeyCode::ArrowDown], &[KeyCode::KeyW, KeyCode::ArrowUp]),
+                axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]),
+                axis(&[KeyCode::KeyQ], &[KeyCode::KeyE]),
+                fast,
+                slow,
+            );
             return;
         }
-
+        if let Some(walker) = self.walker.as_mut() {
+            let stride = walker::Stride {
+                forward: axis(&[KeyCode::KeyS, KeyCode::ArrowDown], &[KeyCode::KeyW, KeyCode::ArrowUp]),
+                strafe: axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]),
+                yaw: self.head_yaw,
+                pitch: self.head_pitch,
+                jump: down(&[KeyCode::Space]),
+                // The engine runs by default; Shift walks, Ctrl crouches.
+                walk: fast,
+                crouch: slow,
+            };
+            let airframe = walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
+            walker.step(dt, stride, &airframe);
+            return;
+        }
         let pitch = axis(
             &[KeyCode::KeyW, KeyCode::ArrowUp],
             &[KeyCode::KeyS, KeyCode::ArrowDown],
@@ -611,8 +618,18 @@ impl App {
             2 => "XWD 10kt",
             _ => "GUSTY",
         };
+        let view = match (&self.photo, &self.walker) {
+            (Some(photo), _) if photo.running => "PHOTO (running)",
+            (Some(_), _) => "PHOTO (paused)",
+            (None, Some(_)) => "ON FOOT",
+            (None, None) => "SEAT",
+        };
+        let settings = &self.world_settings;
         opened.window.set_title(&format!(
-            "C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {} · {}{}",
+            "{view} · {} · EV {:+.2} · γ {:.2} · C172S · IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0} · {:.0} RPM · THR {:.0}% · MIX {:.0}% · FLAP {:.0}° · MSTR {} · MAG {} · {} · {}{}",
+            settings.clock(),
+            settings.exposure,
+            settings.gamma,
             instruments.airspeed_kts,
             instruments.altitude_ft,
             instruments.vsi_fpm,
@@ -626,6 +643,71 @@ impl App {
             ground,
             rec,
         ));
+    }
+
+    /// In the pilot's seat, looking from it.
+    fn in_cockpit(&self) -> bool {
+        self.walker.is_none() && self.photo.is_none()
+    }
+
+    /// The eye, from the aircraft (the floating origin), when it is not in
+    /// the seat.
+    fn view_offset(&self) -> Vec3 {
+        let eye = match (&self.photo, &self.walker) {
+            (Some(photo), _) => photo.position,
+            (None, Some(walker)) => walker.eye(),
+            (None, None) => return Vec3::ZERO,
+        };
+        eye - self.sim.state.position
+    }
+
+    /// The way the aircraft's nose points, as a view yaw.
+    fn heading_yaw(&self) -> f32 {
+        let nose = self.sim.state.orientation * Vec3::NEG_Z;
+        (-nose.x).atan2(-nose.z)
+    }
+
+    /// Out of the seat through a door, as the engine steps a driver out of a
+    /// vehicle, or back in from beside one.
+    fn board_or_leave(&mut self) {
+        let airframe = walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
+        match &self.walker {
+            None => {
+                // Looking the way the head did, now in the world.
+                let yaw = self.heading_yaw() + self.head_yaw;
+                if let Some(walker) = walker::Walker::step_out(&airframe, yaw) {
+                    self.walker = Some(walker);
+                    self.head_yaw = yaw;
+                    self.held.clear();
+                }
+            }
+            Some(walker) if walker.at_door(&airframe) => {
+                self.walker = None;
+                self.head_yaw = 0.0;
+                self.head_pitch = 0.0;
+                self.held.clear();
+            }
+            Some(_) => {}
+        }
+        self.set_title();
+    }
+
+    /// Into photo mode from wherever the eye is, or back to it.
+    fn toggle_photo(&mut self) {
+        if self.photo.take().is_some() {
+            if self.in_cockpit() {
+                self.head_yaw = 0.0;
+                self.head_pitch = 0.0;
+            }
+        } else {
+            if self.in_cockpit() {
+                self.head_yaw += self.heading_yaw();
+            }
+            let eye = self.sim.state.position + self.view_offset();
+            self.photo = Some(photo::Photo::at(eye));
+        }
+        self.held.clear();
+        self.set_title();
     }
 
     fn reset(&mut self) {
@@ -656,7 +738,10 @@ impl App {
         let elapsed = (now - self.started).as_secs_f32();
 
         self.update_controls(dt);
-        self.advance(dt);
+        // Photo mode holds the moment unless it is told to run.
+        if self.photo.as_ref().map_or(true, |photo| photo.running) {
+            self.advance(dt);
+        }
         self.recorder.record(
             dt,
             elapsed,
@@ -702,6 +787,7 @@ impl App {
         }
 
         self.options.time = elapsed;
+        self.world_settings.apply(&self.base_options, &mut self.options);
         // The world is drawn around the aircraft: the shadow pages stay put
         // in the world as it moves.
         self.options.origin = self.sim.state.position.as_dvec3().to_array();
@@ -728,6 +814,7 @@ impl App {
     fn draw_desktop(&mut self) -> Result<(), String> {
         self.update();
         let light = self.dome_light();
+        let (seated, offset) = (self.in_cockpit(), self.view_offset());
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
         let Display::Desktop { surface, config } = &mut opened.display else {
             return Ok(());
@@ -748,7 +835,7 @@ impl App {
         };
 
         let aspect = config.width as f32 / config.height as f32;
-        let (eye, forward, up) = if self.in_cockpit {
+        let (eye, forward, up) = if seated {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
             let cam_rotation = self.sim.state.orientation * head_rotation;
@@ -760,7 +847,7 @@ impl App {
         } else {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
-            (self.walk_offset, head_rotation * Vec3::NEG_Z, Vec3::Y)
+            (offset, head_rotation * Vec3::NEG_Z, Vec3::Y)
         };
         let camera = Camera {
             view_projection: (Mat4::perspective_rh(FOV_Y, aspect, 0.12, WORLD_FAR)
@@ -828,21 +915,36 @@ impl App {
                         self.head_pitch = 0.0;
                         self.seat = None;
                     }
-                    (ElementState::Pressed, KeyCode::KeyV) if !event.repeat => {
-                        self.in_cockpit = !self.in_cockpit;
-                        if !self.in_cockpit {
-                            // Step out onto the ground beside the left door, facing the plane.
-                            let left = self.sim.state.orientation * Vec3::new(-3.2, 0.0, -0.4);
-                            self.walk_offset =
-                                Vec3::new(left.x, 1.65 - self.sim.state.position.y, left.z);
-                            self.head_yaw = -std::f32::consts::FRAC_PI_2;
-                            self.head_pitch = -0.05;
-                        } else {
-                            self.head_yaw = 0.0;
-                            self.head_pitch = 0.0;
-                        }
+                    // V steps out of the seat, or back in at a door; E too,
+                    // as the engine's use key gets into a vehicle.
+                    (ElementState::Pressed, KeyCode::KeyV) if !event.repeat && self.photo.is_none() => {
+                        self.board_or_leave();
                     }
-                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit => {
+                    (ElementState::Pressed, KeyCode::KeyE) if !event.repeat && self.walker.is_some() && self.photo.is_none() => {
+                        self.board_or_leave();
+                    }
+                    (ElementState::Pressed, KeyCode::KeyP) if !event.repeat => self.toggle_photo(),
+                    (ElementState::Pressed, KeyCode::Tab) if !event.repeat && self.photo.is_some() => {
+                        if let Some(photo) = self.photo.as_mut() {
+                            photo.running = !photo.running;
+                        }
+                        self.set_title();
+                    }
+                    // The world's settings: 1/2 the time of day, 3/4 the
+                    // exposure, 5/6 the gamma, 0 back to as authored.
+                    (ElementState::Pressed, code @ (KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 | KeyCode::Digit6 | KeyCode::Digit0)) => {
+                        let w = &mut self.world_settings;
+                        match code {
+                            KeyCode::Digit1 => w.hour = (w.hour - 0.25).rem_euclid(24.0),
+                            KeyCode::Digit2 => w.hour = (w.hour + 0.25).rem_euclid(24.0),
+                            KeyCode::Digit3 => w.exposure -= 0.25,
+                            KeyCode::Digit4 => w.exposure += 0.25,
+                            KeyCode::Digit5 => w.gamma = (w.gamma - 0.05).max(0.3),
+                            KeyCode::Digit6 => w.gamma = (w.gamma + 0.05).min(3.0),
+                            _ => *w = photo::World::default(),
+                        }
+                        self.set_title();
+                    }                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit() => {
                         self.yoke_roll = 0.0;
                         self.yoke_pitch = 0.0;
                         self.rudder = 0.0;
@@ -971,7 +1073,7 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.captured) {
             self.head_yaw -= delta.0 as f32 * TURN;
-            if self.in_cockpit {
+            if self.in_cockpit() {
                 self.head_yaw = self.head_yaw.clamp(-HEAD_YAW_LIMIT, HEAD_YAW_LIMIT);
             }
             self.head_pitch = (self.head_pitch - delta.1 as f32 * TURN)

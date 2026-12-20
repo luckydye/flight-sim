@@ -68,6 +68,7 @@ impl App {
     /// One frame to the headset: waits for the compositor, steps the sim to
     /// then, and draws both eyes from the seat the head was recentred in.
     pub(super) fn draw_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let seated = self.in_cockpit();
         let opened = self.window.as_mut().ok_or("No headset to draw in")?;
         let Display::Headset(Headset { xr, controllers }) = &mut opened.display else {
             return Ok(());
@@ -124,7 +125,7 @@ impl App {
             master: &mut self.sim.controls.master_switch,
             magnetos: &mut self.sim.controls.magnetos,
         };
-        let feedback = match self.seat.filter(|_| self.in_cockpit) {
+        let feedback = match self.seat.filter(|_| seated) {
             Some(seat) => {
                 let local = controllers.poses(&xr.session, &xr.stage, time, seat)?;
                 self.cockpit_hands.update(local, input.squeeze, controls)
@@ -154,7 +155,7 @@ impl App {
         self.update();
         // The switches the cockpit model has no moving parts for, and the
         // rings round what the hands can take, turned with the aircraft.
-        if self.in_cockpit {
+        if self.in_cockpit() {
             let mut local = Vec::new();
             let controls = &self.sim.controls;
             self.cockpit_hands
@@ -171,10 +172,10 @@ impl App {
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);
         // The floating origin is the pilot's eye: in the cockpit the seat
         // turns with the aircraft; walking around, it stands where you walk.
-        let placement = if self.in_cockpit {
+        let placement = if self.in_cockpit() {
             Mat4::from_quat(self.sim.state.orientation) * seat
         } else {
-            Mat4::from_translation(self.walk_offset) * Mat4::from_rotation_y(self.head_yaw) * seat
+            Mat4::from_translation(self.view_offset()) * Mat4::from_rotation_y(self.head_yaw) * seat
         };
         let opened = self.window.as_mut().ok_or("No headset to draw in")?;
         let Display::Headset(Headset { xr, controllers }) = &mut opened.display else {
@@ -317,7 +318,8 @@ impl App {
         path: &str,
     ) -> Result<(), String> {
         self.shot = None;
-        self.in_cockpit = true;
+        self.walker = None;
+        self.photo = None;
         for (name, deflected) in [("rest", false), ("deflected", true)] {
             if deflected {
                 self.flaps.set(2);
@@ -333,9 +335,33 @@ impl App {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             let aircraft = Mat4::from_quat(self.sim.state.orientation);
+            // On foot: out of the door as the engine steps a driver out, two
+            // seconds' walk away to the left, and back at the aircraft.
+            let mut walked = None;
+            if !deflected {
+                let airframe = crate::walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
+                let away = self.heading_yaw() + std::f32::consts::FRAC_PI_2;
+                match crate::walker::Walker::step_out(&airframe, away) {
+                    Some(mut walker) => {
+                        let out = walker.eye() - airframe.position;
+                        let stride = crate::walker::Stride { forward: 1.0, yaw: away, ..Default::default() };
+                        for _ in 0..120 {
+                            walker.step(1.0 / 60.0, stride, &airframe);
+                        }
+                        let eye = walker.eye() - airframe.position;
+                        eprintln!(
+                            "On foot: out at {out:.2}, walked to {eye:.2}, {} grounded, at the door {}",
+                            if walker.player.grounded { "" } else { "not" },
+                            walker.at_door(&airframe),
+                        );
+                        walked = Some(self.sim.state.orientation.inverse() * eye);
+                    }
+                    None => eprintln!("On foot: both doors blocked"),
+                }
+            }
             // The whole aircraft from behind and left, and the tail from
             // behind it, in the aircraft's frame.
-            let views = [
+            let mut views = vec![
                 (
                     "wide",
                     Vec3::new(-7.5, 3.2, 10.5),
@@ -392,6 +418,9 @@ impl App {
                     0.75,
                 ),
             ];
+            if let Some(eye) = walked {
+                views.push(("onfoot", eye, Vec3::new(0.0, -0.3, 0.8), 0.75));
+            }
             for (view, eye, target, half) in views {
                 let eye = aircraft.transform_point3(eye);
                 let target = aircraft.transform_point3(target);

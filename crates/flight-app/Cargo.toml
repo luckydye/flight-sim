@@ -8,6 +8,7 @@ description = "Native desktop + OpenXR host for the greybox Cessna 172 flight si
 flight-core = { path = "../flight-core" }
 flight-cockpit = { path = "../flight-cockpit" }
 flight-audio = { path = "../flight-audio" }
+cheet-core.workspace = true
 cheet-renderer.workspace = true
 glam.workspace = true
 winit.workspace = true

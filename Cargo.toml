@@ -10,6 +10,7 @@ resolver = "2"
 [workspace.dependencies]
 glam = "0.29"
 cheet-renderer = { path = "../cheet/packages/renderer" }
+cheet-core = { path = "../cheet/packages/core" }
 cheet-scene = { path = "../cheet/packages/scene" }
 cheet-xr = { path = "../cheet/packages/xr" }
 winit = "0.30"
