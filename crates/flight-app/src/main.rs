@@ -367,8 +367,13 @@ impl App {
             ..Default::default()
         }))
         .map_err(|e| format!("No GPU adapter: {e}"))?;
+        // --meter times the GPU's passes, where the adapter can.
+        let metered = std::env::args().any(|a| a == "--meter");
+        let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: Renderer::limits(&adapter.limits()),
+            // Two MSAA samples a pixel, where the adapter has them, for supersampling.
+            required_features: (if metered { timestamps } else { wgpu::Features::empty() } | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) & adapter.features(),
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
@@ -396,13 +401,18 @@ impl App {
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
         };
-        let mut renderer = Renderer::new(device, queue, format, config.width, config.height)?;
+        // Supersampled, the downsample smooths edges as well as the extra
+        // MSAA samples did, for much less of the world pass: two will do.
+        let scale = render_scale(window.scale_factor(), config.width, config.height);
+        let two = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let samples = if scale > 1.0 && two { 2 } else { 4 };
+        let mut renderer = Renderer::with_samples(device, queue, format, config.width, config.height, samples)?;
         surface.configure(renderer.device(), &config);
         // A low-DPI screen's pixels are large enough to see each step of an
         // edge, which four samples a pixel only soften: the scene is drawn at
         // twice the size and each pixel averages four. A high-DPI screen's
         // pixels are small enough already. The headset sets its own size.
-        renderer.set_render_scale(render_scale(window.scale_factor(), config.width, config.height))?;
+        renderer.set_render_scale(scale)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
@@ -910,7 +920,8 @@ impl App {
         opened.renderer.set_local_lights(&[light])?;
 
         let view = output.texture.create_view(&Default::default());
-        opened.renderer.render(
+        let cpu = self.last.elapsed();
+        let stats = opened.renderer.render(
             &view,
             &Frame {
                 camera,
@@ -927,6 +938,9 @@ impl App {
             },
         )?;
         opened.renderer.queue().present(output);
+        if opened.renderer.timing.is_some() {
+            self.meter.frame(cpu, stats, &opened.renderer, false);
+        }
         opened.window.request_redraw();
         Ok(())
     }
