@@ -69,6 +69,9 @@ const TRIM_RATE: f32 = 0.65;
 const MIXTURE_RATE: f32 = 0.55;
 /// Seconds between window-title telemetry updates.
 const TITLE_INTERVAL: f32 = 0.2;
+const TITLE: &str = "Cessna 172 · flight-sim";
+/// How long a frame may spend building the world while it loads.
+const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 /// Yoke deflection radius in metres for controller grabs.
 const YOKE_RADIUS: f32 = 0.12;
 /// Head yaw limit and pitch limit in radians (in-cockpit).
@@ -149,6 +152,9 @@ struct App {
     /// centres the rudder without fighting Q/E.
     stick_rudder: bool,
     window: Option<Opened>,
+    /// The world still being built, a step a frame, while the window draws
+    /// and answers.
+    loading: Option<flight_cockpit::world::WorldLoader>,
     held: HashSet<KeyCode>,
     captured: bool,
     head_yaw: f32,
@@ -321,6 +327,7 @@ impl App {
             started: now,
             last: now,
             last_title: now,
+            loading: None,
             title_frames: 0,
             fps: 0.0,
             accumulator: 0.0,
@@ -335,7 +342,7 @@ impl App {
             LogicalSize::new(1440, 810)
         };
         let attributes = Window::default_attributes()
-            .with_title("Cessna 172 · flight-sim")
+            .with_title(TITLE)
             .with_inner_size(size);
         let attributes = attributes.with_visible(!self.bench && self.shot.is_none());
         let window = Arc::new(
@@ -415,7 +422,9 @@ impl App {
         renderer.set_render_scale(scale)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
+        // Built a step a frame from the first, so the window opens at once.
+        self.loading = Some(flight_cockpit::world::WorldLoader::new(place().as_deref()));
+        let world = flight_cockpit::world::World::empty();
         Ok(Opened {
             window,
             renderer,
@@ -782,7 +791,7 @@ impl App {
 
         self.update_controls(dt);
         // Photo mode holds the moment unless it is told to run.
-        if self.photo.as_ref().map_or(true, |photo| photo.running) {
+        if self.loading.is_none() && self.photo.as_ref().map_or(true, |photo| photo.running) {
             self.advance(dt);
         }
         self.recorder.record(
@@ -866,6 +875,25 @@ impl App {
             shadow_clearance: 0.15,
             bounce: true,
         }
+    }
+
+    /// Builds more of the world, for up to LOAD_BUDGET, and says how far it
+    /// is in the title.
+    fn load_step(&mut self) -> Result<(), String> {
+        let (Some(loader), Some(opened)) = (self.loading.as_mut(), self.window.as_mut()) else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        while start.elapsed() < LOAD_BUDGET {
+            if let Some(world) = loader.step(&mut opened.renderer)? {
+                opened.world = world;
+                opened.window.set_title(TITLE);
+                self.loading = None;
+                return Ok(());
+            }
+        }
+        opened.window.set_title(&format!("{TITLE} · loading {}", loader.status()));
+        Ok(())
     }
 
     fn draw_desktop(&mut self) -> Result<(), String> {
@@ -963,6 +991,7 @@ impl App {
                 self.refresh_hud();
             }
             WindowEvent::RedrawRequested if !self.xr && !self.bench && self.shot.is_none() => {
+                self.load_step()?;
                 self.draw_desktop()?
             }
             WindowEvent::MouseInput {

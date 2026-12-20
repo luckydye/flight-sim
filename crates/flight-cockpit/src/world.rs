@@ -175,106 +175,193 @@ impl Mesh {
     }
 }
 
-impl World {
+/// Terrain tiles uploaded in one loading step.
+const TILES_A_STEP: usize = 48;
+
+/// A world being built a step at a time, so a window can keep answering
+/// (and drawing) between the steps.
+pub struct WorldLoader {
+    place: Option<String>,
+    dir: std::path::PathBuf,
+    info: serde_json::Value,
+    stage: Stage,
+    levels: Vec<Vec<u32>>,
+    meshes: Vec<u32>,
+    reflected: Option<u32>,
+    forest: Option<Forest>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage {
+    Start,
+    /// The next tile to load: its level and its index in that level.
+    Tiles(usize, usize),
+    Airfield,
+    Forest,
+    Water,
+    Buildings,
+}
+
+impl WorldLoader {
     /// The world at place (a folder of assets/terrain, made by
     /// tools/fetch_terrain.py), or the generated one without.
-    pub fn build(renderer: &mut Renderer, place: Option<&str>) -> Result<Self, String> {
-        match place {
-            Some(place) => Self::real(renderer, place),
-            None => Self::generated(renderer),
+    pub fn new(place: Option<&str>) -> Self {
+        Self {
+            place: place.map(str::to_owned),
+            dir: std::path::Path::new("assets/terrain").join(place.unwrap_or("")),
+            info: serde_json::Value::Null,
+            stage: Stage::Start,
+            levels: Vec::new(),
+            meshes: Vec::new(),
+            reflected: None,
+            forest: None,
         }
     }
 
-    /// Real terrain and imagery, with the runway's paint over it.
-    fn real(renderer: &mut Renderer, place: &str) -> Result<Self, String> {
-        let dir = std::path::Path::new("assets/terrain").join(place);
-        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", dir.join(name).display()));
-        let info: serde_json::Value = serde_json::from_slice(&read("place.json")?).map_err(|e| e.to_string())?;
-        let number = |key: &str| info[key].as_f64().ok_or(format!("place.json: no {key}"));
-        let size = number("size")? as usize;
-        let heights = read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        flight_core::terrain::use_heightfield(flight_core::terrain::Heightfield {
-            size,
-            step: number("step")? as f32,
-            half_extent: number("half_extent")? as f32,
-            heights,
-        });
-        let mut load = |name: &str, traced: bool| -> Result<u32, String> {
-            let file = read(name)?;
-            let mesh = cheet_scene::cheetmesh::decode(&file, &mut |name| Err(format!("no library {name}")))?;
-            let mesh = mesh.upload(renderer)?;
-            let id = crate::assets::next_mesh_id();
-            renderer.set_instance_mesh(id, if traced { mesh } else { mesh.untraced() })?;
-            Ok(id)
-        };
-        let tiles = &info["tiles"];
-        let levels = tiles["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
-        let levels = (0..levels)
-            .map(|level| {
-                let across = 1usize << level;
-                (0..across * across).map(|i| load(&format!("tile-{level}-{}-{}.cheetmesh", i / across, i % across), false)).collect()
-            })
-            .collect::<Result<Vec<Vec<u32>>, String>>()?;
-        // The sharp patches around the airport, cut out of the leaves.
-        let mut meshes = Vec::new();
-        for i in 0..info["detail"].as_u64().unwrap_or(0) {
-            meshes.push(load(&format!("detail-{i}.cheetmesh"), false)?);
+    /// What the next step loads, for a loading screen.
+    pub fn status(&self) -> String {
+        match self.stage {
+            Stage::Start => "Terrain".into(),
+            Stage::Tiles(level, _) => format!("Terrain, level {}/{}", level + 1, self.levels.len().max(level + 1)),
+            stage => format!("{stage:?}"),
         }
-        let area = |i: usize| info["detail_area"][i].as_f64().map(|v| v as f32);
-        let detail = match (area(0), area(1), area(2), area(3)) {
-            (Some(x0), Some(z0), Some(x1), Some(z1)) => [x0, z0, x1, z1],
-            _ => [0.0; 4],
-        };
-        // The mountains a river or the glass shows, coarse enough to trace.
-        let reflected = load("reflect.cheetmesh", true).ok();
-        let terrain = Terrain { half: number("half_extent")? as f32, levels, detail, reflected };
-        // Only the runway's paint: the imagery has the paving, taxiways,
-        // aprons and buildings.
-        let mut woods = None;
-        let mut out = Vec::new();
-        build_world_markings(&mut out, Pose::IDENTITY);
-        let mut airfield = Mesh::default();
-        airfield.greybox(&out);
-        // Paint on the runway, which casts no shadow of its own.
-        meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?);
-        if let (Ok(map), Some(half), Some(cell)) = (
-            read("forest.bin"),
-            info["forest"]["half_extent"].as_f64(),
-            info["forest"]["cell"].as_f64(),
-        ) {
-            let forest = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
-            // Impostor tiles, so a shadow page draws only the trees over it.
-            let grown = Forest::grow(renderer, &forest)?;
-            eprintln!("Forest: {} trees in {} tiles", grown.trees.len(), grown.tiles.len());
-            woods = Some(grown);
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        let place = self.place.as_deref().unwrap_or("");
+        std::fs::read(self.dir.join(name)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", self.dir.join(name).display()))
+    }
+
+    fn load(&self, renderer: &mut Renderer, name: &str, traced: bool) -> Result<u32, String> {
+        let file = self.read(name)?;
+        let mesh = cheet_scene::cheetmesh::decode(&file, &mut |name| Err(format!("no library {name}")))?;
+        let mesh = mesh.upload(renderer)?;
+        let id = crate::assets::next_mesh_id();
+        renderer.set_instance_mesh(id, if traced { mesh } else { mesh.untraced() })?;
+        Ok(id)
+    }
+
+    /// A map of `key` in place.json, read from `file`.
+    fn map(&self, file: &str, key: &str) -> Option<ForestMap> {
+        let (map, half, cell) = (self.read(file).ok()?, self.info[key]["half_extent"].as_f64()?, self.info[key]["cell"].as_f64()?);
+        Some(ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map })
+    }
+
+    /// Builds the next part: the world once the last is done.
+    pub fn step(&mut self, renderer: &mut Renderer) -> Result<Option<World>, String> {
+        if self.place.is_none() {
+            return World::generated(renderer).map(Some);
         }
-        if let (Ok(map), Some(half), Some(cell)) = (
-            read("water.bin"),
-            info["water"]["half_extent"].as_f64(),
-            info["water"]["cell"].as_f64(),
-        ) {
-            let water = ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map };
-            let mut surface = Mesh::default();
-            let area = build_water(&water, &mut surface);
-            eprintln!("Water: {:.2} km²", area / 1e6);
-            // Glacial meltwater: green-grey, not the blue of a lake.
-            let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
-            meshes.push(surface.upload(renderer, &[material])?);
-        }
-        if let Ok(bytes) = read("buildings.bin") {
-            let tiles = build_buildings(&bytes)?;
-            let walls = || Material { roughness: 0.9, double_sided: true, ..Default::default() };
-            let roofs = || Material { roughness: 0.75, double_sided: true, ..Default::default() };
-            let mut count = 0;
-            for (n, mesh) in tiles {
-                count += n;
-                meshes.push(mesh.upload(renderer, &[walls(), roofs()])?);
+        let number = |info: &serde_json::Value, key: &str| info[key].as_f64().ok_or(format!("place.json: no {key}"));
+        match self.stage {
+            Stage::Start => {
+                let info: serde_json::Value = serde_json::from_slice(&self.read("place.json")?).map_err(|e| e.to_string())?;
+                let size = number(&info, "size")? as usize;
+                let heights = self.read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                flight_core::terrain::use_heightfield(flight_core::terrain::Heightfield {
+                    size,
+                    step: number(&info, "step")? as f32,
+                    half_extent: number(&info, "half_extent")? as f32,
+                    heights,
+                });
+                let levels = info["tiles"]["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
+                self.levels = vec![Vec::new(); levels];
+                self.info = info;
+                self.stage = Stage::Tiles(0, 0);
             }
-            eprintln!("Buildings: {count}");
+            Stage::Tiles(level, first) => {
+                let across = 1usize << level;
+                let last = (first + TILES_A_STEP).min(across * across);
+                for i in first..last {
+                    let id = self.load(renderer, &format!("tile-{level}-{}-{}.cheetmesh", i / across, i % across), false)?;
+                    self.levels[level].push(id);
+                }
+                self.stage = if last < across * across {
+                    Stage::Tiles(level, last)
+                } else if level + 1 < self.levels.len() {
+                    Stage::Tiles(level + 1, 0)
+                } else {
+                    Stage::Airfield
+                };
+            }
+            Stage::Airfield => {
+                // The sharp patches around the airport, cut out of the leaves.
+                for i in 0..self.info["detail"].as_u64().unwrap_or(0) {
+                    let id = self.load(renderer, &format!("detail-{i}.cheetmesh"), false)?;
+                    self.meshes.push(id);
+                }
+                // The mountains a river or the glass shows, coarse enough to trace.
+                self.reflected = self.load(renderer, "reflect.cheetmesh", true).ok();
+                // Only the runway's paint: the imagery has the paving, taxiways,
+                // aprons and buildings.
+                let mut out = Vec::new();
+                build_world_markings(&mut out, Pose::IDENTITY);
+                let mut airfield = Mesh::default();
+                airfield.greybox(&out);
+                // Paint on the runway, which casts no shadow of its own.
+                self.meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?);
+                self.stage = Stage::Forest;
+            }
+            Stage::Forest => {
+                if let Some(forest) = self.map("forest.bin", "forest") {
+                    // Impostor tiles, so a shadow page draws only the trees over it.
+                    let grown = Forest::grow(renderer, &forest)?;
+                    eprintln!("Forest: {} trees in {} tiles", grown.trees.len(), grown.tiles.len());
+                    self.forest = Some(grown);
+                }
+                self.stage = Stage::Water;
+            }
+            Stage::Water => {
+                if let Some(water) = self.map("water.bin", "water") {
+                    let mut surface = Mesh::default();
+                    let area = build_water(&water, &mut surface);
+                    eprintln!("Water: {:.2} km²", area / 1e6);
+                    // Glacial meltwater: green-grey, not the blue of a lake.
+                    let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
+                    self.meshes.push(surface.upload(renderer, &[material])?);
+                }
+                self.stage = Stage::Buildings;
+            }
+            Stage::Buildings => {
+                if let Ok(bytes) = self.read("buildings.bin") {
+                    let tiles = build_buildings(&bytes)?;
+                    let walls = || Material { roughness: 0.9, double_sided: true, ..Default::default() };
+                    let roofs = || Material { roughness: 0.75, double_sided: true, ..Default::default() };
+                    let mut count = 0;
+                    for (n, mesh) in tiles {
+                        count += n;
+                        self.meshes.push(mesh.upload(renderer, &[walls(), roofs()])?);
+                    }
+                    eprintln!("Buildings: {count}");
+                }
+                let area = |i: usize| self.info["detail_area"][i].as_f64().map(|v| v as f32);
+                let detail = match (area(0), area(1), area(2), area(3)) {
+                    (Some(x0), Some(z0), Some(x1), Some(z1)) => [x0, z0, x1, z1],
+                    _ => [0.0; 4],
+                };
+                let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
+                return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take() }));
+            }
         }
-        Ok(Self { meshes, terrain: Some(terrain), forest: woods })
+        Ok(None)
+    }
+}
+
+impl World {
+    /// Nothing yet: what draws while a [`WorldLoader`] works.
+    pub fn empty() -> Self {
+        Self { meshes: Vec::new(), terrain: None, forest: None }
     }
 
+    /// The world at place, all at once.
+    pub fn build(renderer: &mut Renderer, place: Option<&str>) -> Result<Self, String> {
+        let mut loader = WorldLoader::new(place);
+        loop {
+            if let Some(world) = loader.step(renderer)? {
+                return Ok(world);
+            }
+        }
+    }
     fn generated(renderer: &mut Renderer) -> Result<Self, String> {
         let ground = || Material { roughness: 0.95, double_sided: false, ..Default::default() };
         let water = Material { water: true, base_color: [0.05, 0.15, 0.18, 1.0], roughness: 0.05, ..Default::default() };

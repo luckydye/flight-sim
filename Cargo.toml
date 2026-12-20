@@ -22,3 +22,11 @@ opt-level = 2
 
 [profile.dev.package.flight-core]
 opt-level = 2
+
+# Startup in a debug build: the shader compiler, the meshes' inflating and
+# decoding, and the world's building ran unoptimized for half a minute.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.flight-cockpit]
+opt-level = 2
