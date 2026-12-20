@@ -207,8 +207,14 @@ impl App {
             },
             ambient: [1.0, 0.92, 0.82],
             background: [0.74, 0.79, 0.86],
+            // Fair-weather cumulus over the Inn valley: bases about 2,400 m above
+            // the sea, just over the Nordkette's ridges, tops near 3,600 m.
+            // Heights from the runway, as the world's are.
             sky: Some(Sky {
-                clouds: 0.3,
+                clouds: 0.25,
+                base: 1_800.0,
+                top: 3_000.0,
+                density: 0.03,
                 ..Sky::default()
             }),
             fog: Fog {

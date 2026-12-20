@@ -377,6 +377,13 @@ impl App {
                     Vec3::new(-3_000.0, 120.0, -4_500.0),
                     0.75,
                 ),
+                // Above the cloud deck, down the valley.
+                (
+                    "clouds",
+                    Vec3::new(1_500.0, 3_400.0, 4_000.0),
+                    Vec3::new(-1_000.0, 1_800.0, -8_000.0),
+                    0.75,
+                ),
                 // Low over the river (at Innsbruck), up it: what the water mirrors.
                 (
                     "river",
