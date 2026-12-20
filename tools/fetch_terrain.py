@@ -498,10 +498,44 @@ def overpass(query, path, label, attempts=9):
     raise RuntimeError(f"[{label}] Overpass failed")
 
 
+GEOFABRIK_URL = "https://download.geofabrik.de/europe/austria-latest.osm.pbf"
+
+
+def extract_footprints(place, lat, lon):
+    """The buildings in Geofabrik's extract (GEOFABRIK_URL, cached) within
+    the degrees' box, read with pyosmium (pip install --target
+    assets/terrain/cache/pylib osmium). The public Overpass servers can't
+    be relied on for a whole city."""
+    sys.path.insert(0, str(CACHE / "pylib"))
+    import osmium  # noqa: PLC0415
+    path = fetch(GEOFABRIK_URL, CACHE / "geofabrik" / GEOFABRIK_URL.rsplit("/", 1)[1])
+    box = (lat.min(), lat.max(), lon.min(), lon.max())
+    out = []
+
+    class Buildings(osmium.SimpleHandler):
+        def area(self, a):
+            if "building" not in a.tags:
+                return
+            for ring in a.outer_rings():
+                points = [(n.lat, n.lon) for n in ring if n.location.valid()]
+                if len(points) < 4:
+                    continue
+                la = np.array([p[0] for p in points])
+                lo = np.array([p[1] for p in points])
+                if box[0] <= la.mean() <= box[1] and box[2] <= lo.mean() <= box[3]:
+                    out.append((la, lo, {k.k: k.v for k in a.tags}))
+
+    print(f"[buildings] reading {path.name}", flush=True)
+    Buildings().apply_file(str(path), locations=True, idx="flex_mem")
+    return out
+
+
 def building_footprints(place):
     """OSM buildings around the place: (outer ring as (lat, lon) arrays, tags)."""
     h = BUILDING_HALF + 500
     lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    if (CACHE / "pylib" / "osmium").exists():
+        return extract_footprints(place, lat, lon)
     split = 4
     la = np.linspace(lat.min(), lat.max(), split + 1)
     lo = np.linspace(lon.min(), lon.max(), split + 1)
