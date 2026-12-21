@@ -87,7 +87,7 @@ impl World {
         options.sun.direction = held.to_array();
         options.sun.intensity = base.sun.intensity * day;
         options.ambient = base.ambient.map(|v| v * sky);
-        options.background = base.background.map(|v| v * sky);
+        options.background = base.background.map(|v| dimmed_background(v, sky));
         // The haze is lit by the sky as everything else is: left at its
         // daylight grey it glows along the horizon all night.
         options.fog.color = base.fog.color.map(|v| v * sky);
@@ -110,6 +110,16 @@ impl World {
 
 /// The night sky's light, as a share of the day's.
 const NIGHT_SKY: f32 = 0.0005;
+
+/// A background colour `c` whose light is `share` of its own. The renderer
+/// takes the background as the display shows it, its light c^2.2 / (1 - c^2.2):
+/// scaled as it stands, a night's sky would go out entirely while its haze
+/// still glows along the horizon.
+fn dimmed_background(c: f32, share: f32) -> f32 {
+    let shown = c.powf(2.2);
+    let light = share * shown / (1.0 - shown);
+    (light / (1.0 + light)).powf(1.0 / 2.2)
+}
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);

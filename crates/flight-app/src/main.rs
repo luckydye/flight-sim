@@ -81,7 +81,7 @@ const PANEL_FLOOD_INTENSITY: f32 = 2.0e-4;
 /// The renderer's views F8 steps through, with their names on the HUD: the
 /// lit image, the base colour, the diffuse light on a white surface, and the
 /// probes' indirect light, and the light the GI's voxels hold.
-const DEBUG_VIEWS: [(u32, &str); 5] = [(0, "LIT"), (1, "BASE COLOUR"), (7, "DIFFUSE LIGHT"), (8, "INDIRECT LIGHT"), (11, "GI VOXELS")];
+const DEBUG_VIEWS: [(u32, &str); 6] = [(0, "LIT"), (1, "BASE COLOUR"), (7, "DIFFUSE LIGHT"), (8, "INDIRECT LIGHT"), (9, "REFLECTIONS"), (11, "GI VOXELS")];
 /// Seconds between window-title telemetry updates.
 const TITLE_INTERVAL: f32 = 0.2;
 const TITLE: &str = "Cessna 172 · flight-sim";
@@ -956,6 +956,12 @@ impl App {
                 opened.world = world;
                 opened.window.set_title(TITLE);
                 self.loading = None;
+                // --photo <metres>: photo mode from the start, that high over
+                // the aircraft, looking as --look turns it.
+                if let Some(up) = std::env::args().skip_while(|a| a != "--photo").nth(1) {
+                    let up: f32 = up.parse().map_err(|_| "--photo takes a height in metres")?;
+                    self.photo = Some(photo::Photo::at(self.sim.state.position + Vec3::Y * up));
+                }
                 return Ok(());
             }
         }
