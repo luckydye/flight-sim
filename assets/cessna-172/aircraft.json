@@ -143,6 +143,30 @@
       -0.56
     ]
   },
+  "nav_light_l": {
+    "mesh": "nav-light-l",
+    "pivot": [
+      -5.288,
+      0.541119,
+      -0.29084
+    ]
+  },
+  "nav_light_r": {
+    "mesh": "nav-light-r",
+    "pivot": [
+      5.748,
+      0.541119,
+      -0.29084
+    ]
+  },
+  "nav_light_tail": {
+    "mesh": "nav-light-tail",
+    "pivot": [
+      0.23,
+      0.116,
+      5.355
+    ]
+  },
   "flap_l": {
     "mesh": "flap-l",
     "pivot": [

@@ -49,6 +49,11 @@ pub struct AircraftManifest {
     pub needle_hdg: Option<PartSpec>,
     pub att_ball: Option<PartSpec>,
     pub turn_plane: Option<PartSpec>,
+    /// The nav lights' lenses, each about its centre, where its lamp shines
+    /// from.
+    pub nav_light_l: Option<PartSpec>,
+    pub nav_light_r: Option<PartSpec>,
+    pub nav_light_tail: Option<PartSpec>,
     /// Control surfaces on the exterior, each turning about its `axis`.
     pub flap_l: Option<PartSpec>,
     pub flap_r: Option<PartSpec>,
@@ -102,6 +107,9 @@ enum PartKind {
     NeedleHdg,
     AttBall,
     TurnPlane,
+    NavLightL,
+    NavLightR,
+    NavLightTail,
     FlapL,
     FlapR,
     AileronL,
@@ -159,6 +167,9 @@ impl AircraftModelSet {
             (PartKind::NeedleHdg, &manifest.needle_hdg),
             (PartKind::AttBall, &manifest.att_ball),
             (PartKind::TurnPlane, &manifest.turn_plane),
+            (PartKind::NavLightL, &manifest.nav_light_l),
+            (PartKind::NavLightR, &manifest.nav_light_r),
+            (PartKind::NavLightTail, &manifest.nav_light_tail),
             (PartKind::FlapL, &manifest.flap_l),
             (PartKind::FlapR, &manifest.flap_r),
             (PartKind::AileronL, &manifest.aileron_l),
@@ -185,6 +196,8 @@ impl AircraftModelSet {
             let uploaded = mesh
                 .upload(renderer)
                 .map_err(|e| format!("{}: {e}", spec.mesh))?;
+            // A lens's light is its lamp's: see `lamps`.
+            let uploaded = if lamp_color(kind).is_some() { uploaded.glowing_alone() } else { uploaded };
             let mesh_id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
             renderer.set_instance_mesh(mesh_id, uploaded)?;
             parts.push(LoadedPart {
@@ -204,6 +217,12 @@ impl AircraftModelSet {
             .collect();
         renderer.set_indirect_body(&body, BODY_VOXEL)?;
         Ok(Self { parts })
+    }
+
+    /// The nav lights' lamps: where each shines from, in the cockpit frame,
+    /// and its colour.
+    pub fn lamps(&self) -> Vec<(Vec3, [f32; 3])> {
+        self.parts.iter().filter_map(|part| Some((part.pivot, lamp_color(part.kind)?))).collect()
     }
 
     /// Whether a cockpit shell mesh was configured, present, and loaded.
@@ -256,7 +275,9 @@ impl AircraftModelSet {
         let orientation_matrix = Mat4::from_quat(orientation);
         for part in &self.parts {
             let local = match part.kind {
-                PartKind::CockpitShell | PartKind::Exterior => Mat4::from_translation(part.pivot),
+                PartKind::CockpitShell | PartKind::Exterior | PartKind::NavLightL | PartKind::NavLightR | PartKind::NavLightTail => {
+                    Mat4::from_translation(part.pivot)
+                }
                 PartKind::Propeller => {
                     let angle = elapsed_s * (rpm.max(0.0) / 60.0) * std::f32::consts::TAU;
                     Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(angle))
@@ -322,6 +343,17 @@ impl AircraftModelSet {
             let transform = (orientation_matrix * local).to_cols_array();
             out.push(AssetInstance::new(part.mesh_id, transform));
         }
+    }
+}
+
+/// A nav light's colour, aviation red, green and white, or none for a part
+/// that is no lamp's lens.
+fn lamp_color(kind: PartKind) -> Option<[f32; 3]> {
+    match kind {
+        PartKind::NavLightL => Some([1.0, 0.08, 0.05]),
+        PartKind::NavLightR => Some([0.1, 1.0, 0.35]),
+        PartKind::NavLightTail => Some([1.0, 0.95, 0.85]),
+        _ => None,
     }
 }
 

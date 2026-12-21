@@ -76,9 +76,11 @@ impl World {
     pub fn apply(&self, base: &Options, options: &mut Options) {
         let sun = self.sun();
         let elevation = sun.y.asin().to_degrees();
-        // Day fades into dusk as the sun sets: its light first, then the sky's.
+        // Day fades into dusk as the sun sets: its light first, then the sky's,
+        // down to a night's, eleven stops under the day's, which the eye opens
+        // up to.
         let day = smoothstep(-1.0, 6.0, elevation);
-        let sky = 0.04 + 0.96 * smoothstep(-12.0, 10.0, elevation);
+        let sky = NIGHT_SKY + (1.0 - NIGHT_SKY) * smoothstep(-12.0, 10.0, elevation);
         // Below the horizon the shadow-casting light would come up through
         // the ground: hold it just over the horizon, dimmed away.
         let held = Vec3::new(sun.x, sun.y.max(0.02), sun.z).normalize();
@@ -105,6 +107,9 @@ impl World {
         format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
     }
 }
+
+/// The night sky's light, as a share of the day's.
+const NIGHT_SKY: f32 = 0.0005;
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);

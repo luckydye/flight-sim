@@ -51,6 +51,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+/// A nav light's intensity: some forty candela, as a 172's position lights
+/// shine, against the sunlight's hundred thousand lux.
+const NAV_LIGHT_INTENSITY: f32 = 7.0e-4;
+
 /// Vertical field of view across the window's height.
 const FOV_Y: f32 = 60.0 * std::f32::consts::PI / 180.0;
 /// The longest frame the simulation catches up on at once.
@@ -69,9 +73,11 @@ const MIXTURE_RATE: f32 = 0.55;
 /// The panel's flood lights: tucked under the glare shield's lip, left and
 /// right, a few centimetres in front of the instruments, in the cockpit frame
 /// (eye at the origin). Their source is wide, so the panel is lit evenly
-/// rather than hot under each.
+/// rather than hot under each. A lamp's: about a two-hundred-and-fiftieth of
+/// the sunlight on the panel, which a day's sun drowns and a night's eye,
+/// opened up, reads by.
 const PANEL_FLOODS: [Vec3; 2] = [Vec3::new(-0.12, -0.125, -0.52), Vec3::new(0.14, -0.125, -0.52)];
-const PANEL_FLOOD_INTENSITY: f32 = 0.02;
+const PANEL_FLOOD_INTENSITY: f32 = 2.0e-4;
 /// The renderer's views F8 steps through, with their names on the HUD: the
 /// lit image, the base colour, the diffuse light on a white surface, and the
 /// probes' indirect light, and the light the GI's voxels hold.
@@ -263,12 +269,15 @@ impl App {
                 ..Default::default()
             },
             exposure: -0.5,
-            // A shaded cabin is stops darker than the sunlit valley through its
-            // windows: each part of the view darker than the key opens up
-            // toward it, as the eye does. The key sits at the shade outside, so
-            // the sunlit valley keeps its exposure.
-            adaptation: Adaptation { key: -4.5, ..Adaptation::default() },
-            local_exposure: LocalExposure { strength: 0.7, widest: 4.0 },
+            // The eye opens up as the view darkens, from a look into the
+            // footwell to the night, a dozen stops under the day, where the
+            // panel's lamps light what it sees. The key sits under the shade
+            // outside, so a day's view from the seat, half cabin and half sunlit
+            // valley, keeps its exposure. Within a view,
+            // the shaded cabin opens up some toward the sunlit valley through
+            // its windows, as the eye does, but stays darker than sunlight.
+            adaptation: Adaptation { key: -5.5, strength: 0.8, widest: 10.0 },
+            local_exposure: LocalExposure { strength: 0.5, widest: 2.0 },
 
             grade,
 
@@ -897,7 +906,7 @@ impl App {
     /// lights under the glare shield, lit while the master switch is on, as a
     /// 172S's are. They stand still on the airframe, whose indirect light
     /// they light: its probes settle around them.
-    fn cabin_lights(&self) -> [Light; 3] {
+    fn cabin_lights(&self) -> Vec<Light> {
         let orientation = self.sim.state.orientation;
         let flood = |at: Vec3| Light {
             position: (orientation * at).to_array(),
@@ -921,6 +930,18 @@ impl App {
             flood(PANEL_FLOODS[0]),
             flood(PANEL_FLOODS[1]),
         ]
+        .into_iter()
+        .chain(self.window.iter().flat_map(|opened| opened.models.lamps()).map(|(at, color)| Light {
+            position: (orientation * at).to_array(),
+            color,
+            intensity: if self.sim.controls.master_switch { NAV_LIGHT_INTENSITY } else { 0.0 },
+            radius: 10.0,
+            source_radius: 0.03,
+            // Past the lens, which holds the lamp.
+            shadow_clearance: 0.06,
+            bounce: false,
+        }))
+        .collect()
     }
 
     /// Builds more of the world, for up to LOAD_BUDGET, and says how far it

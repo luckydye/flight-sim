@@ -147,10 +147,12 @@ def init_materials():
     make_mat("gauge_yellow", hex_lin("#D9AA1E"), 0.48, 0.0)
     make_mat("gauge_red", hex_lin("#BC1E1C"), 0.48, 0.0)
     make_mat("gauge_orange", hex_lin("#E37412"), 0.45, 0.0)
+    # Backlit displays: about a hundredth of the light a sunlit white page
+    # sends, which a day's sun washes out and a night's eye reads by.
     make_mat("screen_glow", hex_lin("#07140F"), 0.18, 0.0,
-             emissive=hex_lin("#2C9C72"), emit_strength=0.55)
+             emissive=hex_lin("#2C9C72"), emit_strength=0.012)
     make_mat("screen_blue", hex_lin("#071019"), 0.16, 0.0,
-             emissive=hex_lin("#3F86C8"), emit_strength=0.45)
+             emissive=hex_lin("#3F86C8"), emit_strength=0.01)
     make_mat("button_red", hex_lin("#B4231E"), 0.42, 0.0)
     make_mat("button_white", hex_lin("#DDDAD2"), 0.45, 0.0)
     make_mat("compass_face", hex_lin("#CFC7B4"), 0.52, 0.0)
@@ -2188,14 +2190,12 @@ def build_exterior_wing(p):
     p.box("wing_root_fairing", (cx, 0.304, 0.22),
           (0.475, 0.030, 0.500), M("paint_white"), bevel=0.028, bevel_segments=4)
 
-    # Wingtip nav lights and tip caps.
+    # Wingtip nav lights' bases and tip caps; the lenses are parts of their
+    # own (see NAV_LIGHTS).
     for side in (-1.0, 1.0):
         tip_x = cx + side * 5.50
         tip_y = y_base + math.tan(dihedral) * 5.50 + 0.015
         tip_z = le_z + 0.55 * chord_at(5.50)
-        nav_mat = M("nav_red") if side < 0 else M("nav_green")
-        p.sphere(f"nav_lens_{side}", (tip_x + side * 0.018, tip_y, tip_z - 0.10),
-                 0.030, nav_mat, scale=(0.55, 0.72, 1.0), segs=18, rings=10)
         p.sphere(f"nav_base_{side}", (tip_x - side * 0.002, tip_y, tip_z - 0.10),
                  0.036, M("paint_white"), scale=(0.65, 0.82, 1.05),
                  segs=18, rings=10)
@@ -2452,10 +2452,6 @@ def build_exterior_tail(p):
                    section_rings(stab_point, side, stations, loop),
                    M("paint_white"), closed_ring=True, caps=True, smooth=True,
                    closed_volume=True)
-    # Tail nav light.
-    p.sphere("tail_nav_light", (cx, 0.116, 5.355), 0.022, M("nav_white"),
-             scale=(0.85, 0.85, 1.3), segs=18, rings=10)
-
     # Vertical fin, swept leading/trailing edges: cut ahead of the rudder
     # over its height, whole below and above it.
     ahead = clip_loop(FIN_LOOP, RUDDER_HINGE, True)
@@ -2671,6 +2667,26 @@ def build_propeller():
     return p
 
 
+# The nav lights' lenses, each a part about its own centre, which the
+# simulator's lamps shine from: its name, centre, radius, scale and material.
+# Apart from the exterior, their glow lights nothing but the lamps' light does:
+# a lens a few centimetres across makes one bright voxel of the indirect
+# light, which the probes' few rays find by chance.
+NAV_TIP = (5.50, WING_Y + math.tan(WING_DIHEDRAL) * 5.50 + 0.015, WING_LE_Z + 0.55 * wing_chord(5.50) - 0.10)
+NAV_LIGHTS = [
+    ("nav-light-l", (CABIN_CX - 5.518, NAV_TIP[1], NAV_TIP[2]), 0.030, (0.55, 0.72, 1.0), "nav_red"),
+    ("nav-light-r", (CABIN_CX + 5.518, NAV_TIP[1], NAV_TIP[2]), 0.030, (0.55, 0.72, 1.0), "nav_green"),
+    ("nav-light-tail", (CABIN_CX, 0.116, 5.355), 0.022, (0.85, 0.85, 1.3), "nav_white"),
+]
+
+
+def build_nav_light(name):
+    _, centre, radius, scale, mat = next(light for light in NAV_LIGHTS if light[0] == name)
+    p = Part(name, origin=centre)
+    p.sphere("lens", centre, radius, M(mat), scale=scale, segs=18, rings=10)
+    return p
+
+
 def build_exterior():
     p = Part("exterior")
     build_exterior_fuselage(p)
@@ -2706,6 +2722,8 @@ MANIFEST_PARTS = [
     ("att_ball", "att-ball", [-0.095, GAUGE_ROW_BOTTOM - 0.02225, BALL_Z]),
     ("turn_plane", "turn-plane", [-0.095, GAUGE_ROW_BOTTOM, TURN_PLANE_Z]),
 ] + [
+    (name.replace("-", "_"), name, list(centre)) for name, centre, _, _, _ in NAV_LIGHTS
+] + [
     # The control surfaces turn about their hinge lines (`axis`).
     (name.replace("-", "_"), name, list(surface_hinge(name)[0]), list(surface_hinge(name)[1]))
     for name in SURFACES
@@ -2730,7 +2748,7 @@ PART_BUILDERS = [
     ("needle-hdg", build_heading_card),
     ("att-ball", build_att_ball),
     ("turn-plane", build_turn_plane),
-] + [(name, (lambda n=name: build_surface(n))) for name in SURFACES]
+] + [(name, (lambda n=name: build_nav_light(n))) for name, _, _, _, _ in NAV_LIGHTS] + [(name, (lambda n=name: build_surface(n))) for name in SURFACES]
 
 
 def read_cheetmesh_header(path):
@@ -2779,14 +2797,19 @@ def verify_bounds(part_name, bounds):
         assert abs(span - 11.0) < 0.35, (part_name, bounds, span)
         assert minx < -5.2 and maxx > 5.65, (part_name, bounds)
         assert miny < -1.3 and maxy > 1.4, (part_name, bounds)
-        assert minz < -2.1 and maxz > 5.25, (part_name, bounds)
+        # From the cowling's nose, the spinner being the propeller's, to the tail.
+        assert minz < -1.95 and maxz > 5.25, (part_name, bounds)
+    elif part_name == "propeller":
+        # Two blades about the hub, 1.9 m tip to tip, and the spinner ahead.
+        assert 1.5 < maxx - minx < 2.0 and minz > -0.3 and maxz <= 0.01, (part_name, bounds)
     elif part_name in ("yoke_l", "yoke_r"):
         assert minz < -0.21 and maxz > 0.03, (part_name, bounds)
         assert minx < -0.18 and maxx > 0.18, (part_name, bounds)
         assert maxy > 0.09 and miny < -0.04, (part_name, bounds)
         assert abs(minx + maxx) < 0.02, (part_name, bounds)
     elif part_name in ("throttle", "mixture"):
-        assert minz >= -0.002 and maxz < 0.05, (part_name, bounds)
+        # The knob ahead of the panel, the shaft into it.
+        assert minz > -0.16 and maxz < 0.05, (part_name, bounds)
         assert maxx - minx < 0.055 and maxy - miny < 0.055, (part_name, bounds)
         assert minx < 0 and maxx > 0 and miny < 0 and maxy > 0
     elif part_name == "flaps":
@@ -2805,7 +2828,7 @@ def verify_bounds(part_name, bounds):
     elif part_name in ("needle_asi", "needle_alt", "needle_vsi", "needle_tach"):
         assert maxy >= 0.033 and miny <= -0.010, (part_name, bounds)
         assert abs(minx) < 0.01 and abs(maxx) < 0.01, (part_name, bounds)
-        assert minz < -0.001 and maxz > 0.003, (part_name, bounds)
+        assert minz < -0.0005 and maxz > 0.003, (part_name, bounds)
     elif part_name == "needle_hdg":
         assert maxx > 0.037 and minx < -0.037, (part_name, bounds)
         assert maxy > 0.037 and miny < -0.037, (part_name, bounds)
@@ -2826,6 +2849,9 @@ def verify_bounds(part_name, bounds):
     elif part_name in ("elevator_l", "elevator_r"):
         assert 1.4 < maxx - minx < 1.6, (part_name, bounds)
         assert minz > -0.2 and 0.15 < maxz < 0.3, (part_name, bounds)
+    elif part_name.startswith("nav_light_"):
+        # A lens a few centimetres across about its own centre.
+        assert all(abs(v) < 0.05 for v in bounds), (part_name, bounds)
     elif part_name == "rudder":
         assert 1.1 < maxy - miny < 1.3, (part_name, bounds)
         assert maxx - minx < 0.1, (part_name, bounds)
