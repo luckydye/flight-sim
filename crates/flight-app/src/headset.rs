@@ -170,7 +170,7 @@ impl App {
                     ..v
                 }));
         }
-        let light = self.dome_light();
+        let lights = self.cabin_lights();
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);
         // The floating origin is the pilot's eye: in the cockpit the seat
         // turns with the aircraft; walking around, it stands where you walk.
@@ -186,7 +186,7 @@ impl App {
         let hands = controllers.poses(&xr.session, &xr.stage, time, placement)?;
         cheet_xr::gloves::append(&hands, &mut self.instances);
         let gaze = controllers.gaze(&xr.session, &xr.stage, time, placement)?;
-        opened.renderer.set_local_lights(&[light])?;
+        opened.renderer.set_local_lights(&lights)?;
 
         let views = xr.views(time)?;
         let targets = xr.acquire()?;
@@ -256,7 +256,7 @@ impl App {
             for frame in 0..bench::WARMUP + bench::FRAMES {
                 let start = Instant::now();
                 self.update();
-                let light = self.dome_light();
+                let lights = self.cabin_lights();
                 let aircraft = Mat4::from_quat(self.sim.state.orientation);
                 let opened = self.window.as_mut().ok_or("No bench renderer")?;
                 let Display::Bench { eyes } = &opened.display else {
@@ -279,7 +279,7 @@ impl App {
                         (target, cheet_xr::eye_camera(to_world, fov, XR_NEAR, XR_FAR))
                     })
                     .collect();
-                opened.renderer.set_local_lights(&[light])?;
+                opened.renderer.set_local_lights(&lights)?;
                 let frame_data = Frame {
                     instances: &self.instances,
                     options: self.options,
@@ -433,7 +433,7 @@ impl App {
                     angle_up: half,
                     angle_down: -half,
                 };
-                let light = self.dome_light();
+                let lights = self.cabin_lights();
                 let opened = self.window.as_mut().ok_or("No shot renderer")?;
                 let Display::Bench { eyes } = &opened.display else {
                     return Ok(());
@@ -444,7 +444,7 @@ impl App {
                     array_layer_count: Some(1),
                     ..Default::default()
                 });
-                opened.renderer.set_local_lights(&[light])?;
+                opened.renderer.set_local_lights(&lights)?;
                 let frame = Frame {
                     instances: &self.instances,
                     options: self.options,

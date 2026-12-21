@@ -29,7 +29,7 @@ mod walker;
 mod telemetry;
 
 use cheet_renderer::{
-    wgpu, Sun, AssetInstance, Camera, Composite, Fog, Frame, Grade, LensDistortion,
+    wgpu, Sun, Adaptation, AssetInstance, LocalExposure, Camera, Composite, Fog, Frame, Grade, LensDistortion,
     Light, Options, Overlay, Renderer, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
@@ -66,6 +66,16 @@ const YOKE_RATE: f32 = 0.45;
 /// Trim and mixture travel per second while T/G or M/N are held.
 const TRIM_RATE: f32 = 0.65;
 const MIXTURE_RATE: f32 = 0.55;
+/// The panel's flood lights: tucked under the glare shield's lip, left and
+/// right, a few centimetres in front of the instruments, in the cockpit frame
+/// (eye at the origin). Their source is wide, so the panel is lit evenly
+/// rather than hot under each.
+const PANEL_FLOODS: [Vec3; 2] = [Vec3::new(-0.12, -0.125, -0.52), Vec3::new(0.14, -0.125, -0.52)];
+const PANEL_FLOOD_INTENSITY: f32 = 0.02;
+/// The renderer's views F8 steps through, with their names on the HUD: the
+/// lit image, the base colour, the diffuse light on a white surface, and the
+/// probes' indirect light, and the light the GI's voxels hold.
+const DEBUG_VIEWS: [(u32, &str); 5] = [(0, "LIT"), (1, "BASE COLOUR"), (7, "DIFFUSE LIGHT"), (8, "INDIRECT LIGHT"), (11, "GI VOXELS")];
 /// Seconds between window-title telemetry updates.
 const TITLE_INTERVAL: f32 = 0.2;
 const TITLE: &str = "Cessna 172 · flight-sim";
@@ -142,6 +152,8 @@ struct App {
     meter: meter::Meter,
     /// Which controls the headset's hands hold.
     cockpit_hands: hands::CockpitHands,
+    /// F8: which of `DEBUG_VIEWS` the frame shows.
+    debug_view: usize,
     /// The controllers' triggers (left, right), the rudder pedals, and the
     /// right stick's y past its deadzone, the trim wheel.
     pedals: [f32; 2],
@@ -195,6 +207,11 @@ struct App {
 impl App {
     fn new() -> Self {
         let now = Instant::now();
+        // --look <yaw,pitch>: where the head turns to at the start, in degrees.
+        let look: [f32; 2] = std::env::args().skip_while(|a| a != "--look").nth(1).map_or([0.0; 2], |l| {
+            let parts: Vec<f32> = l.split(',').map(|v| v.parse().expect("--look takes yaw,pitch in degrees")).collect();
+            parts.try_into().expect("--look takes yaw,pitch in degrees")
+        });
         // The renderer's own look: its grade, contrast, reflections and
         // light-driven compositing, which the greybox days turned off.
         let mut grade = Grade::default();
@@ -246,6 +263,12 @@ impl App {
                 ..Default::default()
             },
             exposure: -0.5,
+            // A shaded cabin is stops darker than the sunlit valley through its
+            // windows: each part of the view darker than the key opens up
+            // toward it, as the eye does. The key sits at the shade outside, so
+            // the sunlit valley keeps its exposure.
+            adaptation: Adaptation { key: -4.5, ..Adaptation::default() },
+            local_exposure: LocalExposure { strength: 0.7, widest: 4.0 },
 
             grade,
 
@@ -279,14 +302,19 @@ impl App {
             foveated: false,
             meter: meter::Meter::default(),
             cockpit_hands: hands::CockpitHands::default(),
+            // --view <n>: start on the renderer's view n, one of DEBUG_VIEWS.
+            debug_view: std::env::args().skip_while(|a| a != "--view").nth(1).map_or(0, |n| {
+                let n: u32 = n.parse().expect("--view takes a view's number");
+                DEBUG_VIEWS.iter().position(|v| v.0 == n).expect("--view takes one of DEBUG_VIEWS")
+            }),
             pedals: [0.0; 2],
             trim_wheel: 0.0,
             stick_rudder: false,
             window: None,
             held: HashSet::new(),
             captured: false,
-            head_yaw: 0.0,
-            head_pitch: 0.0,
+            head_yaw: look[0].to_radians(),
+            head_pitch: look[1].to_radians(),
             walker: None,
             photo: None,
             world_settings: photo::World {
@@ -666,7 +694,7 @@ impl App {
             radial: None,
             objective: Some(cheet_hud::Objective {
                 lines: vec![
-                    format!("{view} · {}", settings.clock()),
+                    format!("{view} · {} · {}", DEBUG_VIEWS[self.debug_view].1, settings.clock()),
                     format!(
                         "IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0}",
                         instruments.airspeed_kts, instruments.altitude_ft, instruments.vsi_fpm
@@ -847,6 +875,9 @@ impl App {
         }
 
         self.options.time = elapsed;
+        self.options.view = DEBUG_VIEWS[self.debug_view].0;
+        // The indirect light's grid is the airframe's: it turns with it.
+        self.options.indirect_frame = Mat4::from_quat(self.sim.state.orientation).to_cols_array();
         self.world_settings.apply(&self.base_options, &mut self.options);
         // The world is drawn around the aircraft: the shadow pages stay put
         // in the world as it moves.
@@ -861,18 +892,35 @@ impl App {
         }
     }
 
-    /// The cabin dome light, which turns with the aircraft. Off: by day the
-    /// sun and sky light the cabin.
-    fn dome_light(&self) -> Light {
-        Light {
-            position: (self.sim.state.orientation * Vec3::new(0.0, 0.22, 0.15)).to_array(),
-            color: [1.0, 0.98, 0.94],
-            intensity: 0.0,
-            radius: 3.0,
-            source_radius: 0.2,
-            shadow_clearance: 0.15,
-            bounce: true,
-        }
+    /// The cabin's lights, which turn with the aircraft: the dome light, off,
+    /// as by day the sun and sky light the cabin; and the panel's flood
+    /// lights under the glare shield, lit while the master switch is on, as a
+    /// 172S's are. They stand still on the airframe, whose indirect light
+    /// they light: its probes settle around them.
+    fn cabin_lights(&self) -> [Light; 3] {
+        let orientation = self.sim.state.orientation;
+        let flood = |at: Vec3| Light {
+            position: (orientation * at).to_array(),
+            color: [1.0, 0.93, 0.82],
+            intensity: if self.sim.controls.master_switch { PANEL_FLOOD_INTENSITY } else { 0.0 },
+            radius: 1.2,
+            source_radius: 0.15,
+            shadow_clearance: 0.02,
+            bounce: false,
+        };
+        [
+            Light {
+                position: (orientation * Vec3::new(0.0, 0.22, 0.15)).to_array(),
+                color: [1.0, 0.98, 0.94],
+                intensity: 0.0,
+                radius: 3.0,
+                source_radius: 0.2,
+                shadow_clearance: 0.15,
+                bounce: true,
+            },
+            flood(PANEL_FLOODS[0]),
+            flood(PANEL_FLOODS[1]),
+        ]
     }
 
     /// Builds more of the world, for up to LOAD_BUDGET, and says how far it
@@ -896,7 +944,7 @@ impl App {
 
     fn draw_desktop(&mut self) -> Result<(), String> {
         self.update();
-        let light = self.dome_light();
+        let lights = self.cabin_lights();
         let (seated, offset) = (self.in_cockpit(), self.view_offset());
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
         let Display::Desktop { surface, config } = &mut opened.display else {
@@ -943,7 +991,7 @@ impl App {
             fov_y: FOV_Y,
         };
 
-        opened.renderer.set_local_lights(&[light])?;
+        opened.renderer.set_local_lights(&lights)?;
 
         let view = output.texture.create_view(&Default::default());
         let cpu = self.last.elapsed();
@@ -1020,6 +1068,10 @@ impl App {
                         self.board_or_leave();
                     }
                     (ElementState::Pressed, KeyCode::KeyP) if !event.repeat => self.toggle_photo(),
+                    (ElementState::Pressed, KeyCode::F8) if !event.repeat => {
+                        self.debug_view = (self.debug_view + 1) % DEBUG_VIEWS.len();
+                        self.refresh_hud();
+                    }
                     (ElementState::Pressed, KeyCode::Tab) if !event.repeat && self.photo.is_some() => {
                         if let Some(photo) = self.photo.as_mut() {
                             photo.running = !photo.running;

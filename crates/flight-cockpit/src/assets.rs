@@ -194,6 +194,15 @@ impl AircraftModelSet {
                 axis: spec.axis.map_or(Vec3::X, |a| Vec3::from_array(a).normalize_or(Vec3::X)),
             });
         }
+        // The parts that never move on the airframe, in the cockpit frame:
+        // the indirect light's body, lit by the sun bouncing about the cabin
+        // however the aircraft turns.
+        let body: Vec<_> = parts
+            .iter()
+            .filter(|part| matches!(part.kind, PartKind::CockpitShell | PartKind::Exterior))
+            .map(|part| (part.mesh_id, Mat4::from_translation(part.pivot).to_cols_array()))
+            .collect();
+        renderer.set_indirect_body(&body, BODY_VOXEL)?;
         Ok(Self { parts })
     }
 
@@ -319,6 +328,10 @@ impl AircraftModelSet {
 fn needle_transform(pivot: Vec3, angle: f32) -> Mat4 {
     Mat4::from_translation(pivot) * Mat4::from_quat(Quat::from_rotation_z(angle))
 }
+
+/// The indirect light's voxels over the airframe, in metres: fine enough
+/// for the cabin's floor, seats and panel to each hold their own light.
+const BODY_VOXEL: f32 = 0.1;
 
 /// Narrower than this, in metres, a triangle is one of the blade's edge faces.
 const PROPELLER_EDGE: f32 = 0.012;
