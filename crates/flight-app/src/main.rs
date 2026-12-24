@@ -8,7 +8,9 @@
 //!
 //! `--join <host:port>` flies with others in a room of `flight-server`'s, or
 //! `--join wss://<host>` of the Cloudflare worker's (wrangler.toml),
-//! `--room <name>` in one of its others, `--name <name>` as someone.
+//! `--room <name>` in one of its others, `--name <name>` as someone. To ride
+//! as someone's co-pilot, get out (V), walk to their aircraft and press E
+//! at it: the pilot's seat is taken first, then the co-pilot's.
 //!
 //! `--xr` shows the cockpit in a headset through OpenXR (SteamVR) instead.
 //! The window stays open, small, for the keyboard controls and the
@@ -37,7 +39,7 @@ use cheet_renderer::{
     Light, Options, Overlay, Renderer, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
-use flight_cockpit::geometry::PLUNGER_TRAVEL;
+use flight_cockpit::geometry::{PLUNGER_TRAVEL, SEAT_EYES};
 use flight_cockpit::people::{People, View};
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, Propeller, DetentControl, Grab2Axis, Slide1D,
@@ -157,8 +159,8 @@ struct App {
     /// Asked for since the last tick: to get in or out, and to start over.
     board: bool,
     start_over: bool,
-    /// Whether the pilot was on foot last frame.
-    was_on_foot: bool,
+    /// The seat the pilot was in last frame; `None` on foot.
+    was_seat: Option<usize>,
     /// Draw to a headset rather than the window.
     xr: bool,
     /// Benchmark the headset's frame offscreen, then exit.
@@ -327,7 +329,7 @@ impl App {
             stride: Stride::default(),
             board: false,
             start_over: false,
-            was_on_foot: false,
+            was_seat: Some(0),
             xr: std::env::args().any(|a| a == "--xr"),
             bench: std::env::args().any(|a| a == "--bench-xr"),
             shot: std::env::args().skip_while(|a| a != "--shot").nth(1),
@@ -560,6 +562,10 @@ impl App {
             return;
         }
         self.stride = Stride { yaw: self.heading_yaw() + self.head_yaw, pitch: self.head_pitch, ..Stride::default() };
+        // The co-pilot's controls move as the pilot's do.
+        if !self.sim.flying() {
+            return;
+        }
         let pitch = axis(
             &[KeyCode::KeyW, KeyCode::ArrowUp],
             &[KeyCode::KeyS, KeyCode::ArrowDown],
@@ -679,24 +685,41 @@ impl App {
         for (propeller, state) in self.propellers.iter_mut().zip(states) {
             propeller.advance(state.rpm, dt);
         }
-        self.turn_head();
+        self.change_seat();
         Ok(())
     }
 
     /// Keeps looking the same way out of the seat, now in the world, and
-    /// ahead once back in it.
-    fn turn_head(&mut self) {
-        let on_foot = self.sim.on_foot();
-        if on_foot == self.was_on_foot {
+    /// ahead once back in one; the pilot's controls are taken as they are set.
+    fn change_seat(&mut self) {
+        if self.sim.seat == self.was_seat {
             return;
         }
-        self.was_on_foot = on_foot;
+        self.was_seat = self.sim.seat;
+        let on_foot = self.sim.on_foot();
         self.held.clear();
+        if self.sim.flying() {
+            self.take_controls();
+        }
         // The free camera looks where it did.
         if self.photo.is_none() {
             (self.head_yaw, self.head_pitch) = if on_foot { (self.heading_yaw() + self.head_yaw, self.head_pitch) } else { (0.0, 0.0) };
         }
         self.refresh_hud();
+    }
+
+    /// Puts the levers where the aircraft's controls are, held by no one.
+    fn take_controls(&mut self) {
+        let controls = self.sim.controls;
+        (self.yoke_roll, self.yoke_pitch) = (controls.roll, controls.pitch);
+        let yoke = [controls.roll, controls.pitch];
+        self.yoke = Grab2Axis { value: yoke, target: yoke, ..Grab2Axis::new(YOKE_RADIUS) };
+        self.throttle = Slide1D { value: controls.throttle, target: controls.throttle, ..Slide1D::new(PLUNGER_TRAVEL) };
+        self.brakes = Slide1D::new(1.0);
+        self.flaps = hands::flap_lever();
+        self.flaps.set(controls.flaps);
+        self.cockpit_hands = hands::CockpitHands::default();
+        (self.rudder, self.trim, self.mixture) = (controls.yaw, controls.trim, controls.mixture);
     }
 
     /// `--join`: takes a seat on the server, once the world is there to see.
@@ -768,11 +791,12 @@ impl App {
             2 => "XWD 10kt",
             _ => "GUSTY",
         };
-        let view = match (&self.photo, self.sim.on_foot()) {
+        let view = match (&self.photo, self.sim.seat) {
             (Some(photo), _) if photo.running || self.link.is_some() => "PHOTO (running)",
             (Some(_), _) => "PHOTO (paused)",
-            (None, true) => "ON FOOT",
-            (None, false) => "SEAT",
+            (None, None) => "ON FOOT",
+            (None, Some(0)) => "SEAT",
+            (None, Some(_)) => "CO-PILOT",
         };
         let settings = &self.world_settings;
         let pilots = self.link.is_some().then(|| {
@@ -820,18 +844,20 @@ impl App {
         }
     }
 
-    /// In the pilot's seat, looking from it.
+    /// In a seat, the pilot's or the co-pilot's, looking from it.
     fn in_cockpit(&self) -> bool {
         !self.sim.on_foot() && self.photo.is_none()
     }
 
-    /// The eye, from the aircraft (the floating origin), when it is not in
-    /// the seat.
+    /// The eye, from the pilot's in the aircraft (the floating origin).
     fn view_offset(&self) -> Vec3 {
         let eye = match (&self.photo, self.sim.eye) {
             (Some(photo), _) => photo.position,
             (None, Some(eye)) => eye,
-            (None, None) => return Vec3::ZERO,
+            (None, None) => {
+                let seat = self.sim.seat.expect("off their feet, a pilot is seated");
+                return self.sim.state.orientation * SEAT_EYES[seat];
+            }
         };
         eye - self.sim.state.position
     }
@@ -1100,7 +1126,7 @@ impl App {
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
             let cam_rotation = self.sim.state.orientation * head_rotation;
             (
-                Vec3::ZERO,
+                offset,
                 cam_rotation * Vec3::NEG_Z,
                 cam_rotation * Vec3::Y,
             )
@@ -1221,17 +1247,17 @@ impl App {
                             _ => *w = photo::World::default(),
                         }
                         self.refresh_hud();
-                    }                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit() => {
+                    }                    (ElementState::Pressed, KeyCode::Space) if !event.repeat && self.in_cockpit() && self.sim.flying() => {
                         self.yoke_roll = 0.0;
                         self.yoke_pitch = 0.0;
                         self.rudder = 0.0;
                     }
-                    (ElementState::Pressed, KeyCode::KeyK) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::KeyK) if !event.repeat && self.sim.flying() => {
                         self.sim.controls.master_switch = !self.sim.controls.master_switch;
                         self.audio.trigger_switch_click();
                         self.refresh_hud();
                     }
-                    (ElementState::Pressed, KeyCode::KeyI) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::KeyI) if !event.repeat && self.sim.flying() => {
                         self.sim.controls.magnetos = match self.sim.controls.magnetos {
                             MagnetoSwitch::Off => MagnetoSwitch::Right,
                             MagnetoSwitch::Right => MagnetoSwitch::Left,
@@ -1243,13 +1269,13 @@ impl App {
                         self.audio.trigger_switch_click();
                         self.refresh_hud();
                     }
-                    (ElementState::Pressed, KeyCode::KeyH) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::KeyH) if !event.repeat && self.sim.flying() => {
                         self.sim.controls.magnetos = MagnetoSwitch::Start;
                         self.sim.controls.ignition = true;
                         self.audio.trigger_switch_click();
                         self.refresh_hud();
                     }
-                    (ElementState::Released, KeyCode::KeyH) => {
+                    (ElementState::Released, KeyCode::KeyH) if self.sim.flying() => {
                         if self.sim.controls.magnetos == MagnetoSwitch::Start {
                             self.sim.controls.magnetos = MagnetoSwitch::Both;
                             self.refresh_hud();
@@ -1270,15 +1296,15 @@ impl App {
                         let _ = self.recorder.toggle();
                         self.refresh_hud();
                     }
-                    (ElementState::Pressed, KeyCode::Backspace) if !event.repeat => self.reset(),
-                    (ElementState::Pressed, KeyCode::BracketLeft) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::Backspace) if !event.repeat && (self.link.is_none() || self.sim.flying()) => self.reset(),
+                    (ElementState::Pressed, KeyCode::BracketLeft) if !event.repeat && self.sim.flying() => {
                         let prev = self.flaps.value();
                         self.flaps.step(1);
                         if self.flaps.value() != prev {
                             self.audio.trigger_flap_detent();
                         }
                     }
-                    (ElementState::Pressed, KeyCode::BracketRight) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::BracketRight) if !event.repeat && self.sim.flying() => {
                         let prev = self.flaps.value();
                         self.flaps.step(-1);
                         if self.flaps.value() != prev {

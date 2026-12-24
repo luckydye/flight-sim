@@ -65,6 +65,8 @@ pub const PILOT_YOKE_SHAFT: Vec3 = Vec3::new(0.0, -0.395, PANEL_FRONT_Z);
 pub const COPILOT_YOKE_SHAFT: Vec3 = Vec3::new(0.52, -0.395, PANEL_FRONT_Z);
 /// Copilot seat center.
 pub const COPILOT_SEAT_X: f32 = 0.52;
+/// The eye in each of the aircraft's seats: the pilot's, then the copilot's.
+pub const SEAT_EYES: [Vec3; 2] = [Vec3::ZERO, Vec3::new(COPILOT_SEAT_X, 0.0, 0.0)];
 
 /// Throttle, mixture, and flap lever panel positions.
 pub const THROTTLE_POSITION: [f32; 2] = [0.23, -0.455];

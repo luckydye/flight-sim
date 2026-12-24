@@ -75,7 +75,8 @@ impl App {
     /// One frame to the headset: waits for the compositor, steps the sim to
     /// then, and draws both eyes from the seat the head was recentred in.
     pub(super) fn draw_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let seated = self.in_cockpit();
+        // The controls are at the pilot's hands, not the co-pilot's.
+        let flying = self.in_cockpit() && self.sim.flying();
         let opened = self.window.as_mut().ok_or("No headset to draw in")?;
         let Display::Headset(Headset { xr, controllers }) = &mut opened.display else {
             return Ok(());
@@ -132,7 +133,7 @@ impl App {
             master: &mut self.sim.controls.master_switch,
             magnetos: &mut self.sim.controls.magnetos,
         };
-        let feedback = match self.seat.filter(|_| seated) {
+        let feedback = match self.seat.filter(|_| flying) {
             Some(seat) => {
                 let local = controllers.poses(&xr.session, &xr.stage, time, seat)?;
                 self.cockpit_hands.update(local, input.squeeze, controls)
@@ -177,10 +178,10 @@ impl App {
         }
         let lights = self.cabin_lights();
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);
-        // The floating origin is the pilot's eye: in the cockpit the seat
+        // The floating origin is the pilot's eye: in the cockpit your seat
         // turns with the aircraft; walking around, it stands where you walk.
         let placement = if self.in_cockpit() {
-            Mat4::from_quat(self.sim.state.orientation) * seat
+            Mat4::from_translation(self.view_offset()) * Mat4::from_quat(self.sim.state.orientation) * seat
         } else {
             Mat4::from_translation(self.view_offset()) * Mat4::from_rotation_y(self.head_yaw) * seat
         };

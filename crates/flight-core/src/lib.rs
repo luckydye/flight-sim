@@ -14,7 +14,8 @@ pub mod terrain;
 pub mod weather;
 
 use cheet_core::flight::FlightControls;
-use cheet_core::{vehicle, Game, Input, Player, Prop, State};
+use cheet_core::vehicle::{self, Control};
+use cheet_core::{Game, Input, Player, Prop, State};
 use glam::{Quat, Vec3};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -160,12 +161,12 @@ pub struct Shown {
 }
 
 /// Someone in the game as they are drawn: on their feet, or aboard an
-/// aircraft that stands and turns so.
+/// aircraft, in which of its seats, where it stands and how it is turned.
 #[derive(Clone, Debug)]
 pub struct Person {
     pub player: Player,
     pub feet: Vec3,
-    pub aboard: Option<(Vec3, Quat)>,
+    pub aboard: Option<(usize, Vec3, Quat)>,
 }
 
 /// One pilot's view of the game: the engine's simulation of every aircraft,
@@ -183,6 +184,9 @@ pub struct FlightSim {
     pub seq: u32,
     /// The aircraft this pilot sits in, or last sat in.
     pub aircraft: usize,
+    /// Which of its seats: the first flies it, the second is the co-pilot's.
+    /// `None` on foot.
+    pub seat: Option<usize>,
     /// The pilot's eye on foot; `None` in the seat.
     pub eye: Option<Vec3>,
     /// What [`FlightSim::observe`] last read, so a state or weather set from
@@ -198,7 +202,7 @@ pub struct FlightSim {
 impl FlightSim {
     /// Joins `game` as player `id`.
     pub fn joined(game: Game, id: u32) -> Self {
-        let (aircraft, _) = vehicle::seat_of(&game.state.props, id).expect("a joining pilot is seated");
+        let (aircraft, seat) = vehicle::seat_of(&game.state.props, id).expect("a joining pilot is seated");
         let shown = shown(&game.state.props[aircraft], None, &game.level.weather, game.state.tick);
         Self {
             state: shown.state,
@@ -211,6 +215,7 @@ impl FlightSim {
             id,
             seq: 0,
             aircraft,
+            seat: Some(seat),
             eye: None,
             observed: shown.state,
             eye_before: None,
@@ -252,6 +257,11 @@ impl FlightSim {
         self.eye.is_some()
     }
 
+    /// Whether the controls are this pilot's: in the first seat.
+    pub fn flying(&self) -> bool {
+        self.seat == Some(0)
+    }
+
     /// Advance the simulation by whole ticks, in the seat.
     pub fn step(&mut self, dt: f32) {
         assert!(dt.is_finite() && dt > 0.0, "dt must be positive and finite");
@@ -262,14 +272,14 @@ impl FlightSim {
         self.observe(1.0);
     }
 
-    /// The next tick's input: the cockpit's controls in the seat, and
-    /// `stride` on foot.
+    /// The next tick's input: the cockpit's controls in the pilot's seat, and
+    /// `stride` on foot. The co-pilot only looks around and gets out.
     pub fn input(&mut self, stride: Stride) -> Input {
         self.seq += 1;
         // The engine's yaw turns the other way: forward is
         // (sin yaw, 0, -cos yaw).
         let look = Input { seq: self.seq, yaw: -stride.yaw, pitch: stride.pitch, r#use: stride.board, ..Input::default() };
-        if vehicle::seat_of(&self.game.state.props, self.id).is_some() {
+        if self.flying() {
             return Input {
                 brake: self.controls.brakes * BRAKE_PRESSURE,
                 flight: Some(FlightControls { reset: stride.reset, ..self.controls.flight() }),
@@ -296,22 +306,54 @@ impl FlightSim {
         }
         self.remember();
         self.game.step(&BTreeMap::from([(self.id, input)]));
+        self.settle();
     }
 
     /// One tick ahead of the server.
     pub fn predict(&mut self, input: Input) {
         self.remember();
+        self.foresee(input);
+    }
+
+    /// Plays `input` a tick on. The engine predicts an aircraft for its pilot
+    /// only; the co-pilot's is moved on here, by the controls as they were
+    /// last seen, or it would stand still between the server's snapshots.
+    pub fn foresee(&mut self, input: Input) {
         self.game.state.tick += 1;
         self.game.predict(self.id, input);
+        if self.seat.is_none() || self.flying() {
+            return;
+        }
+        let vehicle = self.game.state.props[self.aircraft].vehicle.as_ref().expect("every prop is an aircraft");
+        let flight = vehicle.flight.expect("an aircraft flies").controls;
+        let control = Control { throttle: 0.0, steer: flight.yaw, brake: 0.0, flight: Some(flight) };
+        // With nobody in the pilot's seat it is parked, as the server has it.
+        let controls: BTreeMap<_, _> = vehicle.seats[0].map(|_| (self.aircraft, control)).into_iter().collect();
+        let (before, moving) = (self.game.moving_boxes_at(self.game.state.tick as f32 - 1.0), self.game.moving_boxes());
+        self.game.step_props(&before, &moving, &controls, false);
     }
 
     /// Takes the server's word, and plays the inputs it has not seen yet
     /// over it.
     pub fn reconcile<'a>(&mut self, state: State, unseen: impl Iterator<Item = &'a Input>) {
         self.game.restore(state);
+        self.settle();
         for input in unseen {
-            self.game.state.tick += 1;
-            self.game.predict(self.id, *input);
+            self.foresee(*input);
+        }
+    }
+
+    /// Takes the seat the game has this pilot in. Only a pilot who goes on
+    /// flying keeps their own controls: anyone else sees the aircraft's as they
+    /// are set, and flies on from them on taking the pilot's seat.
+    pub fn settle(&mut self) {
+        let at = vehicle::seat_of(&self.game.state.props, self.id);
+        let aircraft = at.map_or(self.aircraft, |(aircraft, _)| aircraft);
+        let flew = self.flying() && aircraft == self.aircraft;
+        (self.aircraft, self.seat) = (aircraft, at.map(|(_, seat)| seat));
+        if !(flew && self.flying()) {
+            let vehicle = self.game.state.props[aircraft].vehicle.as_ref().expect("every prop is an aircraft");
+            self.controls = ControlInput::from_flight(&vehicle.flight.expect("an aircraft flies").controls, 0.0);
         }
     }
 
@@ -335,9 +377,6 @@ impl FlightSim {
     /// Reads this pilot's aircraft out of the game, `share` of the way from
     /// the last tick to this one.
     pub fn observe(&mut self, share: f32) {
-        if let Some((aircraft, _)) = vehicle::seat_of(&self.game.state.props, self.id) {
-            self.aircraft = aircraft;
-        }
         let own = self.shown(self.aircraft, share);
         (self.state, self.instruments, self.observed) = (own.state, own.instruments, own.state);
         self.eye = self.feet_eye().map(|eye| self.eye_before.map_or(eye, |before| before.lerp(eye, share)));
@@ -355,9 +394,9 @@ impl FlightSim {
         let person = |player: &Player| {
             let feet = Vec3::from_array(player.pos);
             let before = self.feet_before.get(&player.id).filter(|before| before.distance(feet) < STEPPED).unwrap_or(&feet);
-            let aboard = vehicle::seat_of(props, player.id).map(|(index, _)| {
+            let aboard = vehicle::seat_of(props, player.id).map(|(index, seat)| {
                 let ((from, turned), prop) = (self.before[index], &props[index]);
-                (from.lerp(Vec3::from_array(prop.pos), share), turned.slerp(Quat::from_array(prop.rot), share))
+                (seat, from.lerp(Vec3::from_array(prop.pos), share), turned.slerp(Quat::from_array(prop.rot), share))
             });
             Person { player: player.clone(), feet: before.lerp(feet, share), aboard }
         };

@@ -101,7 +101,11 @@ fn document() -> Value {
         "engine": { "force": 1.0, "power": 1.0, "reverse": 1.0, "reverse_speed": 1.0, "brake": 6_500.0 },
         "aero": { "drag": 0.0001, "downforce": 0.0, "at": [0.0, 0.0, 0.0] },
         "steer": { "max": 0.45, "rate": 1.5 },
-        "seats": [{ "at": [-0.3, -0.75, 0.1], "exit": [-1.7, -0.75, 0.1] }],
+        // The pilot's by the left door, and the co-pilot's by the right.
+        "seats": [
+            { "at": [-0.3, -0.75, 0.1], "exit": [-1.7, -0.75, 0.1] },
+            { "at": [0.76, -0.75, 0.1], "exit": [2.16, -0.75, 0.1] },
+        ],
         "flight": {
             "mass": MASS,
             "inertia": [1800.0, 2500.0, 3200.0],

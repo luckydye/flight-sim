@@ -211,6 +211,48 @@ mod tests {
         pilots[7].sim.controls = Default::default();
         fly(&mut pilots, 1.0, Stride { reset: true, ..Stride::default() });
         assert!(position(&pilots[0].sim, leader).distance(stand) < 0.2);
+
+        // The leader walks from their own aircraft around the next one's nose
+        // to its left door, and rides in it as the co-pilot.
+        let host = pilots[6].sim.aircraft;
+        let door = position(&pilots[7].sim, host);
+        fly(&mut pilots, FIXED_DT, Stride { board: true, ..Stride::default() });
+        fly(&mut pilots, 0.5, Stride::default());
+        assert!(pilots[7].sim.on_foot(), "the leader got out");
+        for goal in [Vec3::new(door.x - 5.0, 0.0, stand.z), Vec3::new(door.x - 5.0, 0.0, door.z), Vec3::new(door.x - 1.9, 0.0, door.z)] {
+            let mut ticks = 0;
+            loop {
+                let sim = &pilots[7].sim;
+                let way = (goal - Vec3::from_array(sim.game.state.players[&sim.id].pos)).with_y(0.0);
+                if way.length() < 0.3 {
+                    break;
+                }
+                ticks += 1;
+                assert!(ticks < 1200, "the leader is stuck {way} short of {goal}");
+                fly(&mut pilots, FIXED_DT, Stride { forward: 1.0, walk: true, yaw: (-way.x).atan2(-way.z), ..Stride::default() });
+            }
+        }
+        let facing = Stride { yaw: -std::f32::consts::FRAC_PI_2, ..Stride::default() };
+        fly(&mut pilots, FIXED_DT, Stride { board: true, ..facing });
+        fly(&mut pilots, 0.5, Stride::default());
+        assert_eq!((pilots[7].sim.aircraft, pilots[7].sim.seat), (host, Some(1)), "the leader is the co-pilot");
+        assert!(pilots[6].sim.flying(), "the pilot kept their seat");
+
+        // The pilot's controls move the co-pilot's, and take both along.
+        let controls = &mut pilots[6].sim.controls;
+        (controls.master_switch, controls.ignition, controls.mixture) = (true, true, 1.0);
+        (controls.throttle, controls.flaps, controls.magnetos) = (0.2, 1, MagnetoSwitch::Start);
+        fly(&mut pilots, 2.0, Stride::default());
+        pilots[6].sim.controls.magnetos = MagnetoSwitch::Both;
+        pilots[6].sim.controls.throttle = 1.0;
+        fly(&mut pilots, 2.5, Stride::default());
+        assert_eq!((pilots[7].sim.controls.flaps, pilots[7].sim.controls.throttle), (1, 1.0));
+        let (flown, ridden) = (position(&pilots[6].sim, host), position(&pilots[7].sim, host));
+        assert!(flown.distance(door) > 1.0, "the aircraft rolls: {flown}");
+        assert!(flown.distance(ridden) < 0.5, "the co-pilot rides along: {ridden}, not {flown}");
+        // Stopped, short of the leader's empty aircraft ahead.
+        pilots[6].sim.controls = Default::default();
+        pilots[6].sim.controls.brakes = 1.0;
         drop(pilots.pop());
         fly(&mut pilots, 1.0, Stride::default());
         assert_eq!(pilots[0].sim.game.state.players.len(), 7);

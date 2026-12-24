@@ -231,6 +231,7 @@ impl CockpitHands {
             self.release(hand, &mut controls);
         }
         self.squeezing = [false; 2];
+        self.reach = [None; 2];
     }
 
     fn release(&mut self, hand: usize, controls: &mut Controls) {

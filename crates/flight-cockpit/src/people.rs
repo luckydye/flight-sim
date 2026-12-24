@@ -1,6 +1,7 @@
 //! The people in the game, drawn as cheet's soldier until there is a pilot's
 //! model: seated in their aircraft or on their feet, their hands empty.
 use crate::assets::next_mesh_id;
+use crate::geometry::SEAT_EYES;
 use cheet_renderer::Renderer;
 use cheet_scene::soldiers::{Pose, Seated, Soldiers};
 use cheet_scene::Assets;
@@ -8,8 +9,8 @@ use flight_core::Person;
 use glam::Vec3;
 use std::path::Path;
 
-/// Where a seated body's origin lies in the cockpit frame, which puts its head
-/// at the pilot's eye.
+/// Where a seated body's origin lies from its seat's eye, which puts its head
+/// there.
 const SEAT: Vec3 = Vec3::new(0.0, -0.87, 0.05);
 
 /// Where this screen's own pilot is seen from.
@@ -59,10 +60,10 @@ impl People {
                     View::Foot { yaw } if person.player.id == own => Some(yaw),
                     _ => None,
                 };
-                let seat = person.aboard.map(|(position, orientation)| Seated {
-                    pos: (position + orientation * SEAT).to_array(),
+                let seat = person.aboard.map(|(seat, position, orientation)| Seated {
+                    pos: (position + orientation * (SEAT_EYES[seat] + SEAT)).to_array(),
                     rot: orientation.to_array(),
-                    driving: true,
+                    driving: seat == 0,
                 });
                 Pose {
                     player: &person.player,
