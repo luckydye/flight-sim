@@ -1,0 +1,69 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            binary: flight-app
+            archive: flight-sim-macos-arm64.tar.gz
+            # A tarball, as it keeps the binary executable.
+            pack: tar -czf
+          - os: windows-latest
+            binary: flight-app.exe
+            archive: flight-sim-windows-x64.zip
+            pack: 7z a
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Side by side, as Cargo.toml's `../cheet` paths expect them.
+      - uses: actions/checkout@v7
+        with:
+          path: flight-sim
+      - uses: actions/checkout@v7
+        with:
+          repository: luckydye/cheet
+          ssh-key: ${{ secrets.CHEET_DEPLOY_KEY }}
+          path: cheet
+          sparse-checkout: packages
+      # The Rust that mise.toml names.
+      - uses: jdx/mise-action@v5
+        with:
+          working_directory: flight-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: flight-sim
+      - name: Build
+        working-directory: flight-sim
+        env:
+          FLIGHT_PACKAGED: 1
+        run: cargo build --release --locked -p flight-app
+      - name: Package
+        run: |
+          mkdir -p package/flight-sim
+          cp "flight-sim/target/release/${{ matrix.binary }}" package/flight-sim/
+          cp -R flight-sim/assets package/flight-sim/
+          cd package
+          ${{ matrix.pack }} "${{ matrix.archive }}" flight-sim
+      - uses: actions/upload-artifact@v7
+        with:
+          path: package/${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
