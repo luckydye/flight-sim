@@ -81,7 +81,8 @@ pub fn areas(info: &serde_json::Value) -> Result<(Area, Area), String> {
 
 /// Downloads the tiles the place in `dir` needs and the cache lacks. Each is
 /// put there whole or not at all, so a download broken off goes on from there.
-pub fn download(dir: &Path) -> Result<(), String> {
+/// `progress` hears how many are there, of how many that were missing.
+pub fn download(dir: &Path, progress: impl Fn(usize, usize)) -> Result<(), String> {
     let file = dir.join("place.json");
     let info = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let info: serde_json::Value = serde_json::from_slice(&info).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -100,7 +101,7 @@ pub fn download(dir: &Path) -> Result<(), String> {
     }
     std::fs::create_dir_all(CACHE).map_err(|e| format!("{CACHE}: {e}"))?;
     for (i, batch) in missing.chunks(BATCH).enumerate() {
-        eprintln!("Downloading aerial imagery from basemap.at: {}/{}", i * BATCH, missing.len());
+        progress(i * BATCH, missing.len());
         fetch(batch)?;
     }
     Ok(())

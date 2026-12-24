@@ -1,6 +1,8 @@
 target
 telemetry-*.csv
 recordings/
+# The menu's choices.
+settings.json
 # Built by tools/build-worker.sh.
 worker/
 .wrangler/

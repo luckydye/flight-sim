@@ -387,6 +387,16 @@ impl World {
             }
         }
     }
+
+    /// Takes its meshes from the renderer, for another world to stand there.
+    pub fn remove(self, renderer: &mut Renderer) {
+        let terrain = self.terrain.into_iter().flat_map(|terrain| terrain.levels.into_iter().flatten().chain(terrain.reflected));
+        let forest = self.forest.into_iter().flat_map(|forest| forest.tiles.into_iter().chain(forest.models));
+        for mesh in self.meshes.into_iter().chain(terrain).chain(forest) {
+            renderer.remove_instance_mesh(mesh);
+        }
+    }
+
     fn generated(renderer: &mut Renderer) -> Result<Self, String> {
         let ground = || Material { roughness: 0.95, double_sided: false, ..Default::default() };
         let water = Material { water: true, base_color: [0.05, 0.15, 0.18, 1.0], roughness: 0.05, ..Default::default() };

@@ -16,6 +16,8 @@ cheet-scene = { path = "../cheet/packages/scene" }
 cheet-xr = { path = "../cheet/packages/xr" }
 cheet-server = { path = "../cheet/packages/server" }
 cheet-hud = { path = "../cheet/packages/hud" }
+layout-engine = { path = "../gpu-layout-engine/crates/engine" }
+layout-gpu = { path = "../gpu-layout-engine/crates/gpu" }
 winit = "0.30"
 pollster = "0.4"
 

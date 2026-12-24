@@ -6,6 +6,9 @@
 //! view rolls and pitches with the aircraft. Click to take the mouse for head
 //! look, Escape to give it back, C to recenter it.
 //!
+//! Started with no arguments it opens on a menu, where the flight is set up;
+//! with any, it goes where they say.
+//!
 //! `--join <host:port>` flies with others in a room of `flight-server`'s, or
 //! `--join wss://<host>` of the Cloudflare worker's (wrangler.toml),
 //! `--room <name>` in one of its others, `--name <name>` as someone. To ride
@@ -29,6 +32,9 @@ mod bench;
 mod hands;
 #[cfg(xr)]
 mod headset;
+mod interface;
+mod launch;
+mod menu;
 mod meter;
 mod online;
 mod photo;
@@ -46,9 +52,12 @@ use flight_cockpit::{
 };
 use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Person, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
+use launch::{argument, has_argument, Flight};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 use telemetry::TelemetryRecorder;
 use winit::application::ApplicationHandler;
@@ -56,7 +65,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
 
 /// A nav light's intensity: some forty candela, as a 172's position lights
 /// shine, against the sunlight's hundred thousand lux.
@@ -64,6 +73,10 @@ const NAV_LIGHT_INTENSITY: f32 = 7.0e-4;
 
 /// Horizontal field of view across the window's width.
 const FOV_X: f32 = 100.0 * std::f32::consts::PI / 180.0;
+/// The same over the menu, from further away.
+const MENU_FOV_X: f32 = 55.0 * std::f32::consts::PI / 180.0;
+/// The smallest window, which the menu still fits in.
+const MIN_SIZE: LogicalSize<u32> = LogicalSize::new(900, 700);
 /// The longest frame the simulation catches up on at once.
 const MAX_FRAME_DT: f32 = 0.05;
 /// Radians the head turns per mouse count.
@@ -106,12 +119,6 @@ const HEAD_PITCH_LIMIT: f32 = 1.35;
 const XR_NEAR: f32 = 0.05;
 #[cfg(xr)]
 const XR_FAR: f32 = WORLD_FAR;
-/// --place <name>: a real place from assets/terrain instead of the
-/// generated world.
-fn place() -> Option<String> {
-    std::env::args().skip_while(|a| a != "--place").nth(1)
-}
-
 /// Far enough for the mountains on the horizon.
 const WORLD_FAR: f32 = 20_000.0;
 /// Controller stick travel ignored around centre.
@@ -130,22 +137,55 @@ enum Display {
     Bench { eyes: wgpu::Texture },
 }
 
+/// What the program is at. Each is drawn once before it is worked on, so a
+/// step that holds the window up says what it is.
+enum Stage {
+    Menu(menu::Menu),
+    /// Fetches the place's imagery: how many tiles there are, of how many.
+    Download { worker: JoinHandle<Result<(), String>>, progress: Receiver<[usize; 2]>, seen: [usize; 2] },
+    /// The place's files are there: stands on its ground, and puts the headset
+    /// on where one was asked for.
+    Open,
+    /// Builds the world, a step a frame, while the window draws and answers.
+    Build(flight_cockpit::world::WorldLoader),
+    Join,
+    Fly,
+}
+
 struct Opened {
     window: Arc<Window>,
     // Dropped before `display`, whose headset session owns the device's images.
     renderer: Renderer,
     models: AircraftModelSet,
     people: People,
-    /// Terrain, scenery and the airfield, built once.
+    /// Terrain, scenery and the airfield.
     world: flight_cockpit::world::World,
     /// The readouts over the view on a screen; a headset has none.
     hud: Option<cheet_hud::Hud>,
+    /// The menu's, on a screen.
+    interface: Option<interface::Interface>,
     display: Display,
 }
 
 // Without OpenXR the headset's state is kept but never read.
 #[cfg_attr(not(xr), allow(dead_code))]
 struct App {
+    stage: Stage,
+    /// The flight chosen, or being chosen in the menu.
+    flight: Flight,
+    /// Whether to start with the menu.
+    ask: bool,
+    /// Whether a real place is the ground, which it stays for the run, and
+    /// whether the ground's world is built. Until a place is, the generated
+    /// valley is the ground, and stands behind the menu.
+    grounded: bool,
+    built: bool,
+    /// The menu's elements and what they do, and the pointer in logical pixels.
+    page: menu::Page,
+    pointer: [f64; 2],
+    /// Whether Shift is down, and whether a key that makes shortcuts is.
+    shift: bool,
+    shortcut: bool,
     sim: FlightSim,
     /// The server flown with, when not alone.
     link: Option<online::Link>,
@@ -190,9 +230,6 @@ struct App {
     /// centres the rudder without fighting Q/E.
     stick_rudder: bool,
     window: Option<Opened>,
-    /// The world still being built, a step a frame, while the window draws
-    /// and answers.
-    loading: Option<flight_cockpit::world::WorldLoader>,
     held: HashSet<KeyCode>,
     captured: bool,
     head_yaw: f32,
@@ -231,7 +268,7 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(flight: Flight, ask: bool) -> Self {
         let now = Instant::now();
         // --look <yaw,pitch>: where the head turns to at the start, in degrees.
         let look: [f32; 2] = std::env::args().skip_while(|a| a != "--look").nth(1).map_or([0.0; 2], |l| {
@@ -313,14 +350,17 @@ impl App {
             shadow_softness: 1.25,
             ..Default::default()
         };
-        let cold = cold_start();
-        let sim = if cold {
-            FlightSim::new_cold_and_dark()
-        } else {
-            FlightSim::new_on_runway()
-        };
+        let sim = parked(flight.running);
         let initial_mixture = sim.controls.mixture;
         Self {
+            stage: Stage::Open,
+            ask,
+            grounded: false,
+            built: false,
+            page: menu::Page::default(),
+            pointer: [0.0; 2],
+            shift: false,
+            shortcut: false,
             sim,
             link: None,
             others: Vec::new(),
@@ -330,7 +370,7 @@ impl App {
             board: false,
             start_over: false,
             was_seat: Some(0),
-            xr: std::env::args().any(|a| a == "--xr"),
+            xr: !ask && flight.headset,
             bench: std::env::args().any(|a| a == "--bench-xr"),
             shot: std::env::args().skip_while(|a| a != "--shot").nth(1),
             seat: None,
@@ -353,14 +393,8 @@ impl App {
             head_yaw: look[0].to_radians(),
             head_pitch: look[1].to_radians(),
             photo: None,
-            world_settings: photo::World {
-                hour: std::env::args()
-                    .skip_while(|a| a != "--time")
-                    .nth(1)
-                    .and_then(|h| h.parse().ok())
-                    .unwrap_or(photo::World::default().hour),
-                ..photo::World::default()
-            },
+            world_settings: photo::World { hour: flight.hour, ..photo::World::default() },
+            flight,
             base_options: options,
             yoke: Grab2Axis::new(YOKE_RADIUS),
             yoke_roll: 0.0,
@@ -388,7 +422,6 @@ impl App {
             started: now,
             last: now,
             last_title: now,
-            loading: None,
             title_frames: 0,
             fps: 0.0,
             accumulator: 0.0,
@@ -405,6 +438,7 @@ impl App {
         let attributes = Window::default_attributes()
             .with_title(TITLE)
             .with_inner_size(size);
+        let attributes = if self.xr { attributes } else { attributes.with_min_inner_size(MIN_SIZE) };
         let attributes = attributes.with_visible(!self.bench && self.shot.is_none());
         let window = Arc::new(
             event_loop
@@ -413,11 +447,11 @@ impl App {
         );
         #[cfg(xr)]
         if self.bench || self.shot.is_some() {
-            return Self::open_bench(window);
+            return Self::open_bench(window, self.flight.place.as_deref());
         }
         #[cfg(xr)]
         if self.xr {
-            return Self::open_headset(window);
+            return Self::open_headset(window, self.flight.place.as_deref());
         }
         if self.xr || self.bench || self.shot.is_some() {
             return Err("This build has no OpenXR (not on Apple platforms or the web)".into());
@@ -486,8 +520,8 @@ impl App {
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
-        // Built a step a frame from the first, so the window opens at once.
-        self.loading = Some(flight_cockpit::world::WorldLoader::new(place().as_deref()));
+        let interface = interface::Interface::new(renderer.device(), renderer.queue(), format, Path::new("assets/fonts"))?;
+        // The window opens at once: `step` builds the world.
         let world = flight_cockpit::world::World::empty();
         Ok(Opened {
             window,
@@ -496,6 +530,7 @@ impl App {
             people,
             world,
             hud: Some(cheet_hud::Hud::new(hud_fonts()?)),
+            interface: Some(interface),
             display: Display::Desktop { surface, config },
         })
     }
@@ -722,17 +757,229 @@ impl App {
         (self.rudder, self.trim, self.mixture) = (controls.yaw, controls.trim, controls.mixture);
     }
 
-    /// `--join`: takes a seat on the server, once the world is there to see.
+    /// Takes a seat on the server, once the world is there to see.
     fn join_online(&mut self) -> Result<(), String> {
-        let argument = |flag: &str| std::env::args().skip_while(|a| a != flag).nth(1);
-        let Some(address) = argument("--join") else {
-            return Ok(());
-        };
-        let (room, name) = (argument("--room").unwrap_or("flight".into()), argument("--name").unwrap_or("Pilot".into()));
-        let (link, sim) = online::Link::join(&address, &room, &name)?;
+        let (link, sim) = online::Link::join(&self.flight.server, &self.flight.room, &self.flight.name)?;
         (self.link, self.sim) = (Some(link), sim);
         self.last = Instant::now();
         Ok(())
+    }
+
+    /// Back on the stand and alone, as the flight chosen starts.
+    fn park(&mut self) {
+        (self.link, self.photo) = (None, None);
+        self.sim = parked(self.flight.running);
+        self.others.clear();
+        self.people.clear();
+        self.propellers.truncate(1);
+        self.weather_preset = 0;
+        self.was_seat = self.sim.seat;
+        self.was_on_ground = true;
+        self.accumulator = 0.0;
+        self.take_controls();
+    }
+
+    /// Opens the menu, saying what kept the last flight from going on.
+    fn open_menu(&mut self, error: Option<String>) -> Result<(), String> {
+        self.capture(false)?;
+        self.park();
+        self.stage = Stage::Menu(menu::Menu { places: launch::places()?, flight: self.flight.clone(), settled: self.grounded, error, focus: None, hovered: None });
+        self.fit()
+    }
+
+    /// Makes `flight` ready.
+    fn begin(&mut self, flight: Flight) -> Result<(), String> {
+        self.world_settings.hour = flight.hour;
+        self.flight = flight;
+        self.park();
+        self.stage = match &self.flight.place {
+            Some(place) if !self.grounded => {
+                let dir = place_dir(place);
+                let (send, progress) = mpsc::channel();
+                // Nobody listens once the window is closed, which is fine.
+                let worker = std::thread::spawn(move || flight_cockpit::imagery::download(&dir, |done, all| drop(send.send([done, all]))));
+                Stage::Download { worker, progress, seen: [0; 2] }
+            }
+            _ if self.built && !self.flight.headset => self.boarding(),
+            _ => Stage::Open,
+        };
+        self.fit()
+    }
+
+    /// What follows once the world is there.
+    fn boarding(&self) -> Stage {
+        if self.flight.together { Stage::Join } else { Stage::Fly }
+    }
+
+    /// Hands the window over to the flight.
+    fn take_off(&mut self) -> Result<(), String> {
+        self.stage = Stage::Fly;
+        self.last = Instant::now();
+        self.window.as_ref().ok_or("No window to fly in")?.window.set_cursor(CursorIcon::Default);
+        self.fit()?;
+        self.refresh_hud();
+        // --photo <metres>: photo mode from the start, that high over the
+        // aircraft, looking as --look turns it.
+        if let Some(up) = argument("--photo") {
+            let up: f32 = up.parse().map_err(|_| "--photo takes a height in metres")?;
+            self.photo = Some(photo::Photo::at(self.sim.state.position + Vec3::Y * up));
+        }
+        Ok(())
+    }
+
+    /// Goes on with whatever stands between the menu and the flight.
+    fn step(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        match &mut self.stage {
+            Stage::Menu(_) if !self.grounded && !self.built => {
+                let opened = self.window.as_mut().ok_or("No window to build the valley in")?;
+                opened.world = flight_cockpit::world::World::build(&mut opened.renderer, None)?;
+                self.built = true;
+                return Ok(());
+            }
+            Stage::Menu(_) | Stage::Fly => return Ok(()),
+            Stage::Download { worker, progress, seen } => {
+                *seen = progress.try_iter().last().unwrap_or(*seen);
+                if !worker.is_finished() {
+                    return Ok(());
+                }
+                let Stage::Download { worker, .. } = std::mem::replace(&mut self.stage, Stage::Open) else {
+                    unreachable!("a download was going on");
+                };
+                if let Err(error) = worker.join().expect("the download does not panic") {
+                    return self.open_menu(Some(error));
+                }
+                let place = self.flight.place.as_deref().expect("only a place is downloaded");
+                flight_core::terrain::open_place(&place_dir(place))?;
+                (self.grounded, self.built) = (true, false);
+            }
+            Stage::Open => {
+                self.park();
+                if self.flight.headset {
+                    return self.put_on_headset(event_loop);
+                }
+                self.stage = Stage::Build(flight_cockpit::world::WorldLoader::new(self.flight.place.as_deref()));
+            }
+            Stage::Build(loader) => {
+                let opened = self.window.as_mut().ok_or("No window to build the world in")?;
+                let start = Instant::now();
+                while start.elapsed() < LOAD_BUDGET {
+                    if let Some(world) = loader.step(&mut opened.renderer)? {
+                        std::mem::replace(&mut opened.world, world).remove(&mut opened.renderer);
+                        self.built = true;
+                        self.stage = self.boarding();
+                        break;
+                    }
+                }
+            }
+            Stage::Join => {
+                if let Err(error) = self.join_online() {
+                    return self.open_menu(Some(error));
+                }
+                self.stage = Stage::Fly;
+            }
+        }
+        if matches!(self.stage, Stage::Fly) {
+            return self.take_off();
+        }
+        Ok(())
+    }
+
+    /// Goes on in the headset, whose session brings its own renderer. Without
+    /// one to put on, the menu says so.
+    #[cfg(xr)]
+    fn put_on_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let window = self.window.as_ref().ok_or("No window to leave")?.window.clone();
+        match Self::open_headset(window, self.flight.place.as_deref()) {
+            Ok(opened) => self.window = Some(opened),
+            Err(error) => return self.open_menu(Some(error)),
+        }
+        self.xr = true;
+        if self.flight.together {
+            self.join_online()?;
+        }
+        // The compositor paces the frames, from `about_to_wait`.
+        event_loop.set_control_flow(ControlFlow::Poll);
+        self.take_off()
+    }
+
+    #[cfg(not(xr))]
+    fn put_on_headset(&mut self, _: &ActiveEventLoop) -> Result<(), String> {
+        Err("This build has no OpenXR (not on Apple platforms or the web)".into())
+    }
+
+    /// Sizes the surface to the window. The menu's type is drawn at a high-DPI
+    /// screen's own pixels, and the scene behind it as large as in flight.
+    fn fit(&mut self) -> Result<(), String> {
+        let sharp = !matches!(self.stage, Stage::Fly);
+        let opened = self.window.as_mut().ok_or("No window to fit")?;
+        let Display::Desktop { surface, config } = &mut opened.display else {
+            return Ok(());
+        };
+        let (physical, factor) = (opened.window.inner_size(), opened.window.scale_factor());
+        let logical = physical.to_logical::<u32>(factor);
+        let [width, height] = if sharp { [physical.width, physical.height] } else { [logical.width, logical.height] };
+        (config.width, config.height) = (width.max(1), height.max(1));
+        surface.configure(opened.renderer.device(), config);
+        let scale = render_scale(factor, logical.width, logical.height);
+        opened.renderer.set_render_scale(if sharp { (scale / factor as f32).max(0.25) } else { scale })?;
+        opened.renderer.resize(config.width, config.height)
+    }
+
+    /// The page over the scene; none in flight.
+    fn lay_out(&self, size: [f64; 2]) -> Option<menu::Page> {
+        let place = self.flight.place.as_deref().unwrap_or("The valley");
+        let status = match &self.stage {
+            Stage::Menu(menu) => return Some(menu.page(size)),
+            Stage::Fly => return None,
+            Stage::Download { seen: [_, 0], .. } => "Looking for aerial imagery".into(),
+            Stage::Download { seen: [done, all], .. } => format!("Aerial imagery from basemap.at: {done} of {all}. This is only needed once."),
+            Stage::Open if self.flight.headset => "Opening the headset".into(),
+            Stage::Open => "Preparing the ground".into(),
+            Stage::Build(loader) => loader.status(),
+            Stage::Join => format!("Joining the room {}", self.flight.room),
+        };
+        // Folders are in lower case.
+        let title: String = place.chars().take(1).flat_map(char::to_uppercase).chain(place.chars().skip(1)).collect();
+        Some(menu::waiting(size, &title, &status))
+    }
+
+    /// What the pointer is on.
+    fn pointed(&self) -> Option<menu::Action> {
+        let interface = self.window.as_ref()?.interface.as_ref()?;
+        self.page.action(interface.hit(self.pointer)?)
+    }
+
+    /// Does what the menu was asked for and cannot do itself.
+    fn answer(&mut self, event_loop: &ActiveEventLoop, asked: Option<menu::Action>) -> Result<(), String> {
+        let Stage::Menu(menu) = &self.stage else {
+            return Ok(());
+        };
+        match asked {
+            Some(menu::Action::Fly) => {
+                let flight = menu.flight.clone();
+                if let Err(error) = flight.save() {
+                    self.flight = flight;
+                    return self.open_menu(Some(error));
+                }
+                self.begin(flight)
+            }
+            Some(menu::Action::Quit) => {
+                event_loop.exit();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Low beside the parked aircraft and drifting around its nose, which
+    /// leaves the left of the picture to the menu: the eye, and the way it looks.
+    fn beside(&self) -> (Vec3, Vec3) {
+        let around = 0.75 + 0.18 * (self.options.time * 0.07).sin();
+        let eye = Vec3::new(-around.sin() * 13.0, -0.4, -around.cos() * 13.0);
+        let ahead = (Vec3::new(0.23, 0.3, 0.5) - eye).normalize();
+        let right = ahead.cross(Vec3::Y).normalize();
+        let turned = self.sim.state.orientation;
+        (turned * eye, turned * (ahead * 13.0 - right * 2.6).normalize())
     }
 
     /// Rebuilds the world and cockpit meshes for this frame. The world is
@@ -894,7 +1141,7 @@ impl App {
             self.sim.controls = ControlInput { magnetos: MagnetoSwitch::Off, ..ControlInput::default() };
         } else {
             let weather = self.sim.weather;
-            self.sim = if cold_start() { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
+            self.sim = parked(self.flight.running);
             self.sim.weather = weather;
         }
         self.yoke = Grab2Axis::new(YOKE_RADIUS);
@@ -922,11 +1169,19 @@ impl App {
         self.last = now;
         let elapsed = (now - self.started).as_secs_f32();
 
-        self.update_controls(dt);
-        // Photo mode holds the moment unless it is told to run; the others
-        // online fly on whatever one pilot looks at.
-        if self.loading.is_none() && (self.link.is_some() || self.photo.as_ref().map_or(true, |photo| photo.running)) {
-            self.advance(dt)?;
+        if matches!(self.stage, Stage::Fly) {
+            self.update_controls(dt);
+            // Photo mode holds the moment unless it is told to run; the others
+            // online fly on whatever one pilot looks at.
+            if self.link.is_some() || self.photo.as_ref().map_or(true, |photo| photo.running) {
+                if let Err(error) = self.advance(dt) {
+                    // A headset has no menu to say it in.
+                    if self.xr {
+                        return Err(error);
+                    }
+                    self.open_menu(Some(error))?;
+                }
+            }
         }
         self.recorder.record(
             dt,
@@ -1070,36 +1325,18 @@ impl App {
         .collect()
     }
 
-    /// Builds more of the world, for up to LOAD_BUDGET, and says how far it
-    /// is in the title.
-    fn load_step(&mut self) -> Result<(), String> {
-        let (Some(loader), Some(opened)) = (self.loading.as_mut(), self.window.as_mut()) else {
-            return Ok(());
-        };
-        let start = Instant::now();
-        while start.elapsed() < LOAD_BUDGET {
-            if let Some(world) = loader.step(&mut opened.renderer)? {
-                opened.world = world;
-                opened.window.set_title(TITLE);
-                self.loading = None;
-                self.join_online()?;
-                // --photo <metres>: photo mode from the start, that high over
-                // the aircraft, looking as --look turns it.
-                if let Some(up) = std::env::args().skip_while(|a| a != "--photo").nth(1) {
-                    let up: f32 = up.parse().map_err(|_| "--photo takes a height in metres")?;
-                    self.photo = Some(photo::Photo::at(self.sim.state.position + Vec3::Y * up));
-                }
-                return Ok(());
-            }
-        }
-        opened.window.set_title(&format!("{TITLE} · loading {}", loader.status()));
-        Ok(())
-    }
-
     fn draw_desktop(&mut self) -> Result<(), String> {
+        let before = self.last;
         self.update()?;
+        let dt = (self.last - before).as_secs_f32();
+        let flying = matches!(self.stage, Stage::Fly);
         let lights = self.cabin_lights();
-        let (seated, offset) = (self.in_cockpit(), self.view_offset());
+        let (seated, offset, beside) = (self.in_cockpit(), self.view_offset(), self.beside());
+        let (physical, factor) = {
+            let window = &self.window.as_ref().ok_or("No window to draw in")?.window;
+            (window.inner_size(), window.scale_factor())
+        };
+        let page = self.lay_out([f64::from(physical.width) / factor, f64::from(physical.height) / factor]);
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
         let Display::Desktop { surface, config } = &mut opened.display else {
             return Ok(());
@@ -1120,8 +1357,11 @@ impl App {
         };
 
         let aspect = config.width as f32 / config.height as f32;
-        let fov_y = 2.0 * ((FOV_X * 0.5).tan() / aspect).atan();
-        let (eye, forward, up) = if seated {
+        let fov_x = if flying { FOV_X } else { MENU_FOV_X };
+        let fov_y = 2.0 * ((fov_x * 0.5).tan() / aspect).atan();
+        let (eye, forward, up) = if !flying {
+            (beside.0, beside.1, Vec3::Y)
+        } else if seated {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
             let cam_rotation = self.sim.state.orientation * head_rotation;
@@ -1158,7 +1398,7 @@ impl App {
                 options: self.options,
                 dynamic: &self.dynamic_verts,
                 // The HUD, over the whole screen.
-                overlay: opened.hud.is_some().then_some(Overlay {
+                overlay: (opened.hud.is_some() && flying).then_some(Overlay {
                     world_space: false,
                     radar: &[],
                     panel: [[-1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]],
@@ -1166,6 +1406,13 @@ impl App {
                 ..Default::default()
             },
         )?;
+        if let Some(page) = page {
+            let interface = opened.interface.as_mut().ok_or("A screen has an interface")?;
+            let (device, queue) = (opened.renderer.device(), opened.renderer.queue());
+            interface.show(device, queue, page.document.clone(), factor as f32);
+            interface.paint(device, queue, &view, [config.width, config.height], dt);
+            self.page = page;
+        }
         opened.renderer.queue().present(output);
         if opened.renderer.timing.is_some() {
             self.meter.frame(cpu, stats, &opened.renderer, false);
@@ -1177,30 +1424,54 @@ impl App {
     fn handle(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) -> Result<(), String> {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                let opened = self.window.as_mut().ok_or("No window to resize")?;
-                let Display::Desktop { surface, config } = &mut opened.display else {
-                    return Ok(());
-                };
-                let size = size.to_logical::<u32>(opened.window.scale_factor());
-                config.width = size.width.max(1);
-                config.height = size.height.max(1);
-                surface.configure(opened.renderer.device(), config);
-                let scale = render_scale(opened.window.scale_factor(), config.width, config.height);
-                opened.renderer.set_render_scale(scale)?;
-                opened.renderer.resize(config.width, config.height)?;
+            WindowEvent::Resized(_) => {
+                self.fit()?;
                 self.refresh_hud();
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let keys = modifiers.state();
+                (self.shift, self.shortcut) = (keys.shift_key(), keys.control_key() || keys.super_key());
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let factor = self.window.as_ref().ok_or("No window to point in")?.window.scale_factor();
+                self.pointer = [position.x / factor, position.y / factor];
+                let pointed = self.pointed();
+                if let (Stage::Menu(menu), Some(opened)) = (&mut self.stage, &self.window) {
+                    menu.hovered = pointed;
+                    opened.window.set_cursor(match pointed {
+                        Some(menu::Action::Edit(_)) => CursorIcon::Text,
+                        Some(_) => CursorIcon::Pointer,
+                        None => CursorIcon::Default,
+                    });
+                }
+            }
             WindowEvent::RedrawRequested if !self.xr && !self.bench && self.shot.is_none() => {
-                self.load_step()?;
-                self.draw_desktop()?
+                self.draw_desktop()?;
+                self.step(event_loop)?;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } if !self.captured => self.capture(true)?,
+            } if !self.captured => {
+                let pointed = self.pointed();
+                match &mut self.stage {
+                    Stage::Menu(menu) => {
+                        let asked = pointed.and_then(|action| menu.act(action));
+                        self.answer(event_loop, asked)?;
+                    }
+                    Stage::Fly => self.capture(true)?,
+                    _ => {}
+                }
+            }
             WindowEvent::Focused(false) if self.captured => self.capture(false)?,
+            WindowEvent::KeyboardInput { event, .. } if !matches!(self.stage, Stage::Fly) => {
+                let (shift, shortcut) = (self.shift, self.shortcut);
+                if let (Stage::Menu(menu), ElementState::Pressed, false) = (&mut self.stage, event.state, shortcut) {
+                    let asked = menu.press(&event.logical_key, event.text.as_deref(), shift);
+                    self.answer(event_loop, asked)?;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return Ok(());
@@ -1342,11 +1613,16 @@ impl ApplicationHandler for App {
         let opened = self.open(event_loop).and_then(|opened| {
             opened.window.request_redraw();
             self.window = Some(opened);
-            // A headset's world is built by now; a desktop's joins once it is.
-            if self.loading.is_none() {
-                self.join_online()?;
+            // A headset's world is built by now; a screen's is once it is
+            // known which.
+            if self.xr || self.bench || self.shot.is_some() {
+                self.stage = Stage::Fly;
+                return if self.flight.together { self.join_online() } else { Ok(()) };
             }
-            Ok(())
+            if self.ask {
+                return self.open_menu(None);
+            }
+            self.begin(self.flight.clone())
         });
         if self.xr {
             // The compositor paces the frames, from `about_to_wait`.
@@ -1402,12 +1678,16 @@ fn assets_root() -> Result<PathBuf, String> {
 
 fn main() -> Result<(), String> {
     std::env::set_current_dir(assets_root()?).map_err(|e| e.to_string())?;
-    if let Some(place) = place() {
-        let dir = Path::new("assets/terrain").join(&place);
-        flight_cockpit::imagery::download(&dir)?;
+    let ask = std::env::args().len() == 1;
+    let flight = if ask { Flight::load(&launch::places()?)? } else { Flight::from_args()? };
+    // These open straight into their world.
+    let at_once = !ask && (flight.headset || has_argument("--bench-xr") || has_argument("--shot"));
+    if let Some(place) = flight.place.as_deref().filter(|_| at_once) {
+        let dir = place_dir(place);
+        flight_cockpit::imagery::download(&dir, |done, all| eprintln!("Downloading aerial imagery from basemap.at: {done}/{all}"))?;
         flight_core::terrain::open_place(&dir)?;
     }
-    let mut app = App::new();
+    let mut app = App::new(flight, ask);
     EventLoop::new()
         .map_err(|e| e.to_string())?
         .run_app(&mut app)
@@ -1415,10 +1695,14 @@ fn main() -> Result<(), String> {
     app.error.map_or(Ok(()), Err)
 }
 
-/// Cold and dark unless asked otherwise (--running): the engine is started
-/// from the cockpit. Shots and the bench want it turning, as they always had.
-fn cold_start() -> bool {
-    !std::env::args().any(|a| a == "--running" || a == "--shot" || a.starts_with("--bench"))
+/// A place's folder.
+fn place_dir(place: &str) -> PathBuf {
+    Path::new("assets/terrain").join(place)
+}
+
+/// Alone at the runway's start, the engine idling or all of it off.
+fn parked(running: bool) -> FlightSim {
+    if running { FlightSim::new_on_runway() } else { FlightSim::new_cold_and_dark() }
 }
 
 /// How much larger than the window the scene is drawn. On a low-DPI screen

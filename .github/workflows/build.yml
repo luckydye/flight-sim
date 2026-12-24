@@ -32,7 +32,7 @@ jobs:
       run:
         shell: bash
     steps:
-      # Side by side, as Cargo.toml's `../cheet` paths expect them.
+      # Side by side, as Cargo.toml's `../` paths expect them.
       - uses: actions/checkout@v7
         with:
           path: flight-sim
@@ -42,6 +42,11 @@ jobs:
           ssh-key: ${{ secrets.CHEET_DEPLOY_KEY }}
           path: cheet
           sparse-checkout: packages
+      - uses: actions/checkout@v7
+        with:
+          repository: luckydye/layout
+          path: gpu-layout-engine
+          sparse-checkout: crates
       # The Rust that mise.toml names.
       - uses: jdx/mise-action@v5
         with:
