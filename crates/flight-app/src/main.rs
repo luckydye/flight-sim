@@ -58,8 +58,8 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 /// shine, against the sunlight's hundred thousand lux.
 const NAV_LIGHT_INTENSITY: f32 = 7.0e-4;
 
-/// Vertical field of view across the window's height.
-const FOV_Y: f32 = 60.0 * std::f32::consts::PI / 180.0;
+/// Horizontal field of view across the window's width.
+const FOV_X: f32 = 100.0 * std::f32::consts::PI / 180.0;
 /// The longest frame the simulation catches up on at once.
 const MAX_FRAME_DT: f32 = 0.05;
 /// Radians the head turns per mouse count.
@@ -1077,6 +1077,7 @@ impl App {
         };
 
         let aspect = config.width as f32 / config.height as f32;
+        let fov_y = 2.0 * ((FOV_X * 0.5).tan() / aspect).atan();
         let (eye, forward, up) = if seated {
             let head_rotation =
                 Quat::from_rotation_y(self.head_yaw) * Quat::from_rotation_x(self.head_pitch);
@@ -1092,14 +1093,14 @@ impl App {
             (offset, head_rotation * Vec3::NEG_Z, Vec3::Y)
         };
         let camera = Camera {
-            view_projection: (Mat4::perspective_rh(FOV_Y, aspect, 0.12, WORLD_FAR)
+            view_projection: (Mat4::perspective_rh(fov_y, aspect, 0.12, WORLD_FAR)
                 * Mat4::look_to_rh(eye, forward, up))
             .to_cols_array(),
             eye: eye.to_array(),
             model: Mat4::IDENTITY.to_cols_array(),
             to_world: Mat4::IDENTITY.to_cols_array(),
             forward: forward.to_array(),
-            fov_y: FOV_Y,
+            fov_y,
         };
 
         opened.renderer.set_local_lights(&lights)?;
