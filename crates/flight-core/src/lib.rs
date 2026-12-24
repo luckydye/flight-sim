@@ -464,18 +464,23 @@ mod tests {
         assert!(lift_coefficient(5f32.to_radians(), 3) > lift_coefficient(5f32.to_radians(), 0));
     }
 
-    /// Its nose wheel stands right on an edge between the ground's cells.
+    /// Braked, cold and idling: on the runway, its nose wheel right on an edge
+    /// between the ground's cells, and on a hillside a tenth steep.
     #[test]
     fn a_parked_aircraft_stands_still() {
-        let mut sim = FlightSim::new_cold_and_dark();
-        sim.controls.brakes = 1.0;
-        sim.step(5.0);
-        let settled = sim.state.position;
-        for _ in 0..1800 {
-            sim.step(FIXED_DT);
-            assert!(sim.state.angular_velocity.length() < 0.01, "it rocks: {:?}", sim.state);
+        for (x, z) in [(0.0, 0.0), (-1019.0, -671.0)] {
+            for mut sim in [FlightSim::new_cold_and_dark(), FlightSim::new_on_runway()] {
+                sim.controls.brakes = 1.0;
+                sim.state.position = Vec3::new(x, terrain::ground_height(x, z) + 1.5, z);
+                sim.step(8.0);
+                let settled = sim.state.position;
+                for _ in 0..1800 {
+                    sim.step(FIXED_DT);
+                    assert!(sim.state.angular_velocity.length() < 0.01, "it rocks: {:?}", sim.state);
+                }
+                assert!(sim.state.position.distance(settled) < 0.01, "it rolled from {settled} to {}", sim.state.position);
+            }
         }
-        assert!(sim.state.position.distance(settled) < 0.2, "it rolled away: {}", sim.state.position);
     }
 
     #[test]

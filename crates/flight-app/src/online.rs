@@ -201,7 +201,7 @@ mod tests {
         }
         for pilot in &pilots[..7] {
             let parked = position(&pilot.sim, pilot.sim.aircraft);
-            assert!(parked.distance(Vec3::new(32.0, parked.y, -16.0 * pilot.sim.aircraft as f32)) < 0.3, "still parked: {parked}");
+            assert!(parked.distance(Vec3::new(32.0, parked.y, -16.0 * pilot.sim.aircraft as f32)) < 0.05, "still parked: {parked}");
         }
 
         // Back on the stand by reset, then again for the next pilot by leaving.
