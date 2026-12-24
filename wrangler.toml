@@ -1,0 +1,31 @@
+# Flying together on Cloudflare: cheet's worker, hosting the flight levels. Each
+# room is a Durable Object running the same `cheet_core::room` flight-server
+# does. Needs cheet checked out beside this repository, as cargo does.
+#
+# Clients compare the level's hash, so deploy again whenever the level or
+# cheet's protocol changes. Without an R2 bucket bound as REPLAYS, as in cheet's
+# own wrangler.toml, rounds are not recorded.
+name = "flight-sim"
+main = "../cheet/game/worker/index.js"
+compatibility_date = "2026-09-07"
+workers_dev = true
+
+[build]
+command = "bash tools/build-worker.sh"
+
+# The levels, which rooms read through this binding.
+[assets]
+directory = "worker"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+# SQLite-backed classes are the only kind the Workers Free plan supports.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+[observability.logs]
+enabled = true

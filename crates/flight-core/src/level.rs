@@ -149,8 +149,20 @@ pub fn solo() -> Level {
 /// The level a server hosts, on the ground this program has open: a stand for
 /// as many aircraft as a room holds players.
 pub fn online() -> Level {
-    let stands: Vec<[f32; 2]> = (0..cheet_core::room::MAX_PLAYERS).map(|i| [STAND_X, -(i as f32) * STAND_SPACING]).collect();
+    let stands: Vec<[f32; 2]> = (0..cheet_core::room::MAX_PLAYERS).map(|i| [STAND_X, 0.0 - i as f32 * STAND_SPACING]).collect();
     build(terrain::place(), &stands)
+}
+
+/// The level's document, as the Cloudflare worker serves it to its rooms. The
+/// worker reads and writes it in JavaScript, which has one zero: a negative
+/// one would change the hash that clients compare.
+pub fn export(level: &Level) -> Result<String, String> {
+    level.validate()?;
+    let document = serde_json::to_string(level).map_err(|e| e.to_string())?;
+    if let Some(at) = document.find("-0.0,").or_else(|| document.find("-0.0]")).or_else(|| document.find("-0.0}")) {
+        return Err(format!("The level holds a negative zero: {}", &document[at.saturating_sub(80)..at + 4]));
+    }
+    Ok(document)
 }
 
 fn build(id: &str, stands: &[[f32; 2]]) -> Level {

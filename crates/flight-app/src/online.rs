@@ -26,11 +26,13 @@ pub struct Link {
 }
 
 impl Link {
-    /// Joins `room` on the server at `address` (host:port), on the ground this
-    /// program has open, and takes a seat there.
+    /// Joins `room` on the server at `address`, on the ground this program has
+    /// open, and takes a seat there. The address is `host:port` for a plain
+    /// connection, or `wss://host` for an encrypted one.
     pub fn join(address: &str, room: &str, name: &str) -> Result<(Self, FlightSim), String> {
         let level = Arc::new(level::online());
-        let url = format!("ws://{address}/ws?room={room}&level={}", level.id);
+        let server = if address.contains("://") { address.to_owned() } else { format!("ws://{address}") };
+        let url = format!("{server}/ws?room={room}&level={}", level.id);
         let (mut socket, _) = tungstenite::connect(&url).map_err(|e| format!("{url}: {e}"))?;
         stream(&mut socket)?.set_nodelay(true).map_err(|e| e.to_string())?;
         stream(&mut socket)?.set_read_timeout(Some(SILENCE)).map_err(|e| e.to_string())?;
@@ -92,7 +94,8 @@ impl Link {
 fn stream(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Result<&mut TcpStream, String> {
     match socket.get_mut() {
         MaybeTlsStream::Plain(stream) => Ok(stream),
-        _ => Err("ws:// connections are plain".into()),
+        MaybeTlsStream::NativeTls(stream) => Ok(stream.get_mut()),
+        _ => Err("the connection is neither plain nor the system's TLS".into()),
     }
 }
 

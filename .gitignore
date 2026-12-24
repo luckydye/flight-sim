@@ -1,6 +1,9 @@
 target
 telemetry-*.csv
 recordings/
+# Built by tools/build-worker.sh.
+worker/
+.wrangler/
 *.ppm
 .DS_Store
 

@@ -6,7 +6,8 @@
 //! view rolls and pitches with the aircraft. Click to take the mouse for head
 //! look, Escape to give it back, C to recenter it.
 //!
-//! `--join <host:port>` flies with others in a room of `flight-server`'s,
+//! `--join <host:port>` flies with others in a room of `flight-server`'s, or
+//! `--join wss://<host>` of the Cloudflare worker's (wrangler.toml),
 //! `--room <name>` in one of its others, `--name <name>` as someone.
 //!
 //! `--xr` shows the cockpit in a headset through OpenXR (SteamVR) instead.
