@@ -91,7 +91,9 @@ pub(crate) fn next_mesh_id() -> u32 {
 enum PartKind {
     CockpitShell,
     Exterior,
+    /// The propeller's blades, and the hub and spinner they turn with.
     Propeller,
+    Hub,
     YokeL,
     YokeR,
     Throttle,
@@ -169,6 +171,7 @@ impl AircraftModelSet {
             (PartKind::CockpitShell, &manifest.cockpit_shell),
             (PartKind::Exterior, &manifest.exterior),
             (PartKind::Propeller, &manifest.propeller),
+            (PartKind::Hub, &manifest.propeller),
             (PartKind::YokeL, &manifest.yoke_l),
             (PartKind::YokeR, &manifest.yoke_r),
             (PartKind::Throttle, &manifest.throttle),
@@ -205,10 +208,10 @@ impl AircraftModelSet {
             if !path.is_file() {
                 continue;
             }
-            let mesh = if kind == PartKind::Propeller {
-                rounded_propeller(dir, stem)?
-            } else {
-                assets.mesh(stem)?
+            let mesh = match kind {
+                PartKind::Propeller => propeller(dir, stem, false)?,
+                PartKind::Hub => propeller(dir, stem, true)?,
+                _ => assets.mesh(stem)?,
             };
             let uploaded = mesh
                 .upload(renderer)
@@ -297,7 +300,7 @@ impl AircraftModelSet {
                 PartKind::CockpitShell | PartKind::Exterior | PartKind::NavLightL | PartKind::NavLightR | PartKind::NavLightTail => {
                     Mat4::from_translation(part.pivot)
                 }
-                PartKind::Propeller => {
+                PartKind::Propeller | PartKind::Hub => {
                     Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(propeller.angle))
                 }
                 PartKind::YokeL | PartKind::YokeR => {
@@ -387,7 +390,12 @@ const BODY_VOXEL: f32 = 0.1;
 /// Narrower than this, in metres, a triangle is one of the blade's edge faces.
 const PROPELLER_EDGE: f32 = 0.012;
 
-/// The propeller with its blades' edges shaded as rounded. Exported, an edge
+/// The materials of the spinner and hub stay this close to the propeller's
+/// axis, in metres, and those of its blades reach past it.
+const HUB_RADIUS: f32 = 0.14;
+
+/// The propeller's hub, which looks alike however it stands, or its blades,
+/// which blur, with their edges shaded as rounded. Exported, an edge
 /// is a flat face thinner than a pixel: when it faces the sun's reflection it
 /// lights up whole, and a glossy blade drew a dotted white line along it. A
 /// real edge is rounded, its normal sweeping from one face's to the other's,
@@ -397,9 +405,15 @@ const PROPELLER_EDGE: f32 = 0.012;
 /// antialiasing widens the highlight by that sweep. The broad faces keep
 /// their own normals. Loaded apart from the shared cache, so it is this mesh's
 /// only owner and can change before upload.
-fn rounded_propeller(dir: &Path, stem: &str) -> Result<std::rc::Rc<cheet_scene::cheetmesh::CheetMesh>, String> {
+fn propeller(dir: &Path, stem: &str, hub: bool) -> Result<std::rc::Rc<cheet_scene::cheetmesh::CheetMesh>, String> {
     let mesh = Assets::new(dir).mesh(stem)?;
     let mut mesh = std::rc::Rc::try_unwrap(mesh).map_err(|_| format!("{stem}: shared before its edges were rounded"))?;
+    let mut reach = vec![0f32; mesh.materials.len()];
+    for vertex in &mesh.vertices {
+        let reach = &mut reach[vertex.material as usize];
+        *reach = reach.max(vertex.position[0].hypot(vertex.position[1]));
+    }
+    mesh.keep(|material| (reach[material] < HUB_RADIUS) == hub);
     let key = |p: [f32; 3]| p.map(|v| (v * 10_000.0).round() as i64);
     let corners = |mesh: &cheet_scene::cheetmesh::CheetMesh, t: usize| {
         [0, 1, 2].map(|k| Vec3::from_array(mesh.vertices[mesh.indices[t * 3 + k] as usize].position))
