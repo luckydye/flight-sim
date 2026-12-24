@@ -263,10 +263,10 @@ impl App {
                 ..Sky::default()
             }),
             fog: Fog {
-                density: 0.00006,
+                density: 0.00003,
                 height_falloff: 0.0012,
                 base_height: 0.0,
-                scattering: 0.9,
+                scattering: 0.45,
                 anisotropy: 0.7,
                 // Its own colour; toward the sun it takes the sun's, which the
                 // renderer reddens through the air the light crosses.
@@ -455,7 +455,9 @@ impl App {
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            desired_maximum_frame_latency: 1,
+            // With one, the CPU and the GPU would take turns, each idle while
+            // the other works.
+            desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
         };
@@ -974,13 +976,15 @@ impl App {
     /// as by day the sun and sky light the cabin; and the panel's flood
     /// lights under the glare shield, lit while the master switch is on, as a
     /// 172S's are. They stand still on the airframe, whose indirect light
-    /// they light: its probes settle around them.
+    /// they light: its probes settle around them. By day the lamps are left
+    /// out: the sun drowns them, and their shadows would cost what no one sees.
     fn cabin_lights(&self) -> Vec<Light> {
+        let lamps = self.sim.controls.master_switch && self.world_settings.sun().y < 0.0;
         let orientation = self.sim.state.orientation;
         let flood = |at: Vec3| Light {
             position: (orientation * at).to_array(),
             color: [1.0, 0.93, 0.82],
-            intensity: if self.sim.controls.master_switch { PANEL_FLOOD_INTENSITY } else { 0.0 },
+            intensity: if lamps { PANEL_FLOOD_INTENSITY } else { 0.0 },
             radius: 1.2,
             source_radius: 0.15,
             shadow_clearance: 0.02,
@@ -1003,7 +1007,7 @@ impl App {
         .chain(self.window.iter().flat_map(|opened| opened.models.lamps()).map(|(at, color)| Light {
             position: (orientation * at).to_array(),
             color,
-            intensity: if self.sim.controls.master_switch { NAV_LIGHT_INTENSITY } else { 0.0 },
+            intensity: if lamps { NAV_LIGHT_INTENSITY } else { 0.0 },
             radius: 10.0,
             source_radius: 0.03,
             // Past the lens, which holds the lamp.
