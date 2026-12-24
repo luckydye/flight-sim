@@ -4,6 +4,7 @@ members = [
     "crates/flight-cockpit",
     "crates/flight-audio",
     "crates/flight-app",
+    "crates/flight-server",
 ]
 resolver = "2"
 
@@ -13,6 +14,7 @@ cheet-renderer = { path = "../cheet/packages/renderer" }
 cheet-core = { path = "../cheet/packages/core" }
 cheet-scene = { path = "../cheet/packages/scene" }
 cheet-xr = { path = "../cheet/packages/xr" }
+cheet-server = { path = "../cheet/packages/server" }
 cheet-hud = { path = "../cheet/packages/hud" }
 winit = "0.30"
 pollster = "0.4"

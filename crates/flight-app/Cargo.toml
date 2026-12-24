@@ -14,8 +14,14 @@ glam.workspace = true
 winit.workspace = true
 pollster.workspace = true
 cheet-hud.workspace = true
+# The WebSocket cheet-server speaks.
+tungstenite = "0.29"
+serde_json = "1"
 
 # `--xr`: the cockpit in a headset, through OpenXR (SteamVR) and Vulkan,
 # where OpenXR is: build.rs sets `cfg(xr)` on the same targets.
 [target.'cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))'.dependencies]
 cheet-xr.workspace = true
+
+[dev-dependencies]
+cheet-server.workspace = true

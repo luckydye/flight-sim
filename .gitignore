@@ -1,5 +1,6 @@
 target
 telemetry-*.csv
+recordings/
 *.ppm
 .DS_Store
 

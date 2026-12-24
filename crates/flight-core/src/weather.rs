@@ -11,7 +11,7 @@ const SHEAR_HEIGHT_M: f32 = 30.0;
 /// `wind_world` is the mean wind vector in world coordinates (m/s), `gust_mps`
 /// is the peak gust amplitude (m/s), and `turbulence` is a dimensionless
 /// intensity in roughly 0..=1.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Weather {
     pub wind_world: Vec3,
     pub gust_mps: f32,

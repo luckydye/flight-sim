@@ -6,6 +6,10 @@
 //! that, rolling farmland rises into hills, and mountains stand along the
 //! north and west horizon. A lake lies south-east of the field.
 
+use cheet_core::terrain::Terrain;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
 /// The square the terrain covers, centred on the airfield: half its side.
 pub const TERRAIN_HALF_EXTENT: f32 = 12_000.0;
 
@@ -24,45 +28,60 @@ const LAKE_DEPTH: f32 = 9.0;
 /// Where the mountains' range is centred, and its width.
 const RANGE_CENTER: (f32, f32) = (-4_500.0, -7_000.0);
 
-/// A real place's ground as a square grid of heights, row by row along +Z,
-/// each row along +X, centred on the origin.
-pub struct Heightfield {
-    pub size: usize,
-    pub step: f32,
-    pub half_extent: f32,
-    pub heights: Vec<f32>,
+/// The generated ground's grid, as the world mesh is cut.
+pub const CELL: f32 = 100.0;
+
+/// A real place's ground and its name.
+struct Place {
+    name: String,
+    ground: Arc<Terrain>,
 }
 
-static PLACE: std::sync::OnceLock<Heightfield> = std::sync::OnceLock::new();
+static PLACE: OnceLock<Place> = OnceLock::new();
 
-/// Makes `field` the ground for the rest of the run, in place of the
-/// generated one. Only the first call counts.
-pub fn use_heightfield(field: Heightfield) -> bool {
-    assert_eq!(field.heights.len(), field.size * field.size, "heightfield size");
-    PLACE.set(field).is_ok()
+/// Makes the place in `dir` (a folder of assets/terrain, made by
+/// tools/fetch_terrain.py) the ground for the rest of the run, instead of the
+/// generated one. Called once, before anything stands on the ground.
+pub fn open_place(dir: &Path) -> Result<(), String> {
+    let read = |file: &str| std::fs::read(dir.join(file)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py)", dir.join(file).display()));
+    let info: serde_json::Value = serde_json::from_slice(&read("place.json")?).map_err(|e| e.to_string())?;
+    let number = |key: &str| info[key].as_f64().ok_or(format!("place.json: no {key}"));
+    let ground = Terrain {
+        size: number("size")? as usize,
+        step: number("step")? as f32,
+        half_extent: number("half_extent")? as f32,
+        heights: read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+    };
+    ground.validate()?;
+    let name = dir.file_name().and_then(|name| name.to_str()).ok_or("the place's folder has no name")?.to_owned();
+    PLACE.set(Place { name, ground: Arc::new(ground) }).map_err(|_| "a place is already open".to_string())
 }
 
-impl Heightfield {
-    fn height(&self, x: f32, z: f32) -> f32 {
-        let last = (self.size - 1) as f32;
-        let gx = ((x + self.half_extent) / self.step).clamp(0.0, last - 0.001);
-        let gz = ((z + self.half_extent) / self.step).clamp(0.0, last - 0.001);
-        let (ix, iz) = (gx as usize, gz as usize);
-        let (fx, fz) = (gx - ix as f32, gz - iz as f32);
-        let at = |c: usize, r: usize| self.heights[r * self.size + c];
-        // The mesh's triangles: a (x0,z0), b (x0,z1), c (x1,z1) and a, c, d.
-        if fz >= fx {
-            at(ix, iz) + (at(ix + 1, iz + 1) - at(ix, iz + 1)) * fx + (at(ix, iz + 1) - at(ix, iz)) * fz
-        } else {
-            at(ix, iz) + (at(ix + 1, iz) - at(ix, iz)) * fx + (at(ix + 1, iz + 1) - at(ix + 1, iz)) * fz
-        }
+/// The name of the open place, or the generated world's.
+pub fn place() -> &'static str {
+    PLACE.get().map_or(crate::level::GENERATED, |place| &place.name)
+}
+
+/// The ground as the engine takes it.
+pub fn ground() -> Arc<Terrain> {
+    static GENERATED: OnceLock<Arc<Terrain>> = OnceLock::new();
+    if let Some(place) = PLACE.get() {
+        return place.ground.clone();
     }
+    GENERATED
+        .get_or_init(|| {
+            let size = (2.0 * TERRAIN_HALF_EXTENT / CELL) as usize + 1;
+            let at = |i: usize| i as f32 * CELL - TERRAIN_HALF_EXTENT;
+            let heights = (0..size * size).map(|i| ground_height(at(i % size), at(i / size))).collect();
+            Arc::new(Terrain { size, step: CELL, half_extent: TERRAIN_HALF_EXTENT, heights })
+        })
+        .clone()
 }
 
 /// The ground's height at (`x`, `z`).
 pub fn ground_height(x: f32, z: f32) -> f32 {
     if let Some(place) = PLACE.get() {
-        return place.height(x, z);
+        return place.ground.height(x, z);
     }
     let flat = field_distance(x, z);
     // Near the field the land is flat; the relief comes in over FIELD_BLEND.

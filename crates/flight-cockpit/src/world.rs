@@ -204,7 +204,8 @@ enum Stage {
 
 impl WorldLoader {
     /// The world at place (a folder of assets/terrain, made by
-    /// tools/fetch_terrain.py), or the generated one without.
+    /// tools/fetch_terrain.py), or the generated one without. Its ground is
+    /// already open: see `flight_core::terrain::open_place`.
     pub fn new(place: Option<&str>) -> Self {
         Self {
             place: place.map(str::to_owned),
@@ -256,14 +257,6 @@ impl WorldLoader {
         match self.stage {
             Stage::Start => {
                 let info: serde_json::Value = serde_json::from_slice(&self.read("place.json")?).map_err(|e| e.to_string())?;
-                let size = number(&info, "size")? as usize;
-                let heights = self.read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                flight_core::terrain::use_heightfield(flight_core::terrain::Heightfield {
-                    size,
-                    step: number(&info, "step")? as f32,
-                    half_extent: number(&info, "half_extent")? as f32,
-                    heights,
-                });
                 let levels = info["tiles"]["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
                 self.levels = vec![Vec::new(); levels];
                 self.info = info;

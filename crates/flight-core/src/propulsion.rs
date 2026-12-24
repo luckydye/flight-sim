@@ -46,10 +46,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new() -> Self {
-        Self { rpm: IDLE_RPM }
-    }
-
     /// Advance the engine, returning true while it is firing and self-sustaining.
     #[allow(clippy::too_many_arguments)]
     pub fn update(

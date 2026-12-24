@@ -154,7 +154,7 @@ impl App {
             self.refresh_hud();
         }
 
-        self.update();
+        self.update()?;
         // The switches the cockpit model has no moving parts for, and the
         // rings round what the hands can take, turned with the aircraft.
         if self.in_cockpit() {
@@ -255,7 +255,7 @@ impl App {
             let mut samples = bench::Samples::default();
             for frame in 0..bench::WARMUP + bench::FRAMES {
                 let start = Instant::now();
-                self.update();
+                self.update()?;
                 let lights = self.cabin_lights();
                 let aircraft = Mat4::from_quat(self.sim.state.orientation);
                 let opened = self.window.as_mut().ok_or("No bench renderer")?;
@@ -320,7 +320,6 @@ impl App {
         path: &str,
     ) -> Result<(), String> {
         self.shot = None;
-        self.walker = None;
         self.photo = None;
         for (name, deflected) in [("rest", false), ("deflected", true)] {
             if deflected {
@@ -333,33 +332,28 @@ impl App {
                     self.yoke_pitch = 1.0;
                     self.rudder = 1.0;
                 }
-                self.update();
+                self.update()?;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             let aircraft = Mat4::from_quat(self.sim.state.orientation);
-            // On foot: out of the door as the engine steps a driver out, two
-            // seconds' walk away to the left, and back at the aircraft.
+            // On foot: out of the door as anyone gets out, two seconds' walk
+            // away to the left, and back in to go on.
             let mut walked = None;
             if !deflected {
-                let airframe = crate::walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
                 let away = self.heading_yaw() + std::f32::consts::FRAC_PI_2;
-                match crate::walker::Walker::step_out(&airframe, away) {
-                    Some(mut walker) => {
-                        let out = walker.eye() - airframe.position;
-                        let stride = crate::walker::Stride { forward: 1.0, yaw: away, ..Default::default() };
-                        for _ in 0..120 {
-                            walker.step(1.0 / 60.0, stride, &airframe);
-                        }
-                        let eye = walker.eye() - airframe.position;
-                        eprintln!(
-                            "On foot: out at {out:.2}, walked to {eye:.2}, {} grounded, at the door {}",
-                            if walker.player.grounded { "" } else { "not" },
-                            walker.at_door(&airframe),
-                        );
-                        walked = Some(self.sim.state.orientation.inverse() * eye);
-                    }
-                    None => eprintln!("On foot: both doors blocked"),
+                let step = |sim: &mut flight_core::FlightSim, stride| {
+                    let input = sim.input(stride);
+                    sim.tick(input);
+                };
+                step(&mut self.sim, flight_core::Stride { board: true, yaw: away, ..Default::default() });
+                for _ in 0..120 {
+                    step(&mut self.sim, flight_core::Stride { forward: 1.0, yaw: away, ..Default::default() });
                 }
+                self.sim.observe(1.0);
+                let eye = self.sim.eye.ok_or("The door is blocked")? - self.sim.state.position;
+                eprintln!("On foot: walked to {eye:.2}");
+                walked = Some(self.sim.state.orientation.inverse() * eye);
+                self.reset();
             }
             // The whole aircraft from behind and left, and the tail from
             // behind it, in the aircraft's frame.

@@ -1,44 +1,32 @@
-//! Fixed-timestep 6DoF flight dynamics and aircraft systems in SI units.
+//! The Cessna 172 and the levels it flies in, in SI units.
+//!
+//! The aircraft is a vehicle of the engine's: cheet-core moves its body, its
+//! wheels and whatever it strikes, on the server and in every client's
+//! prediction. [`Cessna`] is what the air and the engine do to it.
 //!
 //! Coordinate system is right-handed, Y-up: +X right, +Y up, -Z forward.
 //! Body axes are aligned with that frame, so the nose points along -Z.
 //! All internal quantities use metres, seconds, kilograms, radians and Newtons.
 
 mod aero;
+pub mod level;
+mod model;
 mod propulsion;
 pub mod terrain;
 mod weather;
 
-use aero::{Flow, PanelControls, SurfaceElement, SurfaceKind};
+use cheet_core::flight::FlightControls;
+use cheet_core::{vehicle, Game, Input, Prop, State};
 use glam::{Quat, Vec3};
-use propulsion::Engine;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
+pub use model::{Airframe, Cessna};
 pub use propulsion::IDLE_RPM;
 pub use weather::Weather;
 
-/// Physics is integrated at a fixed 120 Hz.
-pub const FIXED_DT: f32 = 1.0 / 120.0;
-
-const GRAVITY: f32 = aero::GRAVITY;
-const MASS: f32 = 1050.0;
-
-/// Fixed rigging trim on the ailerons and rudder tabs.
-const AILERON_RIGGING: f32 = 0.0018;
-const RUDDER_RIGGING: f32 = -0.11;
-
-const INERTIA: Vec3 = Vec3::new(1800.0, 2500.0, 3200.0);
-const GEAR_STIFFNESS: f32 = 40_000.0;
-const GEAR_DAMPING: f32 = 6_000.0;
-const GEAR_MAX_FORCE: f32 = 50_000.0;
-const ROLLING_MU: f32 = 0.02;
-const BRAKE_MU: f32 = 0.65;
-const TIRE_LATERAL_MU: f32 = 0.8;
-
-const AIRFRAME_STIFFNESS: f32 = 80_000.0;
-const AIRFRAME_DAMPING: f32 = 6_000.0;
-const AIRFRAME_MAX_FORCE: f32 = 100_000.0;
-const AIRFRAME_MU: f32 = 0.55;
-const AIRFRAME_FRICTION_STIFFNESS: f32 = 20_000.0;
+/// The engine's fixed tick, 60 Hz, which the server and every client step at.
+pub const FIXED_DT: f32 = cheet_core::DT;
 
 const INITIAL_FUEL_KG: f32 = 110.0;
 const FLAP_SPEED_DEG_PER_S: f32 = 8.0;
@@ -59,6 +47,13 @@ pub enum MagnetoSwitch {
     Start,
 }
 
+impl MagnetoSwitch {
+    /// The switch at one of the engine's numbered key positions.
+    pub fn at(position: u8) -> Self {
+        [Self::Off, Self::Right, Self::Left, Self::Both, Self::Start][position as usize]
+    }
+}
+
 /// Pilot inputs. Pitch/roll/yaw/trim are -1..=1, throttle/mixture/brakes 0..=1,
 /// flaps 0..=3 for 0/10/20/30 degrees.
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,6 +71,41 @@ pub struct ControlInput {
     pub magnetos: MagnetoSwitch,
 }
 
+impl ControlInput {
+    /// As the engine carries them.
+    pub fn flight(&self) -> FlightControls {
+        FlightControls {
+            pitch: self.pitch,
+            roll: self.roll,
+            yaw: self.yaw,
+            trim: self.trim,
+            throttle: self.throttle,
+            mixture: self.mixture,
+            flaps: self.flaps.min(3),
+            magnetos: if self.ignition { self.magnetos as u8 } else { MagnetoSwitch::Off as u8 },
+            master: self.master_switch,
+            reset: false,
+        }
+    }
+
+    pub fn from_flight(flight: &FlightControls, brakes: f32) -> Self {
+        let magnetos = MagnetoSwitch::at(flight.magnetos);
+        Self {
+            pitch: flight.pitch,
+            roll: flight.roll,
+            yaw: flight.yaw,
+            throttle: flight.throttle,
+            mixture: flight.mixture,
+            flaps: flight.flaps,
+            trim: flight.trim,
+            brakes,
+            ignition: magnetos != MagnetoSwitch::Off,
+            master_switch: flight.master,
+            magnetos,
+        }
+    }
+}
+
 /// Instrument readouts derived from the current state.
 #[derive(Clone, Copy, Debug)]
 pub struct Instruments {
@@ -90,7 +120,7 @@ pub struct Instruments {
 }
 
 /// Rigid-body state of the aircraft.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AircraftState {
     pub position: Vec3,
     pub velocity: Vec3,
@@ -105,95 +135,105 @@ pub struct AircraftState {
     pub flap_motor_active: bool,
 }
 
-struct Gear {
-    offset: Vec3,
-    steerable: bool,
-    braked: bool,
+/// The brakes' share of full pressure: just short of locking the wheels.
+const BRAKE_PRESSURE: f32 = 0.9 * vehicle::LOCK;
+/// An airframe corner this near the ground touches it.
+const TOUCHING: f32 = 0.05;
+
+/// Where the pilot looks and walks, for a tick on foot. Yaw turns about +Y
+/// from -Z, as the app keeps it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stride {
+    pub forward: f32,
+    pub strafe: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub jump: bool,
+    pub walk: bool,
+    pub crouch: bool,
+    /// Get out of the seat, or into the aircraft in reach.
+    pub board: bool,
+    /// Put the aircraft back on its stand.
+    pub reset: bool,
 }
 
-const GEAR: [Gear; 3] = [
-    Gear { offset: Vec3::new(0.0, -1.35, -1.55), steerable: true, braked: false },
-    Gear { offset: Vec3::new(-1.05, -1.35, 0.55), steerable: false, braked: true },
-    Gear { offset: Vec3::new(1.05, -1.35, 0.55), steerable: false, braked: true },
-];
+/// An aircraft as it is drawn: its own, or one of the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    pub state: AircraftState,
+    pub controls: ControlInput,
+    pub instruments: Instruments,
+}
 
-/// Structural contact points in the body frame, metres from the CG. These keep
-/// wingtips, the tail, the nose and the cabin from clipping through the ground
-/// during a scrape, a tail strike or a nose-over.
-const AIRFRAME_CONTACTS: [Vec3; 6] = [
-    Vec3::new(0.0, -0.15, -2.0), // nose / propeller hub
-    Vec3::new(-5.5, 0.55, 0.15), // left wingtip
-    Vec3::new(5.5, 0.55, 0.15),  // right wingtip
-    Vec3::new(0.0, -0.25, 4.9),  // tail skid / aft fuselage
-    Vec3::new(0.0, 1.55, 4.6),   // vertical tail top
-    Vec3::new(0.0, 0.65, -0.2),  // cabin roof / top
-];
-
-/// Cessna 172 style flight model.
+/// One pilot's view of the game: the engine's simulation of every aircraft,
+/// and this pilot's own read out of it. Alone, [`FlightSim::step`] is the
+/// authority; online, the server is, and [`FlightSim::predict`] runs ahead of
+/// it until [`FlightSim::reconcile`] brings its word.
 pub struct FlightSim {
     pub state: AircraftState,
     pub controls: ControlInput,
     pub instruments: Instruments,
     pub weather: Weather,
-    pub sim_time_s: f32,
-    engine: Engine,
-    panels: [SurfaceElement; 6],
+    pub game: Game,
+    /// This pilot's player.
+    pub id: u32,
+    pub seq: u32,
+    /// The aircraft this pilot sits in, or last sat in.
+    pub aircraft: usize,
+    /// The pilot's eye on foot; `None` in the seat.
+    pub eye: Option<Vec3>,
+    /// What [`FlightSim::observe`] last read, so a state or weather set from
+    /// outside is told apart and flown on from.
+    observed: AircraftState,
+    flown: Weather,
+    /// Every aircraft's pose and the walking pilot's eye a tick ago, which
+    /// frames between ticks are drawn from.
+    before: Vec<(Vec3, Quat)>,
+    eye_before: Option<Vec3>,
 }
 
 impl FlightSim {
-    /// Place the aircraft on the runway at rest, engine idling, facing -Z.
-    pub fn new_on_runway() -> Self {
-        let mut sim = Self {
-            state: AircraftState {
-                position: Vec3::new(0.0, 1.35, 0.0),
-                velocity: Vec3::ZERO,
-                orientation: Quat::IDENTITY,
-                angular_velocity: Vec3::ZERO,
-                rpm: IDLE_RPM,
-                on_ground: true,
-                aoa_rad: 0.0,
-                flap_deg: 0.0,
-                fuel_kg: INITIAL_FUEL_KG,
-                starter_active: false,
-                flap_motor_active: false,
-            },
-            controls: ControlInput {
-                mixture: 1.0,
-                ignition: true,
-                master_switch: true,
-                magnetos: MagnetoSwitch::Both,
-                ..ControlInput::default()
-            },
-            instruments: Instruments {
-                airspeed_kts: 0.0,
-                altitude_ft: 0.0,
-                vsi_fpm: 0.0,
-                pitch_rad: 0.0,
-                roll_rad: 0.0,
-                heading_rad: 0.0,
-                slip_ball: 0.0,
-                rpm: IDLE_RPM,
-            },
+    /// Joins `game` as player `id`.
+    pub fn joined(game: Game, id: u32) -> Self {
+        let (aircraft, _) = vehicle::seat_of(&game.state.props, id).expect("a joining pilot is seated");
+        let shown = shown(&game.state.props[aircraft], None, &Weather::calm(), game.state.tick);
+        Self {
+            state: shown.state,
+            controls: shown.controls,
+            instruments: shown.instruments,
             weather: Weather::calm(),
-            sim_time_s: 0.0,
-            engine: Engine::new(),
-            panels: aero::cessna_surfaces(),
-        };
-        sim.update_instruments();
-        sim
+            before: poses(&game.state.props),
+            game,
+            id,
+            seq: 0,
+            aircraft,
+            eye: None,
+            observed: shown.state,
+            flown: Weather::calm(),
+            eye_before: None,
+        }
     }
 
-    /// Place the aircraft on the runway with all electrical and engine systems off.
+    /// Alone at the runway's start with all electrical and engine systems off.
     pub fn new_cold_and_dark() -> Self {
-        let mut sim = Self::new_on_runway();
-        sim.controls.master_switch = false;
-        sim.controls.magnetos = MagnetoSwitch::Off;
-        sim.controls.ignition = false;
-        sim.controls.throttle = 0.0;
-        sim.controls.mixture = 0.0;
-        sim.state.rpm = 0.0;
-        sim.engine.rpm = 0.0;
-        sim.update_instruments();
+        let mut game = Game::new(Arc::new(level::solo())).expect("the solo level is valid");
+        game.join(1, "Pilot".into(), false);
+        Self::joined(game, 1)
+    }
+
+    /// Alone at the runway's start, engine idling, facing -Z.
+    pub fn new_on_runway() -> Self {
+        let mut sim = Self::new_cold_and_dark();
+        sim.controls = ControlInput {
+            mixture: 1.0,
+            ignition: true,
+            master_switch: true,
+            magnetos: MagnetoSwitch::Both,
+            ..ControlInput::default()
+        };
+        sim.state.rpm = IDLE_RPM;
+        sim.place();
+        sim.observe(1.0);
         sim
     }
 
@@ -204,292 +244,172 @@ impl FlightSim {
         self.weather = weather;
     }
 
-    /// Advance the simulation. Large `dt` values are split into fixed substeps.
+    /// Whether the pilot is out of the seat.
+    pub fn on_foot(&self) -> bool {
+        self.eye.is_some()
+    }
+
+    /// Advance the simulation by whole ticks, in the seat.
     pub fn step(&mut self, dt: f32) {
         assert!(dt.is_finite() && dt > 0.0, "dt must be positive and finite");
-        let substeps = (dt / FIXED_DT).round().max(1.0) as usize;
-        let h = dt / substeps as f32;
-        for _ in 0..substeps {
-            self.substep(h);
+        for _ in 0..(dt / FIXED_DT).round().max(1.0) as usize {
+            let input = self.input(Stride::default());
+            self.tick(input);
         }
-        self.update_instruments();
+        self.observe(1.0);
     }
 
-    fn substep(&mut self, h: f32) {
-        self.update_systems(h);
-        self.update_engine(h);
-
-        let (aero_force, aero_torque) = self.aero_forces();
-        let (ground_force, ground_torque, on_ground) = self.ground_forces();
-
-        let force_body = aero_force + ground_force;
-        let torque_body = aero_torque + ground_torque;
-
-        let acceleration = self.state.orientation * force_body / MASS + Vec3::NEG_Y * GRAVITY;
-        self.state.velocity += acceleration * h;
-        self.state.position += self.state.velocity * h;
-
-        let angular_acceleration = torque_body / INERTIA;
-        self.state.angular_velocity += angular_acceleration * h;
-        let max_rate = 6.0;
-        self.state.angular_velocity = self.state.angular_velocity.clamp(
-            Vec3::splat(-max_rate),
-            Vec3::splat(max_rate),
-        );
-        self.state.orientation = (self.state.orientation
-            * Quat::from_scaled_axis(self.state.angular_velocity * h))
-        .normalize();
-
-        self.state.on_ground = on_ground;
-        let air_vel_world =
-            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
-        let v_air_body = self.state.orientation.inverse() * air_vel_world;
-        self.state.aoa_rad = body_alpha(v_air_body);
-        self.sim_time_s += h;
-    }
-
-    fn update_systems(&mut self, h: f32) {
-        self.state.starter_active =
-            self.controls.master_switch && self.controls.magnetos == MagnetoSwitch::Start;
-
-        let target_flap_deg = self.controls.flaps.min(3) as f32 * 10.0;
-        let delta = target_flap_deg - self.state.flap_deg;
-        if self.controls.master_switch {
-            let max_step = FLAP_SPEED_DEG_PER_S * h;
-            if delta.abs() > max_step {
-                self.state.flap_deg += delta.signum() * max_step;
-            } else {
-                self.state.flap_deg = target_flap_deg;
-            }
-        }
-        self.state.flap_deg = self.state.flap_deg.clamp(0.0, 30.0);
-        self.state.flap_motor_active = self.controls.master_switch
-            && (self.state.flap_deg - target_flap_deg).abs() > FLAP_MOTOR_DEADBAND_DEG;
-    }
-
-    fn update_engine(&mut self, h: f32) {
-        let rho_ratio = aero::isa_density(self.state.position.y) / aero::RHO_SL;
-        let running = self.engine.update(
-            h,
-            self.controls.throttle,
-            self.controls.mixture,
-            self.controls.magnetos,
-            self.controls.ignition,
-            self.state.starter_active,
-            self.state.fuel_kg > 0.0,
-            rho_ratio,
-        );
-        self.state.rpm = self.engine.rpm;
-        if running {
-            let fuel_flow = BASE_FUEL_FLOW_KG_S + PER_RPM_FUEL_FLOW_KG_S * self.engine.rpm;
-            self.state.fuel_kg = (self.state.fuel_kg - fuel_flow * h).max(0.0);
-        }
-    }
-
-    fn aero_forces(&self) -> (Vec3, Vec3) {
-        let air_vel_world =
-            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
-        let v_body = self.state.orientation.inverse() * air_vel_world;
-        let rho = aero::isa_density(self.state.position.y);
-        let rho_ratio = rho / aero::RHO_SL;
-        let omega = self.state.angular_velocity;
-        let speed = v_body.length();
-        let position = self.state.position;
-        let height = (position.y - terrain::ground_height(position.x, position.z) - 1.35).max(0.0);
-        let ground = aero::ground_effect_factor(height);
-        let flow = Flow {
-            v_body,
-            omega,
-            rho,
-            ground,
-            downwash: 0.0,
-        };
-
-        let flap = aero::flap_angle(self.state.flap_deg);
-        let roll = (self.controls.roll.clamp(-1.0, 1.0) + AILERON_RIGGING).clamp(-1.0, 1.0);
-        let elevator = -(self.controls.pitch + self.controls.trim * 0.5).clamp(-1.5, 1.5);
-        let rudder = (self.controls.yaw.clamp(-1.0, 1.0) + RUDDER_RIGGING).clamp(-1.0, 1.0);
-        let mixture = self.controls.mixture;
-
-        let propulsion = self
-            .engine
-            .propulsion(v_body, omega, mixture, rho_ratio, self.controls.magnetos);
-        let mut force = propulsion.force;
-        let mut torque = propulsion.torque;
-
-        let controls_for = |panel: &SurfaceElement| match panel.kind {
-            SurfaceKind::WingInner => PanelControls { flap, control: 0.0 },
-            SurfaceKind::WingOuter => PanelControls {
-                flap,
-                control: if panel.offset.x < 0.0 { roll } else { -roll },
-            },
-            SurfaceKind::HorizontalTail => PanelControls { flap: 0.0, control: elevator },
-            SurfaceKind::VerticalTail => PanelControls { flap: 0.0, control: rudder },
-        };
-
-        let mut wing_cl_sum = 0.0_f32;
-        let mut wing_panels = 0.0_f32;
-        for panel in &self.panels {
-            if matches!(panel.kind, SurfaceKind::WingInner | SurfaceKind::WingOuter) {
-                let (panel_force, panel_moment, cl) =
-                    panel.evaluate(&flow, controls_for(panel), Vec3::ZERO);
-                force += panel_force;
-                torque += panel_moment;
-                wing_cl_sum += cl;
-                wing_panels += 1.0;
-            }
-        }
-        let wing_cl_avg = wing_cl_sum / wing_panels;
-        let downwash = (2.0 * wing_cl_avg / (std::f32::consts::PI * aero::ASPECT_RATIO))
-            .clamp(-0.25, 0.35);
-        let flow = Flow { downwash, ..flow };
-
-        for panel in &self.panels {
-            if !matches!(panel.kind, SurfaceKind::HorizontalTail | SurfaceKind::VerticalTail) {
-                continue;
-            }
-            let distance = (panel.offset.z - propulsion::PROP_Z).abs();
-            let slipstream = self
-                .engine
-                .propwash(speed, distance, mixture, rho_ratio, self.controls.magnetos);
-            let (panel_force, panel_moment, _) =
-                panel.evaluate(&flow, controls_for(panel), slipstream);
-            force += panel_force;
-            torque += panel_moment;
-        }
-
-        force += aero::fuselage(v_body, rho);
-
-        if self.weather.turbulence > 0.0 && !self.state.on_ground {
-            let t = self.sim_time_s;
-            let p = self.state.position;
-            let speed_scale = (speed / 40.0).min(1.5);
-            let scale = 220.0 * self.weather.turbulence * speed_scale;
-            torque += Vec3::new(
-                scale * 0.55 * (t * 1.3 + p.z * 0.04).sin(),
-                scale * 0.35 * (t * 0.9 + p.x * 0.05).sin(),
-                scale * (0.65 * (t * 1.6 + p.x * 0.03).sin()
-                    + 0.35 * (t * 2.8 - p.z * 0.06).sin()),
-            );
-        }
-
-        (force, torque)
-    }
-
-    fn ground_forces(&self) -> (Vec3, Vec3, bool) {
-        let orientation = self.state.orientation;
-        let omega_world = orientation * self.state.angular_velocity;
-        let forward = orientation * Vec3::NEG_Z;
-        let forward_h = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
-        let right_h = forward_h.cross(Vec3::Y);
-
-        let mut force_world = Vec3::ZERO;
-        let mut torque_world = Vec3::ZERO;
-        let mut contact = false;
-
-        for gear in &GEAR {
-            let arm = orientation * gear.offset;
-            let point = self.state.position + arm;
-            let penetration = terrain::ground_height(point.x, point.z) - point.y;
-            if penetration <= 0.0 {
-                continue;
-            }
-            contact = true;
-
-            let point_velocity = self.state.velocity + omega_world.cross(arm);
-            let normal = (GEAR_STIFFNESS * penetration - GEAR_DAMPING * point_velocity.y)
-                .clamp(0.0, GEAR_MAX_FORCE);
-
-            let horizontal = Vec3::new(point_velocity.x, 0.0, point_velocity.z);
-            let v_forward = horizontal.dot(forward_h);
-            let v_lateral = horizontal.dot(right_h);
-
-            let mut longitudinal =
-                -(v_forward * 8_000.0).clamp(-ROLLING_MU * normal, ROLLING_MU * normal);
-            if gear.braked && self.controls.brakes > 0.0 {
-                let limit = BRAKE_MU * self.controls.brakes.clamp(0.0, 1.0) * normal;
-                longitudinal += -(v_forward * 40_000.0).clamp(-limit, limit);
-            }
-
-            let steer = if gear.steerable {
-                self.controls.yaw.clamp(-1.0, 1.0) * 0.45
-            } else {
-                0.0
+    /// The next tick's input: the cockpit's controls in the seat, and
+    /// `stride` on foot.
+    pub fn input(&mut self, stride: Stride) -> Input {
+        self.seq += 1;
+        // The engine's yaw turns the other way: forward is
+        // (sin yaw, 0, -cos yaw).
+        let look = Input { seq: self.seq, yaw: -stride.yaw, pitch: stride.pitch, r#use: stride.board, ..Input::default() };
+        if vehicle::seat_of(&self.game.state.props, self.id).is_some() {
+            return Input {
+                brake: self.controls.brakes * BRAKE_PRESSURE,
+                flight: Some(FlightControls { reset: stride.reset, ..self.controls.flight() }),
+                ..look
             };
-            let slip = v_lateral - steer * v_forward;
-            let limit = TIRE_LATERAL_MU * normal;
-            let lateral = -(slip * 6_000.0).clamp(-limit, limit);
-
-            let gear_force = forward_h * longitudinal + right_h * lateral + Vec3::Y * normal;
-            force_world += gear_force;
-            torque_world += arm.cross(gear_force);
         }
-
-        for offset in AIRFRAME_CONTACTS {
-            let arm = orientation * offset;
-            let point = self.state.position + arm;
-            let penetration = terrain::ground_height(point.x, point.z) - point.y;
-            if penetration <= 0.0 {
-                continue;
-            }
-            contact = true;
-
-            let point_velocity = self.state.velocity + omega_world.cross(arm);
-            let normal = (AIRFRAME_STIFFNESS * penetration - AIRFRAME_DAMPING * point_velocity.y)
-                .clamp(0.0, AIRFRAME_MAX_FORCE);
-
-            let horizontal = Vec3::new(point_velocity.x, 0.0, point_velocity.z);
-            let speed = horizontal.length();
-            let friction = if speed > 1e-3 {
-                let limit = (speed * AIRFRAME_FRICTION_STIFFNESS).min(AIRFRAME_MU * normal);
-                -horizontal / speed * limit
-            } else {
-                Vec3::ZERO
-            };
-
-            let contact_force = Vec3::Y * normal + friction;
-            force_world += contact_force;
-            torque_world += arm.cross(contact_force);
+        Input {
+            forward: stride.forward,
+            strafe: stride.strafe,
+            jump: stride.jump,
+            walk: stride.walk,
+            crouch: stride.crouch,
+            ..look
         }
-
-        if contact && self.state.velocity.length() < 0.35 && self.controls.throttle < 0.08 {
-            // Static tire patch friction prevents slow yaw/roll creep while parked.
-            torque_world -= omega_world * 4_500.0;
-        }
-
-        (
-            orientation.inverse() * force_world,
-            orientation.inverse() * torque_world,
-            contact,
-        )
     }
 
-    fn update_instruments(&mut self) {
-        let orientation = self.state.orientation;
-        let forward = orientation * Vec3::NEG_Z;
-        let right = orientation * Vec3::X;
-        let up = orientation * Vec3::Y;
-
-        let air_vel_world =
-            self.state.velocity - self.weather.wind_at(self.state.position, self.sim_time_s);
-        let v_body = orientation.inverse() * air_vel_world;
-        let beta = if v_body.length() > 0.5 {
-            v_body.x.atan2((-v_body.z).max(0.1))
-        } else {
-            0.0
-        };
-
-        self.instruments = Instruments {
-            airspeed_kts: v_body.length() * 1.943_844_4,
-            altitude_ft: self.state.position.y * 3.280_84,
-            vsi_fpm: self.state.velocity.y * 196.850_4,
-            pitch_rad: forward.y.clamp(-1.0, 1.0).asin(),
-            roll_rad: (-right.y).atan2(up.y),
-            heading_rad: forward.x.atan2(-forward.z).rem_euclid(std::f32::consts::TAU),
-            slip_ball: (beta * 4.0).clamp(-1.0, 1.0),
-            rpm: self.state.rpm,
-        };
+    /// One tick with this simulation as the authority.
+    pub fn tick(&mut self, input: Input) {
+        if self.state != self.observed {
+            self.place();
+        }
+        if self.weather != self.flown {
+            Arc::make_mut(&mut self.game.level).flight = Some(Arc::new(Cessna { weather: self.weather }));
+            self.flown = self.weather;
+        }
+        self.remember();
+        self.game.step(&BTreeMap::from([(self.id, input)]));
     }
+
+    /// One tick ahead of the server.
+    pub fn predict(&mut self, input: Input) {
+        self.remember();
+        self.game.state.tick += 1;
+        self.game.predict(self.id, input);
+    }
+
+    /// Takes the server's word, and plays the inputs it has not seen yet
+    /// over it.
+    pub fn reconcile<'a>(&mut self, state: State, unseen: impl Iterator<Item = &'a Input>) {
+        self.game.restore(state);
+        for input in unseen {
+            self.game.state.tick += 1;
+            self.game.predict(self.id, *input);
+        }
+    }
+
+    /// The server's last word on this pilot's inputs.
+    pub fn acknowledged(state: &State, id: u32) -> u32 {
+        state.players[&id].ack
+    }
+
+    /// Keeps where everything stands before a tick moves it.
+    fn remember(&mut self) {
+        self.before = poses(&self.game.state.props);
+        self.eye_before = self.feet_eye();
+    }
+
+    fn feet_eye(&self) -> Option<Vec3> {
+        let seated = vehicle::seat_of(&self.game.state.props, self.id).is_some();
+        (!seated).then(|| Vec3::from_array(self.game.state.players[&self.id].eye()))
+    }
+
+    /// Reads this pilot's aircraft out of the game, `share` of the way from
+    /// the last tick to this one.
+    pub fn observe(&mut self, share: f32) {
+        if let Some((aircraft, _)) = vehicle::seat_of(&self.game.state.props, self.id) {
+            self.aircraft = aircraft;
+        }
+        let own = self.shown(self.aircraft, share);
+        (self.state, self.instruments, self.observed) = (own.state, own.instruments, own.state);
+        self.eye = self.feet_eye().map(|eye| self.eye_before.map_or(eye, |before| before.lerp(eye, share)));
+    }
+
+    /// Every aircraft but this pilot's own.
+    pub fn others(&self, share: f32) -> Vec<Shown> {
+        (0..self.game.state.props.len()).filter(|&index| index != self.aircraft).map(|index| self.shown(index, share)).collect()
+    }
+
+    fn shown(&self, index: usize, share: f32) -> Shown {
+        shown(&self.game.state.props[index], Some((self.before[index], share)), &self.weather, self.game.state.tick)
+    }
+
+    /// Puts the aircraft where `state` has been set to, with its controls.
+    fn place(&mut self) {
+        let state = self.state;
+        let prop = &mut self.game.state.props[self.aircraft];
+        prop.pos = state.position.to_array();
+        prop.rot = state.orientation.to_array();
+        prop.vel = state.velocity.to_array();
+        prop.spin = (state.orientation * state.angular_velocity).to_array();
+        let flight = prop.vehicle.as_mut().and_then(|v| v.flight.as_mut()).expect("an aircraft flies");
+        (flight.rpm, flight.flap_deg, flight.fuel_kg) = (state.rpm, state.flap_deg, state.fuel_kg);
+        flight.controls = self.controls.flight();
+        self.before = poses(&self.game.state.props);
+        self.observed = state;
+    }
+}
+
+fn poses(props: &[Prop]) -> Vec<(Vec3, Quat)> {
+    props.iter().map(|prop| (Vec3::from_array(prop.pos), Quat::from_array(prop.rot))).collect()
+}
+
+/// An aircraft read out of its prop, drawn a share of the way from an earlier
+/// pose where one is given.
+fn shown(prop: &Prop, from: Option<((Vec3, Quat), f32)>, weather: &Weather, tick: u32) -> Shown {
+    let vehicle = prop.vehicle.as_ref().expect("every prop is an aircraft");
+    let flight = vehicle.flight.expect("an aircraft flies");
+    let (position, orientation) = (Vec3::from_array(prop.pos), Quat::from_array(prop.rot));
+    let velocity = Vec3::from_array(prop.vel);
+    let spec = level::cessna();
+    let rolling = spec.wheels.iter().zip(&vehicle.wheels).any(|(wheel, at)| at.travel < wheel.rest);
+    let scraping = || {
+        spec.hulls().flat_map(|hull| hull.corners()).any(|corner| {
+            let corner = Vec3::from_array(vehicle::world_point(prop, corner));
+            corner.y < terrain::ground_height(corner.x, corner.z) + TOUCHING
+        })
+    };
+    let mut airframe = Airframe {
+        state: AircraftState {
+            position,
+            velocity,
+            orientation,
+            angular_velocity: orientation.inverse() * Vec3::from_array(prop.spin),
+            rpm: flight.rpm,
+            on_ground: rolling || scraping(),
+            aoa_rad: 0.0,
+            flap_deg: flight.flap_deg,
+            fuel_kg: flight.fuel_kg,
+            starter_active: false,
+            flap_motor_active: false,
+        },
+        controls: ControlInput::from_flight(&flight.controls, 0.0),
+        weather: *weather,
+        time_s: tick as f32 * FIXED_DT,
+    };
+    airframe.read_systems();
+    airframe.state.aoa_rad = body_alpha(airframe.air_velocity());
+    let instruments = airframe.instruments();
+    if let Some(((before, turned), share)) = from {
+        airframe.state.position = before.lerp(position, share);
+        airframe.state.orientation = turned.slerp(orientation, share);
+    }
+    Shown { state: airframe.state, controls: airframe.controls, instruments }
 }
 
 fn body_alpha(v_body: Vec3) -> f32 {
@@ -500,11 +420,10 @@ fn body_alpha(v_body: Vec3) -> f32 {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::propulsion::Engine;
 
     const CL0: f32 = 0.25;
     const CL_ALPHA: f32 = 5.0;
@@ -543,6 +462,20 @@ mod tests {
         assert!(cl_20 < cl_15 * 0.9, "lift should drop past stall: {cl_15} -> {cl_20}");
         assert!(cl_30 < cl_20, "lift should keep dropping past stall: {cl_20} -> {cl_30}");
         assert!(lift_coefficient(5f32.to_radians(), 3) > lift_coefficient(5f32.to_radians(), 0));
+    }
+
+    /// Its nose wheel stands right on an edge between the ground's cells.
+    #[test]
+    fn a_parked_aircraft_stands_still() {
+        let mut sim = FlightSim::new_cold_and_dark();
+        sim.controls.brakes = 1.0;
+        sim.step(5.0);
+        let settled = sim.state.position;
+        for _ in 0..1800 {
+            sim.step(FIXED_DT);
+            assert!(sim.state.angular_velocity.length() < 0.01, "it rocks: {:?}", sim.state);
+        }
+        assert!(sim.state.position.distance(settled) < 0.2, "it rolled away: {}", sim.state.position);
     }
 
     #[test]
@@ -615,30 +548,30 @@ mod tests {
 
     #[test]
     fn instrument_conversions() {
-        let mut sim = FlightSim::new_on_runway();
+        let mut sim = airborne(0.0, 0.0, 0.0);
         sim.state.position = Vec3::new(0.0, 304.8, 0.0);
         sim.state.velocity = Vec3::new(0.0, 1.0, -51.444_4);
         sim.state.orientation = Quat::IDENTITY;
-        sim.update_instruments();
+        let instruments = sim.instruments();
 
-        assert!((sim.instruments.altitude_ft - 1000.0).abs() < 0.01);
-        assert!((sim.instruments.vsi_fpm - 196.850_4).abs() < 0.1);
-        assert!((sim.instruments.airspeed_kts - 100.02).abs() < 0.2);
-        assert!(sim.instruments.pitch_rad.abs() < 1e-6);
-        assert!(sim.instruments.roll_rad.abs() < 1e-6);
-        assert!(sim.instruments.heading_rad.abs() < 1e-6);
+        assert!((instruments.altitude_ft - 1000.0).abs() < 0.01);
+        assert!((instruments.vsi_fpm - 196.850_4).abs() < 0.1);
+        assert!((instruments.airspeed_kts - 100.02).abs() < 0.2);
+        assert!(instruments.pitch_rad.abs() < 1e-6);
+        assert!(instruments.roll_rad.abs() < 1e-6);
+        assert!(instruments.heading_rad.abs() < 1e-6);
 
         sim.state.orientation = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
-        sim.update_instruments();
-        assert!((sim.instruments.heading_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        let instruments = sim.instruments();
+        assert!((instruments.heading_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
 
         sim.state.orientation = Quat::from_rotation_x(0.2);
-        sim.update_instruments();
-        assert!((sim.instruments.pitch_rad - 0.2).abs() < 1e-5);
+        let instruments = sim.instruments();
+        assert!((instruments.pitch_rad - 0.2).abs() < 1e-5);
 
         sim.state.orientation = Quat::from_rotation_z(-0.3);
-        sim.update_instruments();
-        assert!((sim.instruments.roll_rad - 0.3).abs() < 1e-5);
+        let instruments = sim.instruments();
+        assert!((instruments.roll_rad - 0.3).abs() < 1e-5);
     }
 
     #[test]
@@ -649,7 +582,7 @@ mod tests {
             sim.step(FIXED_DT);
         }
         sim.reset_on_runway();
-        assert_eq!(sim.state.position, Vec3::new(0.0, 1.35, 0.0));
+        assert_eq!(sim.state, FlightSim::new_on_runway().state);
         assert_eq!(sim.state.velocity, Vec3::ZERO);
         assert!(sim.state.on_ground);
         assert_eq!(sim.state.rpm, IDLE_RPM);
@@ -658,13 +591,14 @@ mod tests {
         assert!(sim.controls.ignition);
     }
 
-    fn airborne(altitude: f32, speed: f32, alpha: f32) -> FlightSim {
-        let mut sim = FlightSim::new_on_runway();
+    fn airborne(altitude: f32, speed: f32, alpha: f32) -> Airframe {
+        let runway = FlightSim::new_on_runway();
+        let mut sim = Airframe { state: runway.state, controls: runway.controls, weather: runway.weather, time_s: 0.0 };
         sim.state.position = Vec3::new(0.0, altitude, 0.0);
         sim.state.orientation = Quat::IDENTITY;
         sim.state.velocity = Vec3::new(0.0, -speed * alpha.sin(), -speed * alpha.cos());
         sim.state.on_ground = false;
-        sim.engine.rpm = 2350.0;
+        sim.state.rpm = 2350.0;
         sim
     }
 
@@ -690,13 +624,13 @@ mod tests {
 
     #[test]
     fn clean_stall_speed_in_c172s_range() {
-        let weight = MASS * GRAVITY;
+        let weight = level::MASS * aero::GRAVITY;
         let alpha = aero::STALL_ALPHA;
         let mut stall_speed = None;
         for k in 0..=700 {
             let v = 10.0 + k as f32 * 0.05;
             let mut sim = airborne(1500.0, v, alpha);
-            sim.engine.rpm = 0.0;
+            sim.state.rpm = 0.0;
             sim.controls.throttle = 0.0;
             let (force, _) = sim.aero_forces();
             if force.y >= weight {
@@ -897,12 +831,12 @@ mod tests {
     }
 
     fn stall_speed_kts(flap_deg: f32) -> f32 {
-        let weight = MASS * GRAVITY;
+        let weight = level::MASS * aero::GRAVITY;
         let alpha = aero::STALL_ALPHA;
         for k in 0..=700 {
             let v = 10.0 + k as f32 * 0.05;
             let mut sim = airborne(1500.0, v, alpha);
-            sim.engine.rpm = 0.0;
+            sim.state.rpm = 0.0;
             sim.controls.throttle = 0.0;
             sim.state.flap_deg = flap_deg;
             let (force, _) = sim.aero_forces();
@@ -936,7 +870,7 @@ mod tests {
         sim.state.orientation = Quat::IDENTITY;
         sim.state.velocity = Vec3::new(0.0, 0.0, -50.0);
         sim.state.on_ground = false;
-        sim.engine.rpm = 2425.0;
+        sim.state.rpm = 2425.0;
         let target_alt = 1500.0;
         for _ in 0..(60.0 / FIXED_DT) as usize {
             let alt_error = target_alt - sim.state.position.y;

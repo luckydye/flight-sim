@@ -6,3 +6,5 @@ description = "Fixed-timestep 6DoF flight dynamics and aircraft systems in SI un
 
 [dependencies]
 glam.workspace = true
+cheet-core.workspace = true
+serde_json = "1"

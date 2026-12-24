@@ -1,0 +1,9 @@
+[package]
+name = "flight-server"
+version = "0.1.0"
+edition = "2021"
+description = "The authority for flying together: cheet's room server on the flight levels"
+
+[dependencies]
+flight-core = { path = "../flight-core" }
+cheet-server.workspace = true

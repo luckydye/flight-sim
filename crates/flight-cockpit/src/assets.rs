@@ -230,13 +230,14 @@ impl AircraftModelSet {
         self.parts.iter().any(|part| part.kind == PartKind::CockpitShell)
     }
 
-    /// Appends one live `AssetInstance` per loaded part, oriented by the
-    /// aircraft's world orientation and posed from the current controls and
+    /// Appends one live `AssetInstance` per loaded part, `offset` from the
+    /// floating origin, oriented by the aircraft's world orientation and posed from the current controls and
     /// instrument readings. `flap_deg` is where the flaps stand, which the
     /// flap motor moves toward the lever's detent.
     #[allow(clippy::too_many_arguments)]
     pub fn build_instances(
         &self,
+        offset: Vec3,
         orientation: Quat,
         controls: &ControlInput,
         flap_deg: f32,
@@ -272,7 +273,7 @@ impl AircraftModelSet {
             Mat4::from_translation(part.pivot) * Mat4::from_axis_angle(part.axis, angle)
         };
 
-        let orientation_matrix = Mat4::from_quat(orientation);
+        let orientation_matrix = Mat4::from_rotation_translation(orientation, offset);
         for part in &self.parts {
             let local = match part.kind {
                 PartKind::CockpitShell | PartKind::Exterior | PartKind::NavLightL | PartKind::NavLightR | PartKind::NavLightTail => {

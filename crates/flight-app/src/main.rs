@@ -1,10 +1,13 @@
 //! Native desktop host for the greybox Cessna 172.
 //!
 //! A winit window and a cheet-renderer (wgpu) surface show the cockpit and the
-//! floating-origin world around it. The flight model advances at a fixed
-//! 120 Hz from an accumulator, and the camera rides at the pilot's eye, so the
+//! floating-origin world around it. The simulation advances at the engine's
+//! fixed 60 Hz from an accumulator, drawn between ticks, and the camera rides at the pilot's eye, so the
 //! view rolls and pitches with the aircraft. Click to take the mouse for head
 //! look, Escape to give it back, C to recenter it.
+//!
+//! `--join <host:port>` flies with others in a room of `flight-server`'s,
+//! `--room <name>` in one of its others, `--name <name>` as someone.
 //!
 //! `--xr` shows the cockpit in a headset through OpenXR (SteamVR) instead.
 //! The window stays open, small, for the keyboard controls and the
@@ -24,8 +27,8 @@ mod hands;
 #[cfg(xr)]
 mod headset;
 mod meter;
+mod online;
 mod photo;
-mod walker;
 mod telemetry;
 
 use cheet_renderer::{
@@ -37,7 +40,7 @@ use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{FlightSim, MagnetoSwitch, Weather, FIXED_DT};
+use flight_core::{ControlInput, FlightSim, MagnetoSwitch, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
 use std::path::Path;
@@ -139,6 +142,17 @@ struct Opened {
 #[cfg_attr(not(xr), allow(dead_code))]
 struct App {
     sim: FlightSim,
+    /// The server flown with, when not alone.
+    link: Option<online::Link>,
+    /// Every other aircraft, as this frame draws it.
+    others: Vec<Shown>,
+    /// Where the pilot looks and walks, for the ticks to come.
+    stride: Stride,
+    /// Asked for since the last tick: to get in or out, and to start over.
+    board: bool,
+    start_over: bool,
+    /// Whether the pilot was on foot last frame.
+    was_on_foot: bool,
     /// Draw to a headset rather than the window.
     xr: bool,
     /// Benchmark the headset's frame offscreen, then exit.
@@ -175,8 +189,6 @@ struct App {
     captured: bool,
     head_yaw: f32,
     head_pitch: f32,
-    /// On foot outside the aircraft, the engine's player; `None` in the seat.
-    walker: Option<walker::Walker>,
     /// Photo mode's free camera, over whichever of those it was entered from.
     photo: Option<photo::Photo>,
     /// The time of day, exposure and gamma.
@@ -302,6 +314,12 @@ impl App {
         let initial_mixture = sim.controls.mixture;
         Self {
             sim,
+            link: None,
+            others: Vec::new(),
+            stride: Stride::default(),
+            board: false,
+            start_over: false,
+            was_on_foot: false,
             xr: std::env::args().any(|a| a == "--xr"),
             bench: std::env::args().any(|a| a == "--bench-xr"),
             shot: std::env::args().skip_while(|a| a != "--shot").nth(1),
@@ -324,7 +342,6 @@ impl App {
             captured: false,
             head_yaw: look[0].to_radians(),
             head_pitch: look[1].to_radians(),
-            walker: None,
             photo: None,
             world_settings: photo::World {
                 hour: std::env::args()
@@ -513,10 +530,11 @@ impl App {
                 fast,
                 slow,
             );
+            self.stride = Stride { yaw: self.stride.yaw, pitch: self.stride.pitch, ..Stride::default() };
             return;
         }
-        if let Some(walker) = self.walker.as_mut() {
-            let stride = walker::Stride {
+        if self.sim.on_foot() {
+            self.stride = Stride {
                 forward: axis(&[KeyCode::KeyS, KeyCode::ArrowDown], &[KeyCode::KeyW, KeyCode::ArrowUp]),
                 strafe: axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]),
                 yaw: self.head_yaw,
@@ -525,11 +543,11 @@ impl App {
                 // The engine runs by default; Shift walks, Ctrl crouches.
                 walk: fast,
                 crouch: slow,
+                ..Stride::default()
             };
-            let airframe = walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
-            walker.step(dt, stride, &airframe);
             return;
         }
+        self.stride = Stride { yaw: self.heading_yaw() + self.head_yaw, pitch: self.head_pitch, ..Stride::default() };
         let pitch = axis(
             &[KeyCode::KeyW, KeyCode::ArrowUp],
             &[KeyCode::KeyS, KeyCode::ArrowDown],
@@ -618,13 +636,62 @@ impl App {
         self.sim.controls.flaps = self.flaps.value();
     }
 
-    /// Advances the flight model in fixed 120 Hz steps from the accumulator.
-    fn advance(&mut self, dt: f32) {
+    /// Advances the simulation in the engine's fixed ticks from the
+    /// accumulator: alone as its authority, online ahead of the server's.
+    fn advance(&mut self, dt: f32) -> Result<(), String> {
+        if let Some(link) = &mut self.link {
+            link.receive(&mut self.sim)?;
+        }
         self.accumulator += dt;
         while self.accumulator >= FIXED_DT {
-            self.sim.step(FIXED_DT);
             self.accumulator -= FIXED_DT;
+            let input = self.sim.input(Stride {
+                board: std::mem::take(&mut self.board),
+                reset: std::mem::take(&mut self.start_over),
+                ..self.stride
+            });
+            match &mut self.link {
+                Some(link) => {
+                    self.sim.predict(input);
+                    link.send(input)?;
+                }
+                None => self.sim.tick(input),
+            }
         }
+        let share = self.accumulator / FIXED_DT;
+        self.sim.observe(share);
+        self.others = self.sim.others(share);
+        self.turn_head();
+        Ok(())
+    }
+
+    /// Keeps looking the same way out of the seat, now in the world, and
+    /// ahead once back in it.
+    fn turn_head(&mut self) {
+        let on_foot = self.sim.on_foot();
+        if on_foot == self.was_on_foot {
+            return;
+        }
+        self.was_on_foot = on_foot;
+        self.held.clear();
+        // The free camera looks where it did.
+        if self.photo.is_none() {
+            (self.head_yaw, self.head_pitch) = if on_foot { (self.heading_yaw() + self.head_yaw, self.head_pitch) } else { (0.0, 0.0) };
+        }
+        self.refresh_hud();
+    }
+
+    /// `--join`: takes a seat on the server, once the world is there to see.
+    fn join_online(&mut self) -> Result<(), String> {
+        let argument = |flag: &str| std::env::args().skip_while(|a| a != flag).nth(1);
+        let Some(address) = argument("--join") else {
+            return Ok(());
+        };
+        let (room, name) = (argument("--room").unwrap_or("flight".into()), argument("--name").unwrap_or("Pilot".into()));
+        let (link, sim) = online::Link::join(&address, &room, &name)?;
+        (self.link, self.sim) = (Some(link), sim);
+        self.last = Instant::now();
+        Ok(())
     }
 
     /// Rebuilds the world and cockpit meshes for this frame. The world is
@@ -683,13 +750,17 @@ impl App {
             2 => "XWD 10kt",
             _ => "GUSTY",
         };
-        let view = match (&self.photo, &self.walker) {
-            (Some(photo), _) if photo.running => "PHOTO (running)",
+        let view = match (&self.photo, self.sim.on_foot()) {
+            (Some(photo), _) if photo.running || self.link.is_some() => "PHOTO (running)",
             (Some(_), _) => "PHOTO (paused)",
-            (None, Some(_)) => "ON FOOT",
-            (None, None) => "SEAT",
+            (None, true) => "ON FOOT",
+            (None, false) => "SEAT",
         };
         let settings = &self.world_settings;
+        let pilots = self.link.is_some().then(|| {
+            let names: Vec<&str> = self.sim.game.state.players.values().map(|p| p.name.as_str()).collect();
+            format!("ONLINE {} · {}", names.len(), names.join(", "))
+        });
         let model = cheet_hud::Model {
             metrics: Some(format!("{:.0} fps · {:.1} ms", self.fps, 1000.0 / self.fps.max(0.001))),
             mode: String::new(),
@@ -702,7 +773,7 @@ impl App {
             hints: Vec::new(),
             radial: None,
             objective: Some(cheet_hud::Objective {
-                lines: vec![
+                lines: pilots.into_iter().chain([
                     format!("{view} · {} · {}", DEBUG_VIEWS[self.debug_view].1, settings.clock()),
                     format!(
                         "IAS {:.0} kt · ALT {:.0} ft · VSI {:+.0}",
@@ -717,7 +788,7 @@ impl App {
                     ),
                     format!("MSTR {mstr} · MAG {mag} · {wx} · {ground}{rec}"),
                     format!("EV {:+.2} · Gamma {:.2}", settings.exposure, settings.gamma),
-                ],
+                ]).collect(),
             }),
             banner: None,
             theme: None,
@@ -733,15 +804,15 @@ impl App {
 
     /// In the pilot's seat, looking from it.
     fn in_cockpit(&self) -> bool {
-        self.walker.is_none() && self.photo.is_none()
+        !self.sim.on_foot() && self.photo.is_none()
     }
 
     /// The eye, from the aircraft (the floating origin), when it is not in
     /// the seat.
     fn view_offset(&self) -> Vec3 {
-        let eye = match (&self.photo, &self.walker) {
+        let eye = match (&self.photo, self.sim.eye) {
             (Some(photo), _) => photo.position,
-            (None, Some(walker)) => walker.eye(),
+            (None, Some(eye)) => eye,
             (None, None) => return Vec3::ZERO,
         };
         eye - self.sim.state.position
@@ -751,31 +822,6 @@ impl App {
     fn heading_yaw(&self) -> f32 {
         let nose = self.sim.state.orientation * Vec3::NEG_Z;
         (-nose.x).atan2(-nose.z)
-    }
-
-    /// Out of the seat through a door, as the engine steps a driver out of a
-    /// vehicle, or back in from beside one.
-    fn board_or_leave(&mut self) {
-        let airframe = walker::Airframe { position: self.sim.state.position, orientation: self.sim.state.orientation };
-        match &self.walker {
-            None => {
-                // Looking the way the head did, now in the world.
-                let yaw = self.heading_yaw() + self.head_yaw;
-                if let Some(walker) = walker::Walker::step_out(&airframe, yaw) {
-                    self.walker = Some(walker);
-                    self.head_yaw = yaw;
-                    self.held.clear();
-                }
-            }
-            Some(walker) if walker.at_door(&airframe) => {
-                self.walker = None;
-                self.head_yaw = 0.0;
-                self.head_pitch = 0.0;
-                self.held.clear();
-            }
-            Some(_) => {}
-        }
-        self.refresh_hud();
     }
 
     /// Into photo mode from wherever the eye is, or back to it.
@@ -797,8 +843,16 @@ impl App {
     }
 
     fn reset(&mut self) {
-        // Back to how the game started: cold and dark, or running.
-        self.sim = if cold_start() { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
+        // Back to how the game started: cold and dark, or running. Online the
+        // server puts the aircraft back on its stand, always cold.
+        if self.link.is_some() {
+            self.start_over = true;
+            self.sim.controls = ControlInput { magnetos: MagnetoSwitch::Off, ..ControlInput::default() };
+        } else {
+            let weather = self.sim.weather;
+            self.sim = if cold_start() { FlightSim::new_cold_and_dark() } else { FlightSim::new_on_runway() };
+            self.sim.weather = weather;
+        }
         self.yoke = Grab2Axis::new(YOKE_RADIUS);
         self.yoke_roll = 0.0;
         self.yoke_pitch = 0.0;
@@ -818,16 +872,17 @@ impl App {
 
     /// Advances controls, flight model and audio to now, and rebuilds this
     /// frame's meshes and instances: everything but the view.
-    fn update(&mut self) {
+    fn update(&mut self) -> Result<(), String> {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(MAX_FRAME_DT);
         self.last = now;
         let elapsed = (now - self.started).as_secs_f32();
 
         self.update_controls(dt);
-        // Photo mode holds the moment unless it is told to run.
-        if self.loading.is_none() && self.photo.as_ref().map_or(true, |photo| photo.running) {
-            self.advance(dt);
+        // Photo mode holds the moment unless it is told to run; the others
+        // online fly on whatever one pilot looks at.
+        if self.loading.is_none() && (self.link.is_some() || self.photo.as_ref().map_or(true, |photo| photo.running)) {
+            self.advance(dt)?;
         }
         self.recorder.record(
             dt,
@@ -871,6 +926,7 @@ impl App {
         self.instances.clear();
         if let Some(opened) = self.window.as_ref() {
             opened.models.build_instances(
+                Vec3::ZERO,
                 self.sim.state.orientation,
                 &self.sim.controls,
                 self.sim.state.flap_deg,
@@ -879,6 +935,18 @@ impl App {
                 self.sim.state.rpm,
                 &mut self.instances,
             );
+            for other in &self.others {
+                opened.models.build_instances(
+                    other.state.position - self.sim.state.position,
+                    other.state.orientation,
+                    &other.controls,
+                    other.state.flap_deg,
+                    &other.instruments,
+                    elapsed,
+                    other.state.rpm,
+                    &mut self.instances,
+                );
+            }
             let eye = self.sim.state.position + self.view_offset();
             opened.world.instances(self.sim.state.position, eye, &mut self.instances);
         }
@@ -899,6 +967,7 @@ impl App {
             self.refresh_hud();
             self.last_title = now;
         }
+        Ok(())
     }
 
     /// The cabin's lights, which turn with the aircraft: the dome light, off,
@@ -956,6 +1025,7 @@ impl App {
                 opened.world = world;
                 opened.window.set_title(TITLE);
                 self.loading = None;
+                self.join_online()?;
                 // --photo <metres>: photo mode from the start, that high over
                 // the aircraft, looking as --look turns it.
                 if let Some(up) = std::env::args().skip_while(|a| a != "--photo").nth(1) {
@@ -970,7 +1040,7 @@ impl App {
     }
 
     fn draw_desktop(&mut self) -> Result<(), String> {
-        self.update();
+        self.update()?;
         let lights = self.cabin_lights();
         let (seated, offset) = (self.in_cockpit(), self.view_offset());
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
@@ -1089,10 +1159,10 @@ impl App {
                     // V steps out of the seat, or back in at a door; E too,
                     // as the engine's use key gets into a vehicle.
                     (ElementState::Pressed, KeyCode::KeyV) if !event.repeat && self.photo.is_none() => {
-                        self.board_or_leave();
+                        self.board = true;
                     }
-                    (ElementState::Pressed, KeyCode::KeyE) if !event.repeat && self.walker.is_some() && self.photo.is_none() => {
-                        self.board_or_leave();
+                    (ElementState::Pressed, KeyCode::KeyE) if !event.repeat && self.sim.on_foot() && self.photo.is_none() => {
+                        self.board = true;
                     }
                     (ElementState::Pressed, KeyCode::KeyP) if !event.repeat => self.toggle_photo(),
                     (ElementState::Pressed, KeyCode::F8) if !event.repeat => {
@@ -1153,7 +1223,7 @@ impl App {
                             self.refresh_hud();
                         }
                     }
-                    (ElementState::Pressed, KeyCode::F5) if !event.repeat => {
+                    (ElementState::Pressed, KeyCode::F5) if !event.repeat && self.link.is_none() => {
                         self.weather_preset = (self.weather_preset + 1) % 4;
                         self.sim.weather = match self.weather_preset {
                             0 => Weather::calm(),
@@ -1211,9 +1281,14 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let opened = self.open(event_loop).map(|opened| {
+        let opened = self.open(event_loop).and_then(|opened| {
             opened.window.request_redraw();
             self.window = Some(opened);
+            // A headset's world is built by now; a desktop's joins once it is.
+            if self.loading.is_none() {
+                self.join_online()?;
+            }
+            Ok(())
         });
         if self.xr {
             // The compositor paces the frames, from `about_to_wait`.
@@ -1260,6 +1335,9 @@ impl ApplicationHandler for App {
 fn main() -> Result<(), String> {
     // Assets are read relative to the workspace root, wherever cargo runs from.
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).map_err(|e| e.to_string())?;
+    if let Some(place) = place() {
+        flight_core::terrain::open_place(&Path::new("assets/terrain").join(place))?;
+    }
     let mut app = App::new();
     EventLoop::new()
         .map_err(|e| e.to_string())?
