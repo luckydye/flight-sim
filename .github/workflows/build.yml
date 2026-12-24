@@ -67,3 +67,29 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+
+  # Every build of main is a release, numbered as its run is.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: archives
+          merge-multiple: true
+          # The Windows archive is a zip, which is to stay one.
+          skip-decompress: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            --target "${{ github.sha }}" \
+            --title "Build ${{ github.run_number }}" \
+            --generate-notes \
+            archives/flight-sim-macos-arm64.tar.gz \
+            archives/flight-sim-windows-x64.zip
