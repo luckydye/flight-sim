@@ -40,7 +40,7 @@ use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{ControlInput, FlightSim, MagnetoSwitch, Shown, Stride, Weather, FIXED_DT};
+use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
 use std::path::Path;
@@ -1226,10 +1226,10 @@ impl App {
                     (ElementState::Pressed, KeyCode::F5) if !event.repeat && self.link.is_none() => {
                         self.weather_preset = (self.weather_preset + 1) % 4;
                         self.sim.weather = match self.weather_preset {
-                            0 => Weather::calm(),
-                            1 => Weather::headwind(12.0),
-                            2 => Weather::crosswind(10.0),
-                            _ => Weather::gusty_crosswind(),
+                            0 => Weather::default(),
+                            1 => weather::headwind(12.0),
+                            2 => weather::crosswind(10.0),
+                            _ => weather::gusty_crosswind(),
                         };
                         self.audio.trigger_switch_click();
                         self.refresh_hud();

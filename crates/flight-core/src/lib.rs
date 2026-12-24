@@ -2,18 +2,16 @@
 //!
 //! The aircraft is a vehicle of the engine's: cheet-core moves its body, its
 //! wheels and whatever it strikes, on the server and in every client's
-//! prediction. [`Cessna`] is what the air and the engine do to it.
+//! prediction, by what [`level::cessna`] says of it.
 //!
 //! Coordinate system is right-handed, Y-up: +X right, +Y up, -Z forward.
 //! Body axes are aligned with that frame, so the nose points along -Z.
 //! All internal quantities use metres, seconds, kilograms, radians and Newtons.
 
-mod aero;
 pub mod level;
 mod model;
-mod propulsion;
 pub mod terrain;
-mod weather;
+pub mod weather;
 
 use cheet_core::flight::FlightControls;
 use cheet_core::{vehicle, Game, Input, Prop, State};
@@ -21,20 +19,14 @@ use glam::{Quat, Vec3};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub use model::{Airframe, Cessna};
-pub use propulsion::IDLE_RPM;
-pub use weather::Weather;
+pub use model::Airframe;
+pub use cheet_core::flight::Weather;
 
 /// The engine's fixed tick, 60 Hz, which the server and every client step at.
 pub const FIXED_DT: f32 = cheet_core::DT;
 
+pub const IDLE_RPM: f32 = 700.0;
 const INITIAL_FUEL_KG: f32 = 110.0;
-const FLAP_SPEED_DEG_PER_S: f32 = 8.0;
-const FLAP_MOTOR_DEADBAND_DEG: f32 = 0.2;
-/// Fuel flow in kg/s is BASE_FUEL_FLOW_KG_S + PER_RPM_FUEL_FLOW_KG_S * rpm,
-/// giving roughly 0.008 kg/s at a 2400 RPM cruise.
-const BASE_FUEL_FLOW_KG_S: f32 = 0.00025;
-const PER_RPM_FUEL_FLOW_KG_S: f32 = 0.000_003_3;
 
 /// Ignition key position selecting the magnetos.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,7 +177,6 @@ pub struct FlightSim {
     /// What [`FlightSim::observe`] last read, so a state or weather set from
     /// outside is told apart and flown on from.
     observed: AircraftState,
-    flown: Weather,
     /// Every aircraft's pose and the walking pilot's eye a tick ago, which
     /// frames between ticks are drawn from.
     before: Vec<(Vec3, Quat)>,
@@ -196,12 +187,12 @@ impl FlightSim {
     /// Joins `game` as player `id`.
     pub fn joined(game: Game, id: u32) -> Self {
         let (aircraft, _) = vehicle::seat_of(&game.state.props, id).expect("a joining pilot is seated");
-        let shown = shown(&game.state.props[aircraft], None, &Weather::calm(), game.state.tick);
+        let shown = shown(&game.state.props[aircraft], None, &game.level.weather, game.state.tick);
         Self {
             state: shown.state,
             controls: shown.controls,
             instruments: shown.instruments,
-            weather: Weather::calm(),
+            weather: game.level.weather,
             before: poses(&game.state.props),
             game,
             id,
@@ -209,7 +200,6 @@ impl FlightSim {
             aircraft,
             eye: None,
             observed: shown.state,
-            flown: Weather::calm(),
             eye_before: None,
         }
     }
@@ -288,9 +278,8 @@ impl FlightSim {
         if self.state != self.observed {
             self.place();
         }
-        if self.weather != self.flown {
-            Arc::make_mut(&mut self.game.level).flight = Some(Arc::new(Cessna { weather: self.weather }));
-            self.flown = self.weather;
+        if self.weather != self.game.level.weather {
+            Arc::make_mut(&mut self.game.level).weather = self.weather;
         }
         self.remember();
         self.game.step(&BTreeMap::from([(self.id, input)]));
@@ -395,14 +384,13 @@ fn shown(prop: &Prop, from: Option<((Vec3, Quat), f32)>, weather: &Weather, tick
             aoa_rad: 0.0,
             flap_deg: flight.flap_deg,
             fuel_kg: flight.fuel_kg,
-            starter_active: false,
-            flap_motor_active: false,
+            starter_active: flight.starting(),
+            flap_motor_active: spec.flight.as_ref().expect("the Cessna flies").flaps_moving(&flight),
         },
         controls: ControlInput::from_flight(&flight.controls, 0.0),
         weather: *weather,
         time_s: tick as f32 * FIXED_DT,
     };
-    airframe.read_systems();
     airframe.state.aoa_rad = body_alpha(airframe.air_velocity());
     let instruments = airframe.instruments();
     if let Some(((before, turned), share)) = from {
@@ -423,7 +411,7 @@ fn body_alpha(v_body: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::propulsion::Engine;
+    use cheet_core::flight::{aero, Airborne, FlightSpec, FlightState, STANDARD_GRAVITY};
 
     const CL0: f32 = 0.25;
     const CL_ALPHA: f32 = 5.0;
@@ -596,6 +584,26 @@ mod tests {
         assert!(sim.controls.ignition);
     }
 
+    fn flies() -> &'static FlightSpec {
+        level::cessna().flight.as_ref().expect("the Cessna flies")
+    }
+
+    /// The air's and the engine's force and moment, in body axes.
+    fn forces(sim: &Airframe) -> (Vec3, Vec3) {
+        let state = &sim.state;
+        let body = Airborne {
+            pos: state.position.to_array(),
+            rot: state.orientation.to_array(),
+            vel: state.velocity.to_array(),
+            spin: (state.orientation * state.angular_velocity).to_array(),
+            on_ground: state.on_ground,
+        };
+        let systems = FlightState { controls: sim.controls.flight(), rpm: state.rpm, flap_deg: state.flap_deg, fuel_kg: state.fuel_kg };
+        let height = state.position.y - terrain::ground_height(state.position.x, state.position.z) - level::STANDS;
+        let forces = flies().forces(&systems, &body, &sim.weather, height, sim.time_s);
+        (Vec3::from_array(forces.force), Vec3::from_array(forces.torque))
+    }
+
     fn airborne(altitude: f32, speed: f32, alpha: f32) -> Airframe {
         let runway = FlightSim::new_on_runway();
         let mut sim = Airframe { state: runway.state, controls: runway.controls, weather: runway.weather, time_s: 0.0 };
@@ -613,13 +621,13 @@ mod tests {
         sim.controls.throttle = 0.65;
         sim.controls.mixture = 0.9;
         sim.controls.yaw = 0.0;
-        let baseline = sim.aero_forces().1;
+        let baseline = forces(&sim).1;
         sim.controls.roll = 0.8;
-        let right_yaw = sim.aero_forces().1.y - baseline.y;
-        let right_roll = sim.aero_forces().1.z - baseline.z;
+        let right_yaw = forces(&sim).1.y - baseline.y;
+        let right_roll = forces(&sim).1.z - baseline.z;
         sim.controls.roll = -0.8;
-        let left_yaw = sim.aero_forces().1.y - baseline.y;
-        let left_roll = sim.aero_forces().1.z - baseline.z;
+        let left_yaw = forces(&sim).1.y - baseline.y;
+        let left_roll = forces(&sim).1.z - baseline.z;
 
         assert!(right_yaw > 1.0, "rolling right must yaw nose-left: {right_yaw} N*m");
         assert!(left_yaw < -1.0, "rolling left must yaw nose-right: {left_yaw} N*m");
@@ -629,15 +637,15 @@ mod tests {
 
     #[test]
     fn clean_stall_speed_in_c172s_range() {
-        let weight = level::MASS * aero::GRAVITY;
-        let alpha = aero::STALL_ALPHA;
+        let weight = level::MASS * STANDARD_GRAVITY;
+        let alpha = level::STALL;
         let mut stall_speed = None;
         for k in 0..=700 {
             let v = 10.0 + k as f32 * 0.05;
             let mut sim = airborne(1500.0, v, alpha);
             sim.state.rpm = 0.0;
             sim.controls.throttle = 0.0;
-            let (force, _) = sim.aero_forces();
+            let (force, _) = forces(&sim);
             if force.y >= weight {
                 stall_speed = Some(v);
                 break;
@@ -652,16 +660,16 @@ mod tests {
 
     #[test]
     fn ground_effect_reduces_induced_drag_near_runway() {
-        assert!(aero::ground_effect_factor(0.0) < 0.4);
-        assert!(aero::ground_effect_factor(0.0) < aero::ground_effect_factor(2.0));
-        assert!(aero::ground_effect_factor(2.0) < aero::ground_effect_factor(20.0));
-        assert!((aero::ground_effect_factor(100.0) - 1.0).abs() < 1e-3);
+        assert!(flies().wing.ground_effect(0.0) < 0.4);
+        assert!(flies().wing.ground_effect(0.0) < flies().wing.ground_effect(2.0));
+        assert!(flies().wing.ground_effect(2.0) < flies().wing.ground_effect(20.0));
+        assert!((flies().wing.ground_effect(100.0) - 1.0).abs() < 1e-3);
 
         let alpha = 8f32.to_radians();
         let drag_at = |height: f32| {
             let mut sim = airborne(height, 32.0, alpha);
             sim.state.position.y = height + 1.35;
-            let (force, _) = sim.aero_forces();
+            let (force, _) = forces(&sim);
             -(force.dot(sim.state.velocity.normalize()))
         };
         let near_runway = drag_at(0.2);
@@ -674,17 +682,16 @@ mod tests {
 
     #[test]
     fn isa_density_lapses_with_altitude() {
-        assert!((aero::isa_density(0.0) - 1.225).abs() < 1e-4);
-        let sea = aero::isa_density(0.0);
-        let mid = aero::isa_density(5000.0);
-        let high = aero::isa_density(10_000.0);
+        assert!((aero::density(0.0) - 1.225).abs() < 1e-4);
+        let sea = aero::density(0.0);
+        let mid = aero::density(5000.0);
+        let high = aero::density(10_000.0);
         assert!((mid - 0.736).abs() < 0.01, "ISA 5000 m density was {mid}");
         assert!(high < mid && mid < sea);
-        assert!(aero::isa_density(-50.0) > 0.0);
+        assert!(aero::density(-50.0) > 0.0);
 
-        let engine = Engine { rpm: 2700.0 };
-        let sea_thrust = engine.thrust(40.0, 1.0, 1.0, MagnetoSwitch::Both);
-        let high_thrust = engine.thrust(40.0, 1.0, mid / sea, MagnetoSwitch::Both);
+        let thrust = |density| flies().propeller.thrust(2700.0, [0.0, 0.0, -40.0], [0.0; 3], density, 1.0).along;
+        let (sea_thrust, high_thrust) = (thrust(sea), thrust(mid));
         assert!(high_thrust < sea_thrust * 0.8, "thrust must lapse with density");
     }
 
@@ -836,15 +843,15 @@ mod tests {
     }
 
     fn stall_speed_kts(flap_deg: f32) -> f32 {
-        let weight = level::MASS * aero::GRAVITY;
-        let alpha = aero::STALL_ALPHA;
+        let weight = level::MASS * STANDARD_GRAVITY;
+        let alpha = level::STALL;
         for k in 0..=700 {
             let v = 10.0 + k as f32 * 0.05;
             let mut sim = airborne(1500.0, v, alpha);
             sim.state.rpm = 0.0;
             sim.controls.throttle = 0.0;
             sim.state.flap_deg = flap_deg;
-            let (force, _) = sim.aero_forces();
+            let (force, _) = forces(&sim);
             if force.y >= weight {
                 return v * 1.943_844_4;
             }
@@ -897,19 +904,19 @@ mod tests {
 
     #[test]
     fn weather_wind_shear_and_calm() {
-        let calm = Weather::calm();
-        assert_eq!(calm.wind_at(Vec3::new(0.0, 10.0, 0.0), 5.0), Vec3::ZERO);
+        let blows = |weather: Weather, y: f32, time: f32| Vec3::from_array(weather.wind_at([0.0, y, 0.0], time));
+        assert_eq!(blows(Weather::default(), 10.0, 5.0), Vec3::ZERO);
 
-        let wind = Weather::headwind(20.0);
-        let ground = wind.wind_at(Vec3::ZERO, 0.0);
-        let high = wind.wind_at(Vec3::new(0.0, 30.0, 0.0), 0.0);
+        let wind = weather::headwind(20.0);
+        let ground = blows(wind, 0.0, 0.0);
+        let high = blows(wind, 30.0, 0.0);
         assert!((ground.z - 0.65 * high.z).abs() < 0.5, "shear at ground was {}", ground.z);
         assert!(ground.z < high.z);
         assert!((high.z - 20.0 * 0.514_444).abs() < 0.01);
 
-        let gusty = Weather::gusty_crosswind();
-        let a = gusty.wind_at(Vec3::new(0.0, 10.0, 0.0), 1.0);
-        let b = gusty.wind_at(Vec3::new(0.0, 10.0, 0.0), 1.001);
+        let gusty = weather::gusty_crosswind();
+        let a = blows(gusty, 10.0, 1.0);
+        let b = blows(gusty, 10.0, 1.001);
         assert!(a.is_finite() && (a - b).length() < 0.1, "gusts must be continuous");
         assert!(a.x > 0.0, "crosswind must blow toward +X");
     }
@@ -917,7 +924,7 @@ mod tests {
     #[test]
     fn headwind_reads_on_asi_and_shortens_takeoff() {
         let mut parked = FlightSim::new_on_runway();
-        parked.weather = Weather::headwind(15.0);
+        parked.weather = weather::headwind(15.0);
         parked.step(FIXED_DT);
         assert!(
             parked.instruments.airspeed_kts > 8.0,
@@ -945,8 +952,8 @@ mod tests {
             panic!("aircraft did not lift off");
         };
 
-        let (calm_time, calm_gs) = run(Weather::calm());
-        let (wind_time, wind_gs) = run(Weather::headwind(15.0));
+        let (calm_time, calm_gs) = run(Weather::default());
+        let (wind_time, wind_gs) = run(weather::headwind(15.0));
         assert!(
             wind_time < calm_time && wind_gs < calm_gs,
             "headwind should reduce takeoff time and groundspeed: calm ({calm_time:.2}s, {calm_gs:.1} m/s) vs wind ({wind_time:.2}s, {wind_gs:.1} m/s)"
@@ -956,8 +963,8 @@ mod tests {
     #[test]
     fn crosswind_creates_lateral_force_and_weathercock_yaw() {
         let mut sim = airborne(300.0, 40.0, 0.0);
-        sim.weather = Weather::crosswind(15.0);
-        let (force, torque) = sim.aero_forces();
+        sim.weather = weather::crosswind(15.0);
+        let (force, torque) = forces(&sim);
         assert!(force.x > 0.0, "crosswind from left should push aircraft right: {}", force.x);
         assert!(torque.y > 0.0, "crosswind from left should yaw nose left into wind: {}", torque.y);
     }
@@ -965,7 +972,7 @@ mod tests {
     #[test]
     fn gusty_crosswind_does_not_flip_parked_aircraft() {
         let mut sim = FlightSim::new_on_runway();
-        sim.weather = Weather::gusty_crosswind();
+        sim.weather = weather::gusty_crosswind();
         for _ in 0..(10.0 / FIXED_DT) as usize {
             sim.step(FIXED_DT);
             assert!(sim.state.position.is_finite(), "position diverged");

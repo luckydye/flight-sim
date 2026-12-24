@@ -1,10 +1,10 @@
 //! The levels aircraft fly in: the ground, and Cessnas parked on it. Built the
 //! same by the server and every client, which compare them by their hash.
-use crate::{terrain, Cessna, Weather, INITIAL_FUEL_KG};
+use crate::{terrain, IDLE_RPM, INITIAL_FUEL_KG};
 use cheet_core::level::Level;
 use cheet_core::vehicle::VehicleSpec;
 use serde_json::{json, Value};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// All up, with fuel and a pilot, in kilograms.
 pub const MASS: f32 = 1050.0;
@@ -31,6 +31,39 @@ fn corners(low: [f32; 3], high: [f32; 3]) -> Value {
         .map(|i| std::array::from_fn(|axis| if i >> axis & 1 == 0 { low[axis] } else { high[axis] }))
         .collect();
     json!(points)
+}
+
+/// The wing's, metres, and the angle its aerofoil stalls at.
+const SPAN: f32 = 11.0;
+pub const STALL: f32 = 15.0_f32.to_radians();
+
+/// What lifts it: four wing panels, the tailplane and the fin.
+fn panels() -> Value {
+    let (dihedral, fin) = (1.73_f32.to_radians(), 1.5_f32.to_radians());
+    let wing = |side: f32, outer: bool| {
+        let (out, up, back) = if outer { (0.82, 0.55, 0.12) } else { (0.5, 0.30, 0.08) };
+        json!({
+            "kind": if outer { "wing_outer" } else { "wing_inner" },
+            "at": [side * SPAN / 2.0 * out, up, back], "area": 4.05,
+            "cl0": 0.28, "cl_alpha": 5.2, "stall": STALL, "cd0": 0.010,
+            "normal": [-side * dihedral.sin(), dihedral.cos(), 0.0],
+            "washout": if outer { 2.0_f32.to_radians() } else { 0.0 },
+            "flap_gain": if outer { 0.25 } else { 1.0 }, "control_gain": if outer { 0.16 } else { 0.0 },
+        })
+    };
+    json!([
+        wing(-1.0, false), wing(1.0, false), wing(-1.0, true), wing(1.0, true),
+        {
+            "kind": "horizontal_tail", "at": [0.0, 0.15, 4.35], "area": 2.6,
+            "cl0": 0.0, "cl_alpha": 4.4, "stall": 0.30, "cd0": 0.008,
+            "normal": [0.0, 1.0, 0.0], "washout": 0.0, "flap_gain": 0.0, "control_gain": 0.35,
+        },
+        {
+            "kind": "vertical_tail", "at": [0.0, 0.85, 4.25], "area": 2.0,
+            "cl0": 0.0, "cl_alpha": 0.9, "stall": 0.30, "cd0": 0.008,
+            "normal": [fin.cos(), 0.0, -fin.sin()], "washout": 0.0, "flap_gain": 0.0, "control_gain": 0.22,
+        },
+    ])
 }
 
 fn document() -> Value {
@@ -78,6 +111,24 @@ fn document() -> Value {
                 corners([-1.47, 0.05, 4.2], [1.93, 0.15, 5.2]),
                 corners([0.18, 0.1, 4.2], [0.28, 1.55, 5.3]),
             ],
+            "wing": { "span": SPAN, "area": 16.2, "efficiency": 0.75, "stall_drop": 4.0, "flap_lift": 1.3 },
+            "panels": panels(),
+            "fuselage": { "area": 0.35, "drag": 0.55, "side": 1.6 },
+            // Lycoming IO-360-L2A, 180 hp: about 0.008 kg/s at a 2400 rpm cruise.
+            "piston": {
+                "idle_rpm": IDLE_RPM, "max_rpm": 2700.0, "lag": 0.45, "starter_rpm": 240.0, "catch_rpm": 180.0,
+                "lean": 0.15, "one_magneto": 0.95, "fuel_flow": 0.00025, "fuel_per_rpm": 0.000_003_3,
+            },
+            // McCauley, two blades of fixed pitch.
+            "propeller": {
+                "at": [0.0, 0.0, -1.95], "right": 2.0_f32.to_radians(), "down": 1.5_f32.to_radians(),
+                "diameter": 1.88, "blades": 2.0, "chord": 0.08, "blade_span": 0.72, "works_at": 0.68,
+                "pitch": 25.0_f32.to_radians(), "cl_alpha": 5.0, "stall": STALL, "stall_drop": 1.5,
+                "cd0": 0.018, "aspect_ratio": 6.0, "efficiency": 0.8, "reaction": 0.25,
+            },
+            "flaps": { "detent": 10.0, "rate": 8.0 },
+            // Trim tabs, against the propeller's pull at cruise.
+            "rigging": { "aileron": 0.0018, "rudder": -0.11 },
             // Cold and dark.
             "parked": {
                 "controls": {
@@ -122,6 +173,5 @@ fn build(id: &str, stands: &[[f32; 2]]) -> Level {
     }))
     .expect("the level document is one");
     level.terrain = Some(terrain::ground());
-    level.flight = Some(Arc::new(Cessna { weather: Weather::calm() }));
     level
 }

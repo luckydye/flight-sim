@@ -211,8 +211,20 @@ mod tests {
         drop(pilots.pop());
         fly(&mut pilots, 1.0, Stride::default());
         assert_eq!(pilots[0].sim.game.state.players.len(), 7);
-        let (_, sim) = Link::join(ADDRESS, "test", "Late").expect("the seat is free again");
+        let (late, sim) = Link::join(ADDRESS, "test", "Late").expect("the seat is free again");
         assert_eq!(sim.aircraft, leader);
+
+        // The empty room seals its recording, which the engine's own verifier
+        // flies again: every take-off, reset, leave and join of it.
+        drop((late, pilots));
+        let recording = std::fs::read_dir(&recordings).unwrap().next().unwrap().unwrap().path();
+        let left = Instant::now();
+        while !std::fs::read_to_string(&recording).unwrap().contains("\"type\":\"footer\"") {
+            assert!(left.elapsed() < Duration::from_secs(5), "the recording was never sealed");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let round = cheet_server::replay::verify(&recording).unwrap();
+        assert!(round.steps > 30 * 60 && round.checks > 30, "{round:?}");
         std::fs::remove_dir_all(recordings).unwrap();
     }
 }
