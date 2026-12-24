@@ -14,7 +14,7 @@ pub mod terrain;
 pub mod weather;
 
 use cheet_core::flight::FlightControls;
-use cheet_core::{vehicle, Game, Input, Prop, State};
+use cheet_core::{vehicle, Game, Input, Player, Prop, State};
 use glam::{Quat, Vec3};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ pub const FIXED_DT: f32 = cheet_core::DT;
 
 pub const IDLE_RPM: f32 = 700.0;
 const INITIAL_FUEL_KG: f32 = 110.0;
+/// Further than this in a tick, in metres, nobody walked: they were put there.
+const STEPPED: f32 = 1.0;
 
 /// Ignition key position selecting the magnetos.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +159,15 @@ pub struct Shown {
     pub instruments: Instruments,
 }
 
+/// Someone in the game as they are drawn: on their feet, or aboard an
+/// aircraft that stands and turns so.
+#[derive(Clone, Debug)]
+pub struct Person {
+    pub player: Player,
+    pub feet: Vec3,
+    pub aboard: Option<(Vec3, Quat)>,
+}
+
 /// One pilot's view of the game: the engine's simulation of every aircraft,
 /// and this pilot's own read out of it. Alone, [`FlightSim::step`] is the
 /// authority; online, the server is, and [`FlightSim::predict`] runs ahead of
@@ -177,9 +188,10 @@ pub struct FlightSim {
     /// What [`FlightSim::observe`] last read, so a state or weather set from
     /// outside is told apart and flown on from.
     observed: AircraftState,
-    /// Every aircraft's pose and the walking pilot's eye a tick ago, which
-    /// frames between ticks are drawn from.
+    /// Every aircraft's pose, everyone's feet and the walking pilot's eye a
+    /// tick ago, which frames between ticks are drawn from.
     before: Vec<(Vec3, Quat)>,
+    feet_before: BTreeMap<u32, Vec3>,
     eye_before: Option<Vec3>,
 }
 
@@ -194,6 +206,7 @@ impl FlightSim {
             instruments: shown.instruments,
             weather: game.level.weather,
             before: poses(&game.state.props),
+            feet_before: BTreeMap::new(),
             game,
             id,
             seq: 0,
@@ -310,6 +323,7 @@ impl FlightSim {
     /// Keeps where everything stands before a tick moves it.
     fn remember(&mut self) {
         self.before = poses(&self.game.state.props);
+        self.feet_before = self.game.state.players.values().map(|p| (p.id, Vec3::from_array(p.pos))).collect();
         self.eye_before = self.feet_eye();
     }
 
@@ -332,6 +346,22 @@ impl FlightSim {
     /// Every aircraft but this pilot's own.
     pub fn others(&self, share: f32) -> Vec<Shown> {
         (0..self.game.state.props.len()).filter(|&index| index != self.aircraft).map(|index| self.shown(index, share)).collect()
+    }
+
+    /// Everyone, this pilot too, `share` of the way from the last tick to this
+    /// one. Whoever just joined or got out stands where they are.
+    pub fn people(&self, share: f32) -> Vec<Person> {
+        let props = &self.game.state.props;
+        let person = |player: &Player| {
+            let feet = Vec3::from_array(player.pos);
+            let before = self.feet_before.get(&player.id).filter(|before| before.distance(feet) < STEPPED).unwrap_or(&feet);
+            let aboard = vehicle::seat_of(props, player.id).map(|(index, _)| {
+                let ((from, turned), prop) = (self.before[index], &props[index]);
+                (from.lerp(Vec3::from_array(prop.pos), share), turned.slerp(Quat::from_array(prop.rot), share))
+            });
+            Person { player: player.clone(), feet: before.lerp(feet, share), aboard }
+        };
+        self.game.state.players.values().map(person).collect()
     }
 
     fn shown(&self, index: usize, share: f32) -> Shown {

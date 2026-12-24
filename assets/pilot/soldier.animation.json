@@ -1,0 +1,1833 @@
+{
+  "version": 1,
+  "id": "Soldier actions",
+  "model": "soldier",
+  "rig": "soldier",
+  "parameters": [
+    {
+      "name": "moving",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "run",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "gaitProgress",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "forward",
+      "input": {
+        "kind": "number",
+        "min": -1,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "strafe",
+      "input": {
+        "kind": "number",
+        "min": -1,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "side",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "crouch",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "airborne",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "knife",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "seated",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "driving",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "idle",
+      "input": {
+        "kind": "flag"
+      },
+      "default": true
+    },
+    {
+      "name": "fire",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "reload",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "equip",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "fireProgress",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "reloadProgress",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "equipProgress",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "rifleFireEvents",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "knifeFireEvents",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "reloadEvents",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "rifleEquipEvents",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "knifeEquipEvents",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "aimTarget",
+      "input": {
+        "kind": "vector"
+      },
+      "default": [
+        0,
+        1,
+        -100
+      ]
+    },
+    {
+      "name": "aimWeight",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "rightHandWeight",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "leftHandWeight",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 1
+    },
+    {
+      "name": "weaponX",
+      "input": {
+        "kind": "number",
+        "min": -0.15,
+        "max": 0.15
+      },
+      "default": 0
+    },
+    {
+      "name": "weaponY",
+      "input": {
+        "kind": "number",
+        "min": -0.15,
+        "max": 0.15
+      },
+      "default": 0
+    },
+    {
+      "name": "weaponZ",
+      "input": {
+        "kind": "number",
+        "min": -0.15,
+        "max": 0.15
+      },
+      "default": 0
+    },
+    {
+      "name": "weaponPitch",
+      "input": {
+        "kind": "number",
+        "min": -0.5,
+        "max": 0.5
+      },
+      "default": 0
+    },
+    {
+      "name": "weaponYaw",
+      "input": {
+        "kind": "number",
+        "min": -0.5,
+        "max": 0.5
+      },
+      "default": 0
+    },
+    {
+      "name": "weaponRoll",
+      "input": {
+        "kind": "number",
+        "min": -0.5,
+        "max": 0.5
+      },
+      "default": 0
+    },
+    {
+      "name": "emoteWave",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emoteSalute",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emoteCheer",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emotePoint",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emoteShrug",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emoteDance",
+      "input": {
+        "kind": "flag"
+      },
+      "default": false
+    },
+    {
+      "name": "emote",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    },
+    {
+      "name": "emoteProgress",
+      "input": {
+        "kind": "number",
+        "min": 0,
+        "max": 1
+      },
+      "default": 0
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Input: moving",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "moving"
+      }
+    },
+    {
+      "name": "Input: run",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "run"
+      }
+    },
+    {
+      "name": "Input: gaitProgress",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "gaitProgress"
+      }
+    },
+    {
+      "name": "Input: forward",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "forward"
+      }
+    },
+    {
+      "name": "Input: strafe",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "strafe"
+      }
+    },
+    {
+      "name": "Input: side",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "side"
+      }
+    },
+    {
+      "name": "Input: crouch",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "crouch"
+      }
+    },
+    {
+      "name": "Input: airborne",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "airborne"
+      }
+    },
+    {
+      "name": "Input: knife",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "knife"
+      }
+    },
+    {
+      "name": "Input: seated",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "seated"
+      }
+    },
+    {
+      "name": "Input: driving",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "driving"
+      }
+    },
+    {
+      "name": "Input: idle",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "idle"
+      }
+    },
+    {
+      "name": "Input: fire",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "fire"
+      }
+    },
+    {
+      "name": "Input: reload",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "reload"
+      }
+    },
+    {
+      "name": "Input: equip",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "equip"
+      }
+    },
+    {
+      "name": "Input: fireProgress",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "fireProgress"
+      }
+    },
+    {
+      "name": "Input: reloadProgress",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "reloadProgress"
+      }
+    },
+    {
+      "name": "Input: equipProgress",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "equipProgress"
+      }
+    },
+    {
+      "name": "Input: rifleFireEvents",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "rifleFireEvents"
+      }
+    },
+    {
+      "name": "Input: knifeFireEvents",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "knifeFireEvents"
+      }
+    },
+    {
+      "name": "Input: reloadEvents",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "reloadEvents"
+      }
+    },
+    {
+      "name": "Input: rifleEquipEvents",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "rifleEquipEvents"
+      }
+    },
+    {
+      "name": "Input: knifeEquipEvents",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "knifeEquipEvents"
+      }
+    },
+    {
+      "name": "Input: aimTarget",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "aimTarget"
+      }
+    },
+    {
+      "name": "Input: aimWeight",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "aimWeight"
+      }
+    },
+    {
+      "name": "Input: rightHandWeight",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "rightHandWeight"
+      }
+    },
+    {
+      "name": "Input: leftHandWeight",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "leftHandWeight"
+      }
+    },
+    {
+      "name": "Input: weaponX",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponX"
+      }
+    },
+    {
+      "name": "Input: weaponY",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponY"
+      }
+    },
+    {
+      "name": "Input: weaponZ",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponZ"
+      }
+    },
+    {
+      "name": "Input: weaponPitch",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponPitch"
+      }
+    },
+    {
+      "name": "Input: weaponYaw",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponYaw"
+      }
+    },
+    {
+      "name": "Input: weaponRoll",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "weaponRoll"
+      }
+    },
+    {
+      "name": "Input: emoteWave",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteWave"
+      }
+    },
+    {
+      "name": "Input: emoteSalute",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteSalute"
+      }
+    },
+    {
+      "name": "Input: emoteCheer",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteCheer"
+      }
+    },
+    {
+      "name": "Input: emotePoint",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emotePoint"
+      }
+    },
+    {
+      "name": "Input: emoteShrug",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteShrug"
+      }
+    },
+    {
+      "name": "Input: emoteDance",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteDance"
+      }
+    },
+    {
+      "name": "Input: emote",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emote"
+      }
+    },
+    {
+      "name": "Input: emoteProgress",
+      "operation": {
+        "kind": "parameter",
+        "parameter": "emoteProgress"
+      }
+    },
+    {
+      "name": "Backward to forward",
+      "operation": {
+        "kind": "curve",
+        "input": 3,
+        "points": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Left to right",
+      "operation": {
+        "kind": "curve",
+        "input": 4,
+        "points": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "walk_backward",
+      "operation": {
+        "kind": "clip",
+        "clip": "walk_backward",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "walk",
+      "operation": {
+        "kind": "clip",
+        "clip": "walk",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "walk backward/forward",
+      "operation": {
+        "kind": "blend",
+        "a": 43,
+        "b": 44,
+        "weight": 41
+      }
+    },
+    {
+      "name": "walk_left",
+      "operation": {
+        "kind": "clip",
+        "clip": "walk_left",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "walk_right",
+      "operation": {
+        "kind": "clip",
+        "clip": "walk_right",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "walk left/right",
+      "operation": {
+        "kind": "blend",
+        "a": 46,
+        "b": 47,
+        "weight": 42
+      }
+    },
+    {
+      "name": "walk direction",
+      "operation": {
+        "kind": "blend",
+        "a": 45,
+        "b": 48,
+        "weight": 5
+      }
+    },
+    {
+      "name": "run_backward",
+      "operation": {
+        "kind": "clip",
+        "clip": "run_backward",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "run",
+      "operation": {
+        "kind": "clip",
+        "clip": "run",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "run backward/forward",
+      "operation": {
+        "kind": "blend",
+        "a": 50,
+        "b": 51,
+        "weight": 41
+      }
+    },
+    {
+      "name": "run_left",
+      "operation": {
+        "kind": "clip",
+        "clip": "run_left",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "run_right",
+      "operation": {
+        "kind": "clip",
+        "clip": "run_right",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "run left/right",
+      "operation": {
+        "kind": "blend",
+        "a": 53,
+        "b": 54,
+        "weight": 42
+      }
+    },
+    {
+      "name": "run direction",
+      "operation": {
+        "kind": "blend",
+        "a": 52,
+        "b": 55,
+        "weight": 5
+      }
+    },
+    {
+      "name": "crouch_walk_backward",
+      "operation": {
+        "kind": "clip",
+        "clip": "crouch_walk_backward",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "crouch_walk",
+      "operation": {
+        "kind": "clip",
+        "clip": "crouch_walk",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "crouch_walk backward/forward",
+      "operation": {
+        "kind": "blend",
+        "a": 57,
+        "b": 58,
+        "weight": 41
+      }
+    },
+    {
+      "name": "crouch_walk_left",
+      "operation": {
+        "kind": "clip",
+        "clip": "crouch_walk_left",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "crouch_walk_right",
+      "operation": {
+        "kind": "clip",
+        "clip": "crouch_walk_right",
+        "progress": 2,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "crouch_walk left/right",
+      "operation": {
+        "kind": "blend",
+        "a": 60,
+        "b": 61,
+        "weight": 42
+      }
+    },
+    {
+      "name": "crouch_walk direction",
+      "operation": {
+        "kind": "blend",
+        "a": 59,
+        "b": 62,
+        "weight": 5
+      }
+    },
+    {
+      "name": "Walk to run",
+      "operation": {
+        "kind": "blend",
+        "a": 49,
+        "b": 56,
+        "weight": 1
+      }
+    },
+    {
+      "name": "idle",
+      "operation": {
+        "kind": "clip",
+        "clip": "idle",
+        "progress": null,
+        "speed": 1,
+        "looping": true,
+        "events": null
+      }
+    },
+    {
+      "name": "Standing locomotion",
+      "operation": {
+        "kind": "blend",
+        "a": 65,
+        "b": 64,
+        "weight": 0
+      }
+    },
+    {
+      "name": "crouch_idle",
+      "operation": {
+        "kind": "clip",
+        "clip": "crouch_idle",
+        "progress": null,
+        "speed": 1,
+        "looping": true,
+        "events": null
+      }
+    },
+    {
+      "name": "Crouched locomotion",
+      "operation": {
+        "kind": "blend",
+        "a": 67,
+        "b": 63,
+        "weight": 0
+      }
+    },
+    {
+      "name": "Stance transition",
+      "operation": {
+        "kind": "blend",
+        "a": 66,
+        "b": 68,
+        "weight": 6
+      }
+    },
+    {
+      "name": "airborne",
+      "operation": {
+        "kind": "clip",
+        "clip": "airborne",
+        "progress": null,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "airborne_crouch",
+      "operation": {
+        "kind": "clip",
+        "clip": "airborne_crouch",
+        "progress": null,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "Airborne stance",
+      "operation": {
+        "kind": "blend",
+        "a": 70,
+        "b": 71,
+        "weight": 6
+      }
+    },
+    {
+      "name": "Ground to airborne",
+      "operation": {
+        "kind": "blend",
+        "a": 69,
+        "b": 72,
+        "weight": 7
+      }
+    },
+    {
+      "name": "seated",
+      "operation": {
+        "kind": "clip",
+        "clip": "seated",
+        "progress": null,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "driving",
+      "operation": {
+        "kind": "clip",
+        "clip": "driving",
+        "progress": null,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "Seated hands",
+      "operation": {
+        "kind": "blend",
+        "a": 74,
+        "b": 75,
+        "weight": 10
+      }
+    },
+    {
+      "name": "Feet to seat",
+      "operation": {
+        "kind": "blend",
+        "a": 73,
+        "b": 76,
+        "weight": 9
+      }
+    },
+    {
+      "name": "Weapon in hand",
+      "operation": {
+        "kind": "curve",
+        "input": 9,
+        "points": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "rifle_idle",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_shrug",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "knife_idle",
+      "operation": {
+        "kind": "clip",
+        "clip": "knife_idle",
+        "progress": null,
+        "speed": 1,
+        "looping": true,
+        "events": null
+      }
+    },
+    {
+      "name": "idle weapon pose",
+      "operation": {
+        "kind": "blend",
+        "a": 79,
+        "b": 80,
+        "weight": 8
+      }
+    },
+    {
+      "name": "fire",
+      "operation": {
+        "kind": "clip",
+        "clip": "fire",
+        "progress": 15,
+        "speed": 1,
+        "looping": false,
+        "events": 18
+      }
+    },
+    {
+      "name": "knife_attack",
+      "operation": {
+        "kind": "clip",
+        "clip": "knife_attack",
+        "progress": 15,
+        "speed": 1,
+        "looping": false,
+        "events": 19
+      }
+    },
+    {
+      "name": "fire weapon pose",
+      "operation": {
+        "kind": "blend",
+        "a": 82,
+        "b": 83,
+        "weight": 8
+      }
+    },
+    {
+      "name": "equip",
+      "operation": {
+        "kind": "clip",
+        "clip": "equip",
+        "progress": 17,
+        "speed": 1,
+        "looping": false,
+        "events": 21
+      }
+    },
+    {
+      "name": "knife_equip",
+      "operation": {
+        "kind": "clip",
+        "clip": "knife_equip",
+        "progress": 17,
+        "speed": 1,
+        "looping": false,
+        "events": 22
+      }
+    },
+    {
+      "name": "equip weapon pose",
+      "operation": {
+        "kind": "blend",
+        "a": 85,
+        "b": 86,
+        "weight": 8
+      }
+    },
+    {
+      "name": "reload",
+      "operation": {
+        "kind": "clip",
+        "clip": "reload",
+        "progress": 16,
+        "speed": 1,
+        "looping": false,
+        "events": 20
+      }
+    },
+    {
+      "name": "Upper body actions",
+      "operation": {
+        "kind": "stateMachine",
+        "initial": "idle",
+        "states": [
+          {
+            "name": "idle",
+            "pose": 81
+          },
+          {
+            "name": "fire",
+            "pose": 84
+          },
+          {
+            "name": "equip",
+            "pose": 87
+          },
+          {
+            "name": "reload",
+            "pose": 88
+          }
+        ],
+        "transitions": [
+          {
+            "from": "idle",
+            "to": "equip",
+            "condition": 14,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "idle",
+            "to": "reload",
+            "condition": 13,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "idle",
+            "to": "fire",
+            "condition": 12,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "fire",
+            "to": "equip",
+            "condition": 14,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "fire",
+            "to": "reload",
+            "condition": 13,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "fire",
+            "to": "idle",
+            "condition": 11,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "equip",
+            "to": "reload",
+            "condition": 13,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "equip",
+            "to": "fire",
+            "condition": 12,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "equip",
+            "to": "idle",
+            "condition": 11,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "reload",
+            "to": "equip",
+            "condition": 14,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "reload",
+            "to": "fire",
+            "condition": 12,
+            "equals": true,
+            "duration": 0.06
+          },
+          {
+            "from": "reload",
+            "to": "idle",
+            "condition": 11,
+            "equals": true,
+            "duration": 0.06
+          }
+        ]
+      }
+    },
+    {
+      "name": "Upper body layer",
+      "operation": {
+        "kind": "maskedBlend",
+        "a": 77,
+        "b": 89,
+        "weight": 78,
+        "mask": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "emote_wave",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_wave",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "emote_salute",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_salute",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "emote_cheer",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_cheer",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "emote_point",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_point",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "emote_shrug",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_shrug",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "emote_dance",
+      "operation": {
+        "kind": "clip",
+        "clip": "emote_dance",
+        "progress": 40,
+        "speed": 1,
+        "looping": false,
+        "events": null
+      }
+    },
+    {
+      "name": "Emotes",
+      "operation": {
+        "kind": "stateMachine",
+        "initial": "emote_wave",
+        "states": [
+          {
+            "name": "emote_wave",
+            "pose": 91
+          },
+          {
+            "name": "emote_salute",
+            "pose": 92
+          },
+          {
+            "name": "emote_cheer",
+            "pose": 93
+          },
+          {
+            "name": "emote_point",
+            "pose": 94
+          },
+          {
+            "name": "emote_shrug",
+            "pose": 95
+          },
+          {
+            "name": "emote_dance",
+            "pose": 96
+          }
+        ],
+        "transitions": [
+          {
+            "from": "emote_wave",
+            "to": "emote_salute",
+            "condition": 34,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_wave",
+            "to": "emote_cheer",
+            "condition": 35,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_wave",
+            "to": "emote_point",
+            "condition": 36,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_wave",
+            "to": "emote_shrug",
+            "condition": 37,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_wave",
+            "to": "emote_dance",
+            "condition": 38,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_salute",
+            "to": "emote_wave",
+            "condition": 33,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_salute",
+            "to": "emote_cheer",
+            "condition": 35,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_salute",
+            "to": "emote_point",
+            "condition": 36,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_salute",
+            "to": "emote_shrug",
+            "condition": 37,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_salute",
+            "to": "emote_dance",
+            "condition": 38,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_cheer",
+            "to": "emote_wave",
+            "condition": 33,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_cheer",
+            "to": "emote_salute",
+            "condition": 34,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_cheer",
+            "to": "emote_point",
+            "condition": 36,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_cheer",
+            "to": "emote_shrug",
+            "condition": 37,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_cheer",
+            "to": "emote_dance",
+            "condition": 38,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_point",
+            "to": "emote_wave",
+            "condition": 33,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_point",
+            "to": "emote_salute",
+            "condition": 34,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_point",
+            "to": "emote_cheer",
+            "condition": 35,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_point",
+            "to": "emote_shrug",
+            "condition": 37,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_point",
+            "to": "emote_dance",
+            "condition": 38,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_shrug",
+            "to": "emote_wave",
+            "condition": 33,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_shrug",
+            "to": "emote_salute",
+            "condition": 34,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_shrug",
+            "to": "emote_cheer",
+            "condition": 35,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_shrug",
+            "to": "emote_point",
+            "condition": 36,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_shrug",
+            "to": "emote_dance",
+            "condition": 38,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_dance",
+            "to": "emote_wave",
+            "condition": 33,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_dance",
+            "to": "emote_salute",
+            "condition": 34,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_dance",
+            "to": "emote_cheer",
+            "condition": 35,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_dance",
+            "to": "emote_point",
+            "condition": 36,
+            "equals": true,
+            "duration": 0.15
+          },
+          {
+            "from": "emote_dance",
+            "to": "emote_shrug",
+            "condition": 37,
+            "equals": true,
+            "duration": 0.15
+          }
+        ]
+      }
+    },
+    {
+      "name": "Emote over body",
+      "operation": {
+        "kind": "blend",
+        "a": 90,
+        "b": 97,
+        "weight": 39
+      }
+    },
+    {
+      "name": "Aim torso",
+      "operation": {
+        "kind": "rig",
+        "pose": 98,
+        "operation": "torso_aim",
+        "targets": {
+          "aim_target": 23
+        },
+        "influence": 24
+      }
+    },
+    {
+      "name": "Limit torso",
+      "operation": {
+        "kind": "rig",
+        "pose": 99,
+        "operation": "torso_limit",
+        "targets": {}
+      }
+    },
+    {
+      "name": "Live weapon offset",
+      "operation": {
+        "kind": "transformOffset",
+        "pose": 100,
+        "node": 13,
+        "translation": [
+          27,
+          28,
+          29
+        ],
+        "rotation": [
+          30,
+          31,
+          32
+        ]
+      }
+    },
+    {
+      "name": "Reload grip release",
+      "operation": {
+        "kind": "curve",
+        "input": 16,
+        "points": [
+          [
+            0,
+            1
+          ],
+          [
+            0.1,
+            1
+          ],
+          [
+            0.2,
+            0
+          ],
+          [
+            0.75,
+            0
+          ],
+          [
+            0.9,
+            1
+          ],
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "name": "Grip recovery",
+      "operation": {
+        "kind": "spring",
+        "target": 102,
+        "frequency": 24,
+        "scale": 1
+      }
+    },
+    {
+      "name": "right grip before IK",
+      "operation": {
+        "kind": "nodeTransform",
+        "pose": 101,
+        "node": 21,
+        "space": "model"
+      }
+    },
+    {
+      "name": "right grip position",
+      "operation": {
+        "kind": "position",
+        "transform": 104
+      }
+    },
+    {
+      "name": "right pole before IK",
+      "operation": {
+        "kind": "nodeTransform",
+        "pose": 101,
+        "node": 10,
+        "space": "model"
+      }
+    },
+    {
+      "name": "right pole position",
+      "operation": {
+        "kind": "position",
+        "transform": 106
+      }
+    },
+    {
+      "name": "right hand IK",
+      "operation": {
+        "kind": "rig",
+        "pose": 101,
+        "operation": "right_ik",
+        "targets": {
+          "right_position": 105,
+          "right_pole": 107
+        },
+        "influence": null
+      }
+    },
+    {
+      "name": "right hand orientation",
+      "operation": {
+        "kind": "rig",
+        "pose": 108,
+        "operation": "right_orientation",
+        "targets": {
+          "right_orientation": 104
+        },
+        "influence": null
+      }
+    },
+    {
+      "name": "right constraint weight",
+      "operation": {
+        "kind": "blend",
+        "a": 101,
+        "b": 109,
+        "weight": 25
+      }
+    },
+    {
+      "name": "left grip before IK",
+      "operation": {
+        "kind": "nodeTransform",
+        "pose": 101,
+        "node": 19,
+        "space": "model"
+      }
+    },
+    {
+      "name": "left grip position",
+      "operation": {
+        "kind": "position",
+        "transform": 111
+      }
+    },
+    {
+      "name": "left pole before IK",
+      "operation": {
+        "kind": "nodeTransform",
+        "pose": 101,
+        "node": 8,
+        "space": "model"
+      }
+    },
+    {
+      "name": "left pole position",
+      "operation": {
+        "kind": "position",
+        "transform": 113
+      }
+    },
+    {
+      "name": "left hand IK",
+      "operation": {
+        "kind": "rig",
+        "pose": 110,
+        "operation": "left_ik",
+        "targets": {
+          "left_position": 112,
+          "left_pole": 114
+        },
+        "influence": 103
+      }
+    },
+    {
+      "name": "left hand orientation",
+      "operation": {
+        "kind": "rig",
+        "pose": 115,
+        "operation": "left_orientation",
+        "targets": {
+          "left_orientation": 111
+        },
+        "influence": 103
+      }
+    },
+    {
+      "name": "left constraint weight",
+      "operation": {
+        "kind": "blend",
+        "a": 110,
+        "b": 116,
+        "weight": 26
+      }
+    },
+    {
+      "name": "Output",
+      "operation": {
+        "kind": "output",
+        "pose": 117
+      }
+    }
+  ],
+  "output": 118
+}

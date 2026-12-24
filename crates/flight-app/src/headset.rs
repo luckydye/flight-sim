@@ -3,6 +3,7 @@
 //! not on Apple platforms or the web).
 use super::{bench, hands, place, App, Display, Opened, STICK_DEADZONE, XR_FAR, XR_NEAR};
 use cheet_renderer::{wgpu, Frame, Renderer};
+use flight_cockpit::people::People;
 use flight_cockpit::AircraftModelSet;
 use glam::{Mat4, Vec3};
 use std::path::Path;
@@ -37,11 +38,13 @@ impl App {
         renderer.set_depth_prepass(true);
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
         let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
         Ok(Opened {
             window,
             renderer,
             models,
+            people,
             world,
             hud: None,
             display: Display::Headset(Headset { controllers, xr }),
@@ -56,11 +59,13 @@ impl App {
         let mut renderer = Renderer::new(device, queue, format, width, height)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
         let world = flight_cockpit::world::World::build(&mut renderer, place().as_deref())?;
         Ok(Opened {
             window,
             renderer,
             models,
+            people,
             world,
             hud: None,
             display: Display::Bench { eyes },

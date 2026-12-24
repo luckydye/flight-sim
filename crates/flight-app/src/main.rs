@@ -38,10 +38,11 @@ use cheet_renderer::{
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::PLUNGER_TRAVEL;
+use flight_cockpit::people::{People, View};
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, Propeller, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Shown, Stride, Weather, FIXED_DT};
+use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Person, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
 use std::path::Path;
@@ -132,6 +133,7 @@ struct Opened {
     // Dropped before `display`, whose headset session owns the device's images.
     renderer: Renderer,
     models: AircraftModelSet,
+    people: People,
     /// Terrain, scenery and the airfield, built once.
     world: flight_cockpit::world::World,
     /// The readouts over the view on a screen; a headset has none.
@@ -147,6 +149,7 @@ struct App {
     link: Option<online::Link>,
     /// Every other aircraft, as this frame draws it.
     others: Vec<Shown>,
+    people: Vec<Person>,
     /// The propellers: its own aircraft's, then each of the others'.
     propellers: Vec<Propeller>,
     /// Where the pilot looks and walks, for the ticks to come.
@@ -319,6 +322,7 @@ impl App {
             sim,
             link: None,
             others: Vec::new(),
+            people: Vec::new(),
             propellers: vec![Propeller::default()],
             stride: Stride::default(),
             board: false,
@@ -479,6 +483,7 @@ impl App {
         renderer.set_render_scale(scale)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+        let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
         // Built a step a frame from the first, so the window opens at once.
         self.loading = Some(flight_cockpit::world::WorldLoader::new(place().as_deref()));
         let world = flight_cockpit::world::World::empty();
@@ -486,6 +491,7 @@ impl App {
             window,
             renderer,
             models,
+            people,
             world,
             hud: Some(cheet_hud::Hud::new(hud_fonts()?)),
             display: Display::Desktop { surface, config },
@@ -667,6 +673,7 @@ impl App {
         let share = self.accumulator / FIXED_DT;
         self.sim.observe(share);
         self.others = self.sim.others(share);
+        self.people = self.sim.people(share);
         self.propellers.resize(1 + self.others.len(), Propeller::default());
         let states = std::iter::once(&self.sim.state).chain(self.others.iter().map(|other| &other.state));
         for (propeller, state) in self.propellers.iter_mut().zip(states) {
@@ -962,6 +969,15 @@ impl App {
             }
             let eye = self.sim.state.position + self.view_offset();
             opened.world.instances(self.sim.state.position, eye, &mut self.instances);
+        }
+        let view = match (&self.photo, self.sim.on_foot()) {
+            (Some(_), _) => View::Outside,
+            // The engine's yaw turns the other way.
+            (None, true) => View::Foot { yaw: -self.head_yaw },
+            (None, false) => View::Seat,
+        };
+        if let Some(opened) = self.window.as_mut() {
+            opened.people.draw(&mut opened.renderer, &self.people, self.sim.id, view, self.sim.state.position, elapsed, self.accumulator / FIXED_DT)?;
         }
 
         self.options.time = elapsed;

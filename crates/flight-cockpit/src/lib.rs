@@ -1,7 +1,8 @@
 //! Cockpit interaction primitives, instrument readouts, and greybox geometry.
 //!
-//! The crate is split into four layers:
+//! The crate is split into five layers:
 //! - [`assets`]: optional real `.cheetmesh` parts loaded from `assets/cessna-172`.
+//! - [`people`]: the pilots, in their seats and on foot.
 //! - [`interactions`]: controller- and desktop-drivable physical controls
 //!   (yoke, throttle/mixture slides, trim wheel, flap detents, toggle switches).
 //! - [`instruments`]: pure mappings from [`flight_core::Instruments`] to gauge
@@ -13,6 +14,7 @@ pub mod assets;
 pub mod geometry;
 pub mod instruments;
 pub mod interactions;
+pub mod people;
 pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};
