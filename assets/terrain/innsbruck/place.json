@@ -1,5 +1,8 @@
 {
   "name": "Innsbruck (LOWI)",
+  "lat": 47.2602,
+  "lon": 11.344,
+  "heading": 81.0,
   "size": 481,
   "step": 50.0,
   "half_extent": 12000.0,
@@ -8,7 +11,6 @@
     "levels": 4,
     "cells": 60
   },
-  "detail": 10,
   "detail_area": [
     -800.0,
     -2400.0,

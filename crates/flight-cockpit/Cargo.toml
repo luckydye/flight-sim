@@ -6,8 +6,11 @@ description = "Cockpit interaction primitives, instrument readouts, and greybox 
 
 [dependencies]
 flight-core = { path = "../flight-core" }
+cheet-core.workspace = true
 cheet-renderer.workspace = true
 cheet-scene.workspace = true
 glam.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The aerial imagery's tiles.
+jpeg-decoder = { version = "0.3", default-features = false }

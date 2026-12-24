@@ -9,24 +9,19 @@ Downloads and caches, under assets/terrain/cache:
   - imagery: Esri World Imagery tiles.
 
 Writes assets/terrain/<place>/:
-  - tile-<level>-<row>-<col>.cheetmesh: the ground as a quadtree, the whole
-    place at level 0 down to 3 km leaves, each tile the same 60 cells across
-    with its own satellite texture and a skirt, in engine coordinates;
-  - reflect.cheetmesh: the ground, untextured, coloured by the
-    imagery, for the traced reflections alone;
-  - heights.bin + place.json: the same ground as a height grid for the flight
-    model.
+  - heights.bin + place.json: the ground as a height grid, for the flight
+    model and for the game to build the meshes from, under the aerial imagery
+    it downloads itself (crates/flight-cockpit/src/imagery.rs);
+  - forest.bin, water.bin, buildings.bin: what stands and lies on it.
 
 Engine frame: metres, +X right of the runway heading, +Y up, -Z along the
 heading (the takeoff direction), Y = 0 at the runway, whose centre lies at
 z = RUNWAY_CENTER_Z so the aircraft's start on the greybox runway is on it.
 The runway and the land around it are flattened to Y = 0.
 
-The downloaded imagery is © Esri and its providers: keep it local; the
-outputs are ignored by git.
+The downloaded imagery is © Esri and its providers: keep it local.
 """
 import bpy
-import gzip
 import json
 import math
 import struct
@@ -46,23 +41,11 @@ STEP = 50.0          # Height grid spacing, metres.
 # The ground's quadtree: TILE_LEVELS levels, the place at level 0 and four
 # times as many tiles each level down, every tile TILE_CELLS height cells
 # across, so a level's samples lie twice as far apart as the next one's.
-# Leaves keep every sample and the imagery's resolution.
 TILE_LEVELS = 4
 TILE_CELLS = 60
-LEAF_TEXTURE = 1024
-TILE_TEXTURE = 512
-# A tile's skirt hangs this many of its own cells below its edge, covering
-# the cracks where a coarser neighbour's edge cuts straight across samples.
-SKIRT_CELLS = 2.0
-# The reflections' stand-in keeps every REFLECT_STRIDE'th sample: every one,
-# as the water is laid over them, so the river's banks averaged across it
-# never stand above its surface in a mirror.
-REFLECT_STRIDE = 1
 # Around the runway, sharper imagery in square patches, cut out of the chunks
 # beneath: half its width across the runway, and how far past its ends.
-DETAIL_ZOOM = 18
 DETAIL_PATCH = 800.0
-DETAIL_TEXTURE = 2048
 DETAIL_HALF_WIDTH = 800.0
 DETAIL_OVERRUN = 600.0
 RUNWAY_CENTER_Z = -600.0
@@ -199,72 +182,6 @@ def heights(place):
     return y.astype(np.float32), elevation
 
 
-def octahedral(n):
-    n = n / np.abs(n).sum(axis=-1, keepdims=True)
-    u, v = n[..., 0].copy(), n[..., 1].copy()
-    neg = n[..., 2] < 0
-    su, sv = np.where(u >= 0, 1, -1), np.where(v >= 0, 1, -1)
-    u2, v2 = (1 - np.abs(n[..., 1])) * su, (1 - np.abs(n[..., 0])) * sv
-    u, v = np.where(neg, u2, u), np.where(neg, v2, v)
-    return np.floor(np.stack([u, v], -1) * 32767 + 0.5).astype(np.int16)
-
-
-def write_chunk(path, grid, normals, x_axis, z_axis, texture, keep=None, skirt=0.0, colors=None):
-    """One chunk as a CHEETMSH v3 file: a regular grid, one material, textured
-    or (texture None) coloured per vertex by colors (rows x cols x 3, sRGB).
-    A skirt hangs that far below the grid's edge."""
-    rows, cols = grid.shape
-    x, z = np.meshgrid(x_axis, z_axis)
-    positions = np.stack([x, grid, z], -1).reshape(-1, 3).astype(np.float32)
-    size_x, size_z = x_axis[-1] - x_axis[0], z_axis[-1] - z_axis[0]
-    uv = np.stack([(x - x_axis[0]) / size_x, (z - z_axis[0]) / size_z], -1).reshape(-1, 2).astype(np.float32)
-    normal = octahedral(normals.reshape(-1, 3))
-    color = np.full((len(positions), 4), 255, np.uint8)
-    color[:, 3] = 0
-    if colors is not None:
-        color[:, :3] = colors.reshape(-1, 3)
-    r, c = np.meshgrid(np.arange(rows - 1), np.arange(cols - 1), indexing="ij")
-    a = (r * cols + c).ravel()
-    if keep is not None:
-        a = a[keep.ravel()]
-    b, cc, d = a + cols, a + cols + 1, a + 1
-    # Counter-clockwise seen from above: a (x0,z0), b (x0,z1), c (x1,z1).
-    indices = np.stack([a, b, cc, a, cc, d], -1).astype(np.uint32).ravel()
-    if skirt > 0:
-        # The edge, once round, and a copy of it dropped by skirt: a strip
-        # wound both ways, so it shows from either side.
-        ring = np.concatenate([np.arange(cols), np.arange(1, rows) * cols + cols - 1,
-                               (rows - 1) * cols + np.arange(cols - 2, -1, -1), np.arange(rows - 2, 0, -1) * cols])
-        low = len(positions) + np.arange(len(ring))
-        dropped = positions[ring].copy()
-        dropped[:, 1] -= skirt
-        positions = np.concatenate([positions, dropped])
-        uv, normal, color = (np.concatenate([v, v[ring]]) for v in (uv, normal, color))
-        i, j, i2, j2 = ring, low, np.roll(ring, -1), np.roll(low, -1)
-        strip = np.stack([i, j, i2, i2, j, j2, i, i2, j, i2, j2, j], -1).astype(np.uint32).ravel()
-        indices = np.concatenate([indices, strip])
-    tangent = octahedral(np.tile([[1.0, 0.0, 0.0]], (len(positions), 1)))
-    sign = np.ones(len(positions), dtype=np.int8)
-    bounds = list(positions.min(0)) + list(positions.max(0))
-    material = dict(
-        baseColor=[1, 1, 1, 1], roughness=0.95, metallic=0, normalScale=1, emissive=[0, 0, 0],
-        alphaCutoff=0, baseColorTexture=0 if texture is not None else -1, normalTexture=-1, metallicRoughnessTexture=-1,
-        emissiveTexture=-1, transmissionTexture=-1, transmission=[1, 1, 1], transmissionStrength=0,
-        windAmplitude=0, cuticle=0, cuticleRoughness=0.25, water=False, overlay=False, doubleSided=False,
-    )
-    if texture is None:
-        pixels, textures = b"", []
-    else:
-        pixels = np.concatenate([texture, np.full(texture.shape[:2] + (1,), 255, np.uint8)], -1).tobytes()
-        textures = [dict(width=texture.shape[1], height=texture.shape[0], name=path.stem, offset=0, length=len(pixels))]
-    meta = json.dumps(dict(materials=[material], textures=textures), separators=(",", ":")).encode()
-    header = struct.pack("<8s6I6f2I", b"CHEETMSH", 3, 4, len(positions), len(indices), 0, 0, *bounds, len(meta), len(pixels))
-    body = b"".join([header, positions.tobytes(), uv.tobytes(), normal.tobytes(), tangent.tobytes(),
-                     sign.tobytes(), color.tobytes(), indices.tobytes(), meta, pixels])
-    path.write_bytes(gzip.compress(body, 6, mtime=0))
-    print(f"[mesh] {path.name}: {len(positions)} vertices, {len(indices) // 3} triangles", flush=True)
-
-
 def detail_area(place):
     """The sharp patches' rectangle, snapped out to whole patches on the
     height grid (which runs from -half in STEP)."""
@@ -275,18 +192,6 @@ def detail_area(place):
     x0, x1 = snap(-DETAIL_HALF_WIDTH, DETAIL_HALF_WIDTH)
     z0, z1 = snap(RUNWAY_CENTER_Z - place.length / 2 - DETAIL_OVERRUN, RUNWAY_CENTER_Z + place.length / 2 + DETAIL_OVERRUN)
     return x0, x1, z0, z1
-
-
-def texture_for(place, imagery, ox, oy, zoom, xa, za, size):
-    texture = np.empty((size, size, 3), np.uint8)
-    u = xa[0] + (np.arange(size) + 0.5) / size * (xa[-1] - xa[0])
-    for band in range(0, size, 256):
-        v = za[0] + (np.arange(band, band + 256) + 0.5) / size * (za[-1] - za[0])
-        x, z = np.meshgrid(u, v)
-        lat, lon = place.lat_lon(x, z)
-        px, py = mercator(lat, lon, zoom)
-        texture[band:band + 256] = np.clip(bilinear(imagery, px - ox, py - oy), 0, 255).astype(np.uint8)
-    return texture
 
 
 # The forest map: where trees stand, read from the imagery's colour, over a
@@ -753,70 +658,19 @@ def main():
 
     grid, elevation = heights(place)
     n = grid.shape[0]
-    axis = np.linspace(-place.half, place.half, n)
-    gz, gx = np.gradient(grid, STEP)
-    normals = np.stack([-gx, np.ones_like(grid), -gz], -1)
-    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
     (out / "heights.bin").write_bytes(grid.astype("<f4").tobytes())
     (out / "place.json").write_text(json.dumps(dict(
-        name=places[key]["name"], size=n, step=STEP, half_extent=place.half,
+        name=places[key]["name"], lat=place.lat, lon=place.lon,
+        heading=places[key]["heading"], size=n, step=STEP, half_extent=place.half,
         elevation=elevation, tiles=dict(levels=TILE_LEVELS, cells=TILE_CELLS)), indent=2) + "\n")
 
     dx0, dx1, dz0, dz1 = detail_area(place)
     imagery, ox, oy = mosaic(place, IMAGE_ZOOM, IMAGE_URL, "imagery", raw=False)
-    for old in [*out.glob("terrain-*.cheetmesh"), *out.glob("tile-*.cheetmesh")]:
-        old.unlink()
     assert (n - 1) % (TILE_CELLS << (TILE_LEVELS - 1)) == 0, "the height grid must split into whole tiles"
-    for level in range(TILE_LEVELS):
-        across = 1 << level
-        span = (n - 1) // across
-        stride = span // TILE_CELLS
-        leaf = level == TILE_LEVELS - 1
-        for tz in range(across):
-            for tx in range(across):
-                rows = slice(tz * span, (tz + 1) * span + 1, stride)
-                cols = slice(tx * span, (tx + 1) * span + 1, stride)
-                xa, za = axis[cols], axis[rows]
-                texture = texture_for(place, imagery, ox, oy, IMAGE_ZOOM, xa, za, LEAF_TEXTURE if leaf else TILE_TEXTURE)
-                keep = None
-                if leaf:
-                    # Cells under the sharp patches are theirs: the game
-                    # always draws the leaves around them.
-                    mx, mz = (xa[:-1] + xa[1:]) / 2, (za[:-1] + za[1:]) / 2
-                    inside_x = (mx > dx0) & (mx < dx1)
-                    inside_z = (mz > dz0) & (mz < dz1)
-                    keep = ~(inside_z[:, None] & inside_x[None, :])
-                write_chunk(out / f"tile-{level}-{tz}-{tx}.cheetmesh", grid[rows, cols], normals[rows, cols], xa, za,
-                            texture, keep, skirt=SKIRT_CELLS * STEP * stride)
-    # The reflections' stand-in: no texture, each vertex the imagery's mean
-    # colour around it (a picture of the place, averaged down to cells
-    # about the vertices' spacing, read between them).
-    picture = texture_for(place, imagery, ox, oy, IMAGE_ZOOM, axis[[0, -1]], axis[[0, -1]], 2048).astype(np.float32)
-    block = 8
-    picture = picture.reshape(2048 // block, block, 2048 // block, block, 3).mean((1, 3))
-    samples = axis[::REFLECT_STRIDE]
-    at = np.arange(len(samples)) / (len(samples) - 1) * picture.shape[0]
-    py, px = np.meshgrid(at, at, indexing="ij")
-    colors = np.clip(bilinear(picture, px, py), 0, 255).astype(np.uint8)
-    every = slice(0, n, REFLECT_STRIDE)
-    write_chunk(out / "reflect.cheetmesh", grid[every, every], normals[every, every], samples, samples, None, colors=colors)
     (out / "forest.bin").write_bytes(forest_map(place, imagery, ox, oy, grid).tobytes())
     (out / "water.bin").write_bytes(water_map(place, imagery, ox, oy).tobytes())
 
-    detail, dox, doy = mosaic(place, DETAIL_ZOOM, IMAGE_URL, "imagery", raw=False, area=(dx0, dx1, dz0, dz1))
-    cells = int(round(DETAIL_PATCH / STEP))
-    patches = 0
-    for pz in np.arange(dz0, dz1 - 1, DETAIL_PATCH):
-        for px in np.arange(dx0, dx1 - 1, DETAIL_PATCH):
-            c0 = int(round((px + place.half) / STEP))
-            r0 = int(round((pz + place.half) / STEP))
-            rows, cols = slice(r0, r0 + cells + 1), slice(c0, c0 + cells + 1)
-            xa, za = axis[cols], axis[rows]
-            texture = texture_for(place, detail, dox, doy, DETAIL_ZOOM, xa, za, DETAIL_TEXTURE)
-            write_chunk(out / f"detail-{patches}.cheetmesh", grid[rows, cols], normals[rows, cols], xa, za, texture)
-            patches += 1
     info = json.loads((out / "place.json").read_text())
-    info["detail"] = patches
     info["detail_area"] = [dx0, dz0, dx1, dz1]
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)

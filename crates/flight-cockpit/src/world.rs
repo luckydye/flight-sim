@@ -7,9 +7,11 @@ use crate::geometry::{
     build_world_airport_landmarks, build_world_markings, build_world_runway, build_world_side_objects,
     push_ground_rect, Pose, C_TAXIWAY, C_YELLOW, RUNWAY_FAR_Z, RUNWAY_NEAR_Z,
 };
+use crate::ground::{Cover, Patch};
+use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
 use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Material, Renderer, Vertex};
 use flight_core::terrain::{
-    fbm, field_distance, ground_height, ground_normal, hash, lake_distance, LAKE_CENTER, LAKE_LEVEL,
+    fbm, field_distance, ground, ground_height, ground_normal, hash, lake_distance, LAKE_CENTER, LAKE_LEVEL,
     LAKE_RADII, TERRAIN_HALF_EXTENT,
 };
 use glam::{Mat4, Quat, Vec3};
@@ -71,8 +73,8 @@ pub struct World {
 /// samples lie at most 1/120 of the way to it apart.
 const SPLIT: f32 = 2.0;
 
-/// A real place's ground as tools/fetch_terrain.py writes it: a quadtree
-/// of tiles, the place at level 0, each level's tiles row by row.
+/// A real place's ground: a quadtree of tiles, the place at level 0, each
+/// level's tiles row by row.
 struct Terrain {
     half: f32,
     levels: Vec<Vec<u32>>,
@@ -175,8 +177,15 @@ impl Mesh {
     }
 }
 
-/// Terrain tiles uploaded in one loading step.
-const TILES_A_STEP: usize = 48;
+/// The ground's textures, pixels square: a tile's, a leaf's, which keeps the
+/// imagery's resolution, and a sharp patch's.
+const TILE_TEXTURE: usize = 512;
+const LEAF_TEXTURE: usize = 1024;
+const DETAIL_TEXTURE: usize = 2048;
+/// A tile's skirt hangs this many of its own cells below its edge.
+const SKIRT_CELLS: f32 = 2.0;
+/// The sharp patches' side, metres.
+const DETAIL_PATCH: f32 = 800.0;
 
 /// A world being built a step at a time, so a window can keep answering
 /// (and drawing) between the steps.
@@ -184,6 +193,8 @@ pub struct WorldLoader {
     place: Option<String>,
     dir: std::path::PathBuf,
     info: serde_json::Value,
+    /// What the ground is being covered with.
+    imagery: Option<Imagery>,
     stage: Stage,
     levels: Vec<Vec<u32>>,
     meshes: Vec<u32>,
@@ -196,6 +207,9 @@ enum Stage {
     Start,
     /// The next tile to load: its level and its index in that level.
     Tiles(usize, usize),
+    Reflection,
+    /// The next sharp patch around the airport.
+    Detail(usize),
     Airfield,
     Forest,
     Water,
@@ -205,12 +219,14 @@ enum Stage {
 impl WorldLoader {
     /// The world at place (a folder of assets/terrain, made by
     /// tools/fetch_terrain.py), or the generated one without. Its ground is
-    /// already open: see `flight_core::terrain::open_place`.
+    /// already open, and its imagery downloaded: see
+    /// `flight_core::terrain::open_place` and `crate::imagery::download`.
     pub fn new(place: Option<&str>) -> Self {
         Self {
             place: place.map(str::to_owned),
             dir: std::path::Path::new("assets/terrain").join(place.unwrap_or("")),
             info: serde_json::Value::Null,
+            imagery: None,
             stage: Stage::Start,
             levels: Vec::new(),
             meshes: Vec::new(),
@@ -222,8 +238,9 @@ impl WorldLoader {
     /// What the next step loads, for a loading screen.
     pub fn status(&self) -> String {
         match self.stage {
-            Stage::Start => "Terrain".into(),
-            Stage::Tiles(level, _) => format!("Terrain, level {}/{}", level + 1, self.levels.len().max(level + 1)),
+            Stage::Start => "Terrain (imagery: basemap.at)".into(),
+            Stage::Tiles(level, _) => format!("Terrain (imagery: basemap.at), level {}/{}", level + 1, self.levels.len().max(level + 1)),
+            Stage::Detail(_) => "Airport (imagery: basemap.at)".into(),
             stage => format!("{stage:?}"),
         }
     }
@@ -231,15 +248,6 @@ impl WorldLoader {
     fn read(&self, name: &str) -> Result<Vec<u8>, String> {
         let place = self.place.as_deref().unwrap_or("");
         std::fs::read(self.dir.join(name)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", self.dir.join(name).display()))
-    }
-
-    fn load(&self, renderer: &mut Renderer, name: &str, traced: bool) -> Result<u32, String> {
-        let file = self.read(name)?;
-        let mesh = cheet_scene::cheetmesh::decode(&file, &mut |name| Err(format!("no library {name}")))?;
-        let mesh = mesh.upload(renderer)?;
-        let id = crate::assets::next_mesh_id();
-        renderer.set_instance_mesh(id, if traced { mesh } else { mesh.untraced() })?;
-        Ok(id)
     }
 
     /// A map of `key` in place.json, read from `file`.
@@ -259,32 +267,60 @@ impl WorldLoader {
                 let info: serde_json::Value = serde_json::from_slice(&self.read("place.json")?).map_err(|e| e.to_string())?;
                 let levels = info["tiles"]["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
                 self.levels = vec![Vec::new(); levels];
+                self.imagery = Some(Imagery::new(Site::new(&info)?, areas(&info)?.0, PLACE_ZOOM));
                 self.info = info;
                 self.stage = Stage::Tiles(0, 0);
             }
-            Stage::Tiles(level, first) => {
+            Stage::Tiles(level, i) => {
+                let ground = ground();
                 let across = 1usize << level;
-                let last = (first + TILES_A_STEP).min(across * across);
-                for i in first..last {
-                    let id = self.load(renderer, &format!("tile-{level}-{}-{}.cheetmesh", i / across, i % across), false)?;
-                    self.levels[level].push(id);
-                }
-                self.stage = if last < across * across {
-                    Stage::Tiles(level, last)
+                let cells = number(&self.info["tiles"], "cells")? as usize;
+                let span = (ground.size - 1) / across;
+                let patch = Patch { row: i / across * span, column: i % across * span, cells, stride: span / cells };
+                let leaf = level + 1 == self.levels.len();
+                let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
+                let cover = Cover::Texture(imagery.picture(patch.area(&ground), if leaf { LEAF_TEXTURE } else { TILE_TEXTURE })?);
+                let skirt = SKIRT_CELLS * ground.step * patch.stride as f32;
+                // Cells under the sharp patches are theirs: they always draw
+                // with the leaves around them.
+                let cut = leaf.then_some(areas(&self.info)?.1);
+                let id = crate::ground::upload(renderer, &ground, patch, &cover, skirt, cut, false)?;
+                self.levels[level].push(id);
+                self.stage = if i + 1 < across * across {
+                    Stage::Tiles(level, i + 1)
                 } else if level + 1 < self.levels.len() {
                     Stage::Tiles(level + 1, 0)
                 } else {
-                    Stage::Airfield
+                    Stage::Reflection
                 };
             }
-            Stage::Airfield => {
+            Stage::Reflection => {
+                // The mountains a river or the glass shows: every sample of
+                // the ground, as the water is laid over them, so a river's
+                // banks never stand above its surface in a mirror.
+                let ground = ground();
+                let patch = Patch { row: 0, column: 0, cells: ground.size - 1, stride: 1 };
+                let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
+                let cover = Cover::Vertices(imagery.picture(patch.area(&ground), 2048)?.shrunk(8));
+                self.reflected = Some(crate::ground::upload(renderer, &ground, patch, &cover, 0.0, None, true)?);
+                self.imagery = Some(Imagery::new(Site::new(&self.info)?, areas(&self.info)?.1, DETAIL_ZOOM));
+                self.stage = Stage::Detail(0);
+            }
+            Stage::Detail(i) => {
                 // The sharp patches around the airport, cut out of the leaves.
-                for i in 0..number(&self.info, "detail")? as u64 {
-                    let id = self.load(renderer, &format!("detail-{i}.cheetmesh"), false)?;
-                    self.meshes.push(id);
-                }
-                // The mountains a river or the glass shows, coarse enough to trace.
-                self.reflected = self.load(renderer, "reflect.cheetmesh", true).ok();
+                let ground = ground();
+                let [x0, z0, x1, z1] = areas(&self.info)?.1;
+                let (columns, rows) = (((x1 - x0) / DETAIL_PATCH) as usize, ((z1 - z0) / DETAIL_PATCH) as usize);
+                let cell = |at: f32| ((at + ground.half_extent) / ground.step).round() as usize;
+                let cells = (DETAIL_PATCH / ground.step) as usize;
+                let patch = Patch { row: cell(z0) + i / columns * cells, column: cell(x0) + i % columns * cells, cells, stride: 1 };
+                let imagery = self.imagery.as_mut().expect("the last stage opened the imagery");
+                let cover = Cover::Texture(imagery.picture(patch.area(&ground), DETAIL_TEXTURE)?);
+                self.meshes.push(crate::ground::upload(renderer, &ground, patch, &cover, 0.0, None, false)?);
+                self.stage = if i + 1 < columns * rows { Stage::Detail(i + 1) } else { Stage::Airfield };
+            }
+            Stage::Airfield => {
+                self.imagery = None;
                 // Only the runway's paint: the imagery has the paving, taxiways,
                 // aprons and buildings.
                 let mut out = Vec::new();
@@ -327,8 +363,7 @@ impl WorldLoader {
                     }
                     eprintln!("Buildings: {count}");
                 }
-                let area = |i: usize| self.info["detail_area"][i].as_f64().map(|v| v as f32).ok_or("place.json: no detail_area".to_string());
-                let detail = [area(0)?, area(1)?, area(2)?, area(3)?];
+                let detail = areas(&self.info)?.1;
                 let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
                 return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take() }));
             }

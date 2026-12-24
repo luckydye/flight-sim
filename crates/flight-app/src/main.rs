@@ -45,7 +45,7 @@ use flight_cockpit::{
 use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Person, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use telemetry::TelemetryRecorder;
@@ -1364,11 +1364,22 @@ impl ApplicationHandler for App {
     }
 }
 
+/// The folder `assets` is in: the workspace root, wherever cargo runs from, or
+/// the binary's own where it was built with FLIGHT_PACKAGED set, to be handed out.
+fn assets_root() -> Result<PathBuf, String> {
+    if option_env!("FLIGHT_PACKAGED").is_none() {
+        return Ok(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")));
+    }
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(binary.parent().expect("a binary is in a folder").to_path_buf())
+}
+
 fn main() -> Result<(), String> {
-    // Assets are read relative to the workspace root, wherever cargo runs from.
-    std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).map_err(|e| e.to_string())?;
+    std::env::set_current_dir(assets_root()?).map_err(|e| e.to_string())?;
     if let Some(place) = place() {
-        flight_core::terrain::open_place(&Path::new("assets/terrain").join(place))?;
+        let dir = Path::new("assets/terrain").join(&place);
+        flight_cockpit::imagery::download(&dir)?;
+        flight_core::terrain::open_place(&dir)?;
     }
     let mut app = App::new();
     EventLoop::new()
