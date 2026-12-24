@@ -8,7 +8,7 @@
 
 use crate::geometry::{needle_vibration, PLUNGER_TRAVEL, RUDDER_PEDAL_TRAVEL};
 use crate::instruments::GaugeReadouts;
-use cheet_renderer::{AssetInstance, Renderer};
+use cheet_renderer::{AssetInstance, Renderer, Sweep};
 use cheet_scene::Assets;
 use flight_core::{ControlInput, Instruments};
 use glam::{Mat4, Quat, Vec3};
@@ -128,6 +128,23 @@ struct LoadedPart {
     axis: Vec3,
 }
 
+/// A propeller as a frame draws it.
+#[derive(Clone, Copy, Default)]
+pub struct Propeller {
+    /// Where it stands, radians.
+    pub angle: f32,
+    /// How far it turned to get there since the frame before, which blurs it.
+    pub turned: f32,
+}
+
+impl Propeller {
+    /// Turns it on by `dt` seconds at `rpm`.
+    pub fn advance(&mut self, rpm: f32, dt: f32) {
+        self.turned = rpm / 60.0 * std::f32::consts::TAU * dt;
+        self.angle = (self.angle + self.turned).rem_euclid(std::f32::consts::TAU);
+    }
+}
+
 /// The part meshes loaded from an asset directory and registered with a renderer.
 #[derive(Default)]
 pub struct AircraftModelSet {
@@ -244,6 +261,7 @@ impl AircraftModelSet {
         instruments: &Instruments,
         elapsed_s: f32,
         rpm: f32,
+        propeller: Propeller,
         out: &mut Vec<AssetInstance>,
     ) {
         let readouts = GaugeReadouts::from_instruments(instruments, rpm);
@@ -280,8 +298,7 @@ impl AircraftModelSet {
                     Mat4::from_translation(part.pivot)
                 }
                 PartKind::Propeller => {
-                    let angle = elapsed_s * (rpm.max(0.0) / 60.0) * std::f32::consts::TAU;
-                    Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(angle))
+                    Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(propeller.angle))
                 }
                 PartKind::YokeL | PartKind::YokeR => {
                     let placed = part.pivot + Vec3::new(0.0, 0.0, pitch * YOKE_PITCH_TRAVEL);
@@ -342,7 +359,8 @@ impl AircraftModelSet {
                 }
             };
             let transform = (orientation_matrix * local).to_cols_array();
-            out.push(AssetInstance::new(part.mesh_id, transform));
+            let sweep = (part.kind == PartKind::Propeller).then_some(Sweep { axis: [0.0, 0.0, 1.0], angle: propeller.turned });
+            out.push(AssetInstance { sweep, ..AssetInstance::new(part.mesh_id, transform) });
         }
     }
 }

@@ -38,7 +38,7 @@ use cheet_renderer::{
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::PLUNGER_TRAVEL;
 use flight_cockpit::{
-    build_cockpit_mesh, AircraftModelSet, DetentControl, Grab2Axis, Slide1D,
+    build_cockpit_mesh, AircraftModelSet, Propeller, DetentControl, Grab2Axis, Slide1D,
 };
 use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
@@ -146,6 +146,8 @@ struct App {
     link: Option<online::Link>,
     /// Every other aircraft, as this frame draws it.
     others: Vec<Shown>,
+    /// The propellers: its own aircraft's, then each of the others'.
+    propellers: Vec<Propeller>,
     /// Where the pilot looks and walks, for the ticks to come.
     stride: Stride,
     /// Asked for since the last tick: to get in or out, and to start over.
@@ -316,6 +318,7 @@ impl App {
             sim,
             link: None,
             others: Vec::new(),
+            propellers: vec![Propeller::default()],
             stride: Stride::default(),
             board: false,
             start_over: false,
@@ -663,6 +666,11 @@ impl App {
         let share = self.accumulator / FIXED_DT;
         self.sim.observe(share);
         self.others = self.sim.others(share);
+        self.propellers.resize(1 + self.others.len(), Propeller::default());
+        let states = std::iter::once(&self.sim.state).chain(self.others.iter().map(|other| &other.state));
+        for (propeller, state) in self.propellers.iter_mut().zip(states) {
+            propeller.advance(state.rpm, dt);
+        }
         self.turn_head();
         Ok(())
     }
@@ -935,9 +943,10 @@ impl App {
                 &self.sim.instruments,
                 elapsed,
                 self.sim.state.rpm,
+                self.propellers[0],
                 &mut self.instances,
             );
-            for other in &self.others {
+            for (other, propeller) in self.others.iter().zip(&self.propellers[1..]) {
                 opened.models.build_instances(
                     other.state.position - self.sim.state.position,
                     other.state.orientation,
@@ -946,6 +955,7 @@ impl App {
                     &other.instruments,
                     elapsed,
                     other.state.rpm,
+                    *propeller,
                     &mut self.instances,
                 );
             }

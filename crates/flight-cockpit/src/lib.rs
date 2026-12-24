@@ -15,7 +15,7 @@ pub mod instruments;
 pub mod interactions;
 pub mod world;
 
-pub use assets::{AircraftManifest, AircraftModelSet, PartSpec};
+pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};
 pub use geometry::{
     build_cockpit_mesh, build_model_cockpit_overlay, build_world_mesh, Pose, GAUGE_RADIUS, MATERIAL_MATTE, PANEL_FRONT_Z,
     PILOT_EYE, RUNWAY_FAR_Z, RUNWAY_HALF_WIDTH, RUNWAY_LENGTH, RUNWAY_NEAR_Z, RUNWAY_TOP_Y,
