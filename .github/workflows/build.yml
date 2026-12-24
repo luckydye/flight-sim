@@ -68,10 +68,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Every build of main is a release, numbered as its run is.
+  # Every build of main is a release, numbered as its run is, with the archives
+  # of whichever platforms built. With none there is nothing to release: it fails.
   release:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -91,5 +92,4 @@ jobs:
             --target "${{ github.sha }}" \
             --title "Build ${{ github.run_number }}" \
             --generate-notes \
-            archives/flight-sim-macos-arm64.tar.gz \
-            archives/flight-sim-windows-x64.zip
+            archives/*
