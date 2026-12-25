@@ -29,6 +29,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -194,44 +195,76 @@ def detail_area(place):
     return x0, x1, z0, z1
 
 
-# The forest map: where trees stand, read from the imagery's colour, over a
-# square this far out from the start, in cells this big. Each cell holds the
-# share of samples in it that look like woodland, 0 to 255.
+# The forest map: where trees stand, over a square this far out from the
+# start, in cells this big. Each cell holds the share of it under tree crowns,
+# 0 to 255: what Land Tirol's laser scan (see the buildings) finds standing
+# higher than a bush over the ground, less the buildings. The imagery's colour
+# can't tell a wood in shade from rock in shade.
 FOREST_HALF = 8000.0
 FOREST_CELL = 10.0
-# Above this height over the runway, no trees (the treeline, ~2000 m in the
-# Alps for a runway near 600 m).
-TREELINE = 1400.0
+FOREST_SUPERSAMPLE = 4
+# Crowns' heights, metres: lower is scrub and cars, higher is masts and cables.
+CROWN_HEIGHTS = (3.0, 55.0)
+# The scan in tiles this many degrees across (about 5.4 km), at about 5 m.
+CANOPY_TILE = (0.049, 0.07)
+CANOPY_PIXELS = (1090, 1060)
 
 
-def forest_map(place, imagery, ox, oy, grid):
+def building_rings(data):
+    """buildings.bin's footprints, each closed, as engine (x, z) arrays."""
+    magic, _, count = struct.unpack_from("<4sII", data)
+    assert magic == b"BLDG", "not a buildings.bin"
+    at, rings = 12, []
+    for _ in range(count):
+        points = struct.unpack_from("<H", data, at)[0]
+        at += struct.calcsize(BUILDING_RECORD)
+        ring = np.frombuffer(data, "<f4", points * 2, at).reshape(points, 2).astype(np.float64)
+        at += points * 8
+        rings.append((np.append(ring[:, 0], ring[0, 0]), np.append(ring[:, 1], ring[0, 1])))
+    return rings
+
+
+def canopy_tile(ti, tj):
+    """Where one tile of the laser scan finds crowns, top-down, bool."""
+    lat, lon = ti * CANOPY_TILE[0], tj * CANOPY_TILE[1]
+    ground, surface = (als_scan(CACHE / "als" / f"canopy-{kind}-{ti}-{tj}.tif", kind, lat, lon, CANOPY_TILE, CANOPY_PIXELS)
+                       for kind in (7, 8))
+    above = surface - ground
+    return (above > CROWN_HEIGHTS[0]) & (above < CROWN_HEIGHTS[1])
+
+
+def forest_map(place, buildings_data):
     n = int(round(2 * FOREST_HALF / FOREST_CELL))
+    fine, step = n * FOREST_SUPERSAMPLE, FOREST_CELL / FOREST_SUPERSAMPLE
+    h = FOREST_HALF
+    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    rows = range(math.floor(lat.min() / CANOPY_TILE[0]), math.floor(lat.max() / CANOPY_TILE[0]) + 1)
+    cols = range(math.floor(lon.min() / CANOPY_TILE[1]), math.floor(lon.max() / CANOPY_TILE[1]) + 1)
+    print(f"[forest] {len(rows) * len(cols)} scan tiles", flush=True)
+    with ThreadPoolExecutor(4) as pool:
+        strips = [[pool.submit(canopy_tile, ti, tj) for tj in cols] for ti in reversed(rows)]
+        scan = np.block([[tile.result() for tile in strip] for strip in strips])
+    top, left = (rows[-1] + 1) * CANOPY_TILE[0], cols[0] * CANOPY_TILE[1]
+    # Roofs, and the eaves around them.
+    roofs = fill_rings(building_rings(buildings_data), fine, FOREST_HALF, step)
+    eaves = roofs.copy()
+    eaves[1:] |= roofs[:-1]
+    eaves[:-1] |= roofs[1:]
+    eaves[:, 1:] |= roofs[:, :-1]
+    eaves[:, :-1] |= roofs[:, 1:]
+    centres = -FOREST_HALF + (np.arange(fine) + 0.5) * step
     out = np.zeros((n, n), np.uint8)
-    centres = -FOREST_HALF + (np.arange(n) + 0.5) * FOREST_CELL
-    # Nine samples a cell.
-    offsets = np.array([-1, 0, 1]) * FOREST_CELL / 3
-    for band in range(0, n, 200):
-        rows = centres[band:band + 200]
-        votes = np.zeros((len(rows), n), np.float32)
-        for dz in offsets:
-            for dx in offsets:
-                x, z = np.meshgrid(centres + dx, rows + dz)
-                lat, lon = place.lat_lon(x, z)
-                px, py = mercator(lat, lon, IMAGE_ZOOM)
-                c = bilinear(imagery, px - ox, py - oy)
-                r, g, b = c[..., 0], c[..., 1], c[..., 2]
-                light = (r + g + b) / 3
-                # Woodland: dark, and greener than it is red or blue. Meadow
-                # is as green but much lighter; shade on rock is as dark but
-                # grey; water is bluer.
-                woods = (light > 16) & (light < 76) & (g > r + 4) & (g > b + 2)
-                votes += woods
-        x, z = np.meshgrid(centres, rows)
-        gx = np.clip(((x + place.half) / STEP).astype(int), 0, grid.shape[1] - 1)
-        gz = np.clip(((z + place.half) / STEP).astype(int), 0, grid.shape[0] - 1)
-        votes[grid[gz, gx] > TREELINE] = 0
-        out[band:band + 200] = np.round(votes / 9 * 255).astype(np.uint8)
-    print(f"[forest] {np.count_nonzero(out > 128) * FOREST_CELL ** 2 / 1e6:.0f} km² of woodland", flush=True)
+    band = 100
+    for r in range(0, n, band):
+        part = slice(r * FOREST_SUPERSAMPLE, (r + band) * FOREST_SUPERSAMPLE)
+        x, z = np.meshgrid(centres, centres[part])
+        lat, lon = place.lat_lon(x, z)
+        iy = ((top - lat) / CANOPY_TILE[0] * CANOPY_PIXELS[0]).astype(int)
+        ix = ((lon - left) / CANOPY_TILE[1] * CANOPY_PIXELS[1]).astype(int)
+        crowns = scan[iy, ix] & ~eaves[part]
+        share = crowns.reshape(-1, FOREST_SUPERSAMPLE, n, FOREST_SUPERSAMPLE).mean((1, 3))
+        out[r:r + band] = np.round(share * 255).astype(np.uint8)
+    print(f"[forest] {out.sum() / 255 * FOREST_CELL ** 2 / 1e6:.0f} km² under trees", flush=True)
     return out
 
 
@@ -355,6 +388,8 @@ WATER_SUPERSAMPLE = 4
 # Written as buildings.bin, the footprints in engine (x, z), which the game
 # raises into walls and roofs.
 BUILDING_HALF = FOREST_HALF
+# Points, kind, roof, wall, eave, ridge, direction; the ring follows.
+BUILDING_RECORD = "<HBBBxfff"
 ALS_WCS = "https://gis.tirol.gv.at/arcgis/services/Service_Public/terrain/MapServer/WCSServer"
 # The scan in tiles this many degrees across (about 750 m), at about 1 m.
 ALS_TILE = (0.007, 0.01)
@@ -462,15 +497,19 @@ def building_footprints(place):
     return out
 
 
-def als_tile(key, kind, ti, tj):
-    """One tile of the laser scan's ground (7) or surface (8) model, heights
-    top-down, and its (lat top, lon left)."""
-    lat0, lon0 = ti * ALS_TILE[0], tj * ALS_TILE[1]
-    lat1, lon1 = lat0 + ALS_TILE[0], lon0 + ALS_TILE[1]
+def als_scan(path, kind, lat, lon, tile, pixels):
+    """The laser scan's ground (7) or surface (8) model over the box `tile`
+    degrees (lat, lon) across from its south-west corner, heights top-down,
+    cached at path."""
     url = (f"{ALS_WCS}?service=WCS&version=1.0.0&request=GetCoverage&coverage={kind}&crs=EPSG:4326&response_crs=EPSG:4326"
-           f"&bbox={lon0:.4f},{lat0:.4f},{lon1:.4f},{lat1:.4f}&width={ALS_PIXELS[1]}&height={ALS_PIXELS[0]}&format=GeoTIFF")
-    path = fetch(url, CACHE / "als" / f"{kind}-{ti}-{tj}.tif")
-    return read_tiff(path.read_bytes()), lat1, lon0
+           f"&bbox={lon:.4f},{lat:.4f},{lon + tile[1]:.4f},{lat + tile[0]:.4f}&width={pixels[1]}&height={pixels[0]}&format=GeoTIFF")
+    return read_tiff(fetch(url, path).read_bytes())
+
+
+def als_tile(key, kind, ti, tj):
+    """One of the buildings' scan tiles, and its (lat top, lon left)."""
+    lat, lon = ti * ALS_TILE[0], tj * ALS_TILE[1]
+    return als_scan(CACHE / "als" / f"{kind}-{ti}-{tj}.tif", kind, lat, lon, ALS_TILE, ALS_PIXELS), lat + ALS_TILE[0], lon
 
 
 def read_tiff(b):
@@ -628,7 +667,7 @@ def buildings(place, imagery, ox, oy):
             ax, az = engine_xz(place, lat.mean() + math.sin(angle) / metres_lat, lon.mean() + math.cos(angle) / metres_lon)
             cx, cz = engine_xz(place, lat.mean(), lon.mean())
             direction = math.atan2(float(az - cz), float(ax - cx)) + (0 if along else math.pi / 2)
-            records.append(struct.pack("<HBBBxff f", len(ring), kind, roof, wall, eave, ridge, direction) + ring.tobytes())
+            records.append(struct.pack(BUILDING_RECORD, len(ring), kind, roof, wall, eave, ridge, direction) + ring.tobytes())
         if done % 20 == 0:
             print(f"[buildings] {done + 1}/{len(by_tile)} scan tiles, {len(records)} buildings", flush=True)
     print(f"[buildings] {len(records)} buildings: {kinds[0]} flat, {kinds[1]} pitched", flush=True)
@@ -645,10 +684,20 @@ def buildings_only(key):
     print(f"[done] {out / 'buildings.bin'}", flush=True)
 
 
+def forest_only(key):
+    """Remake only forest.bin, around buildings.bin."""
+    places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
+    out = ROOT / "assets" / "terrain" / key
+    (out / "forest.bin").write_bytes(forest_map(Place(key, places[key]), (out / "buildings.bin").read_bytes()).tobytes())
+    print(f"[done] {out / 'forest.bin'}", flush=True)
+
+
 def main():
     key = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "innsbruck"
     if "--water" in sys.argv:
         return water_only(key)
+    if "--forest" in sys.argv:
+        return forest_only(key)
     if "--buildings" in sys.argv:
         return buildings_only(key)
     places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
@@ -667,7 +716,6 @@ def main():
     dx0, dx1, dz0, dz1 = detail_area(place)
     imagery, ox, oy = mosaic(place, IMAGE_ZOOM, IMAGE_URL, "imagery", raw=False)
     assert (n - 1) % (TILE_CELLS << (TILE_LEVELS - 1)) == 0, "the height grid must split into whole tiles"
-    (out / "forest.bin").write_bytes(forest_map(place, imagery, ox, oy, grid).tobytes())
     (out / "water.bin").write_bytes(water_map(place, imagery, ox, oy).tobytes())
 
     info = json.loads((out / "place.json").read_text())
@@ -675,8 +723,9 @@ def main():
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)
     (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
-    # Last, as the slowest: Overpass takes minutes a query.
+    # Late, as the slowest: Overpass takes minutes a query.
     (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
+    (out / "forest.bin").write_bytes(forest_map(place, (out / "buildings.bin").read_bytes()).tobytes())
     print(f"[done] {out}", flush=True)
 
 
