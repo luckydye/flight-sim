@@ -48,7 +48,9 @@ FRAMES = 12            # Impostor views along each side of the atlas.
 CELL = 256             # Texels along each view.
 SUPERSAMPLE = 2        # Each view is rendered this much finer, then averaged.
 OCCLUSION_SAMPLES = 16 # Cycles samples a texel of the occlusion bake.
-CROWN_SHADOW = 0.6     # How much of the occlusion darkens the impostor's colour.
+CROWN_SHADOW = 0.6     # How much of the occlusion darkens the impostor's colour,
+SKY_SHADOW = 0.4       # and how much its sky light: the real crown's keeps most.
+LEAF_ROUGHNESS = 0.9   # The impostor's too: glossier, the near trees turn sky blue.
 
 # ---------------------------------------------------------------------------
 # Painting
@@ -658,7 +660,7 @@ def bake(objects, centre, radius, name):
     occlusion = np.clip(atlases["occlusion"][..., 0], 0, 1)
     # The occlusion map, as glTF packs it: occlusion in red, roughness and
     # metalness left to the material's factors. It dims the sky's light.
-    packed = np.stack([occlusion, np.ones_like(occlusion), np.zeros_like(occlusion), np.ones_like(occlusion)], -1)
+    packed = np.stack([1 - SKY_SHADOW * (1 - occlusion), np.ones_like(occlusion), np.zeros_like(occlusion), np.ones_like(occlusion)], -1)
     # The sun's light inside the crown, which the real tree's own shadows
     # dim and the impostor's flat quad cannot: baked into the colour.
     color = atlases["color"].copy()
@@ -689,7 +691,7 @@ def write_impostor(path, color, second, packed):
         textures.append(dict(width=side, height=side, name=f"{path.stem}-{kind}", offset=offset, length=len(data)))
         offset += len(data)
     material = dict(
-        baseColor=[1, 1, 1, 1], roughness=0.9, metallic=0, normalScale=1, emissive=[0, 0, 0],
+        baseColor=[1, 1, 1, 1], roughness=LEAF_ROUGHNESS, metallic=0, normalScale=1, emissive=[0, 0, 0],
         alphaCutoff=0.5, baseColorTexture=0, normalTexture=1, metallicRoughnessTexture=2,
         emissiveTexture=-1, transmissionTexture=-1, transmission=[0.55, 0.75, 0.25], transmissionStrength=0.45,
         windAmplitude=0, cuticle=0, cuticleRoughness=0.35, water=False, overlay=False, doubleSided=True,
@@ -727,7 +729,7 @@ def main():
             spray = paint_leaves(rng, s["leaves"], s["twig"])
         else:
             spray = paint_spray(rng, s["needles"], s["twig"], **s["spray"])
-        foliage_mat = material(f"{name}-foliage", image(f"{name}-foliage", spray), True, 0.6)
+        foliage_mat = material(f"{name}-foliage", image(f"{name}-foliage", spray), True, LEAF_ROUGHNESS)
         bark_mat = material(f"{name}-bark", image(f"{name}-bark", paint_bark(rng, s["bark"], s["ridges"])), False, 0.9)
         bark, foliage = Parts(), Parts()
         s["build"](rng, bark, foliage)

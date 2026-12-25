@@ -805,9 +805,9 @@ fn water_level(water: &ForestMap, wet: &dyn Fn(usize, usize) -> bool, ground: &d
 
 /// The species tools/build_trees.py makes, as assets/trees names them.
 const SPECIES: [&str; 4] = ["spruce", "larch", "pine", "beech"];
-/// Within this many metres of the aircraft a tree is its real model; beyond,
-/// its impostor.
-const TREE_NEAR: f32 = 220.0;
+/// Within this many metres of the eye a tree is its real model; just past it
+/// (`impostor_model_fade`) that fades into its impostor.
+const TREE_NEAR: f32 = 180.0;
 /// The impostors' tiles, metres: a mesh each, culled whole.
 const FOREST_TILE: f32 = 1000.0;
 /// The real trees are found by cells this wide.
@@ -817,9 +817,13 @@ const TREE_CELL: f32 = 100.0;
 /// the vertical and its species.
 struct Tree {
     base: Vec3,
+    /// The middle of its crown, where its impostor stands.
+    middle: Vec3,
     scale: f32,
     turn: f32,
     species: usize,
+    /// Its shade of its species' colour, sRGB.
+    tint: f32,
 }
 
 /// The woods: every tree, drawn near as its species' model and far as
@@ -912,21 +916,22 @@ impl Forest {
                             2
                         };
                         let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
-                        let tree = Tree { base: Vec3::new(x, ground - 0.4, z), scale: tall / 20.0, turn: hash(gx, gz, 19) * TAU, species };
+                        let (base, scale, turn) = (Vec3::new(x, ground - 0.4, z), tall / 20.0, hash(gx, gz, 19) * TAU);
+                        let turned = Quat::from_rotation_y(turn);
                         // The impostor: every corner at the crown's centre, its UV
                         // the corner's signed half-size, which the shader turns
-                        // toward the view.
+                        // toward the view, and its tangent the tree's own X.
                         let (c, r) = shape(species);
-                        let at = tree.base + c * tree.scale;
-                        let half = r * tree.scale;
-                        let tint = Vec3::splat(0.85 + 0.15 * hash(gx, gz, 17));
+                        let middle = base + turned * c * scale;
+                        let half = r * scale;
+                        let tint = 0.85 + 0.15 * hash(gx, gz, 17);
                         let corner = |sx: f32, sy: f32| AssetVertex {
-                            position: at.to_array(),
+                            position: middle.to_array(),
                             normal: [0.0, 1.0, 0.0],
-                            color: tint.to_array(),
+                            color: [tint; 3],
                             material: 0.0,
                             uv: [sx * half, sy * half],
-                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            tangent: (turned * Vec3::X).extend(1.0).to_array(),
                         };
                         if mesh.parts.len() < SPECIES.len() {
                             mesh.parts.resize_with(SPECIES.len(), Vec::new);
@@ -934,7 +939,7 @@ impl Forest {
                         let part = &mut mesh.parts[species];
                         part.extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)]);
                         part.extend([corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
-                        trees.push(tree);
+                        trees.push(Tree { base, middle, scale, turn, species, tint });
                     }
                 }
                 if mesh.parts.iter().all(Vec::is_empty) {
@@ -964,20 +969,21 @@ impl Forest {
     /// the world is.
     fn instances(&self, aircraft: Vec3, eye: Vec3, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
         out.extend(self.tiles.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
-        let reach = (TREE_NEAR / TREE_CELL).ceil() as i32 + 1;
+        let reach = (TREE_NEAR * (1.0 + cheet_renderer::IMPOSTOR_FADE) / TREE_CELL).ceil() as i32 + 1;
         let (cx, cz) = ((eye.x / TREE_CELL).floor() as i32, (eye.z / TREE_CELL).floor() as i32);
         for z in cz - reach..=cz + reach {
             for x in cx - reach..=cx + reach {
                 let Some(list) = self.cells.get(&(x, z)) else { continue };
                 for &i in list {
                     let t = &self.trees[i as usize];
-                    // As the impostor measures it: from the crown's middle.
-                    let middle = t.base + Vec3::Y * 10.0 * t.scale;
-                    if middle.distance(eye) >= TREE_NEAR {
+                    let fade = cheet_renderer::impostor_model_fade(TREE_NEAR, t.middle.distance(eye));
+                    if fade <= 0.0 {
                         continue;
                     }
                     let m = Mat4::from_scale_rotation_translation(Vec3::splat(t.scale), Quat::from_rotation_y(t.turn), t.base - aircraft);
-                    out.push(AssetInstance::new(self.models[t.species], m.to_cols_array()));
+                    // An instance's tint is linear, the impostor's vertex colour sRGB.
+                    let shade = ((t.tint + 0.055) / 1.055).powf(2.4);
+                    out.push(AssetInstance { tint: [shade, shade, shade, 1.0], fade, ..AssetInstance::new(self.models[t.species], m.to_cols_array()) });
                 }
             }
         }
