@@ -8,6 +8,9 @@
 //! Hand poses come in the cockpit frame: metres from the pilot's eye, +x
 //! right, +y up, +z aft (toward the pilot), as `flight_cockpit::geometry`
 //! places the controls.
+//!
+//! On a screen the mouse works them instead (see `mouse`), by what
+//! [`pointed`] finds under the dot in the middle of the view.
 use cheet_renderer::Vertex;
 use flight_cockpit::geometry::{push_box, push_ring_z, Pose};
 use flight_cockpit::geometry::{
@@ -135,9 +138,10 @@ impl CockpitHands {
                         self.drag(handle, pose, &mut controls);
                         // Held, the ring follows the control.
                         let hand_at = pose.w_axis.truncate();
-                        self.reach[hand] = handles(hand_at, &controls)
+                        self.reach[hand] = handles(&controls)
                             .into_iter()
-                            .find(|(h, _, _)| *h == handle)
+                            .filter(|(h, _, _)| *h == handle)
+                            .min_by(|a, b| a.1.distance(hand_at).total_cmp(&b.1.distance(hand_at)))
                             .map(|(h, at, _)| (h, at));
                     }
                 }
@@ -157,44 +161,10 @@ impl CockpitHands {
         feedback
     }
 
-    /// The controls the cockpit model has no moving parts for (the master
-    /// rocker and the key), and a ring around what each hand can take: pale
-    /// within reach, bright while held. In the cockpit frame.
+    /// The switches, and a ring around what each hand can take. In the
+    /// cockpit frame.
     pub fn draw(&self, master: bool, magnetos: MagnetoSwitch, out: &mut Vec<Vertex>) {
-        // The rocker's top pressed in for on.
-        let tilt = if master { -0.35 } else { 0.35 };
-        let rocker = Pose::new(MASTER_SWITCH + Vec3::Z * 0.004, Quat::from_rotation_x(tilt));
-        push_box(
-            out,
-            rocker,
-            Vec3::ZERO,
-            Vec3::new(0.017, 0.011, 0.004),
-            Vec3::new(0.75, 0.06, 0.05),
-        );
-        push_box(
-            out,
-            rocker,
-            Vec3::new(0.0, 0.007, 0.0045),
-            Vec3::new(0.012, 0.0015, 0.0005),
-            Vec3::ONE,
-        );
-        // The key's bow, upright at Both and a step either way per position.
-        let turn = -(key_index(magnetos) as f32 - 3.0) * KEY_STEP;
-        let key = Pose::new(IGNITION_KEY + Vec3::Z * 0.008, Quat::from_rotation_z(turn));
-        push_box(
-            out,
-            key,
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0035, 0.004, 0.008),
-            Vec3::splat(0.55),
-        );
-        push_box(
-            out,
-            key,
-            Vec3::new(0.0, 0.0, 0.016),
-            Vec3::new(0.004, 0.014, 0.0025),
-            Vec3::new(0.15, 0.15, 0.17),
-        );
+        draw_switches(master, magnetos, out);
         for hand in 0..2 {
             let Some((handle, at)) = self.reach[hand] else {
                 continue;
@@ -203,25 +173,7 @@ impl CockpitHands {
             if self.held[hand].is_some() && !held {
                 continue;
             }
-            let radius = match handle {
-                Handle::Yoke => 0.045,
-                Handle::Trim => 0.075,
-                _ => 0.026,
-            };
-            let color = if held {
-                Vec3::new(1.0, 0.8, 0.15)
-            } else {
-                Vec3::new(0.2, 0.85, 1.0)
-            };
-            push_ring_z(
-                out,
-                &Pose::at(at + Vec3::Z * 0.012),
-                Vec3::ZERO,
-                radius,
-                radius + if held { 0.005 } else { 0.0025 },
-                32,
-                color,
-            );
+            draw_ring(handle, at, held, out);
         }
     }
 
@@ -307,6 +259,72 @@ impl CockpitHands {
     }
 }
 
+/// The controls the cockpit model has no moving parts for: the master rocker
+/// and the key. In the cockpit frame.
+pub fn draw_switches(master: bool, magnetos: MagnetoSwitch, out: &mut Vec<Vertex>) {
+    // The rocker's top pressed in for on.
+    let tilt = if master { -0.35 } else { 0.35 };
+    let rocker = Pose::new(MASTER_SWITCH + Vec3::Z * 0.004, Quat::from_rotation_x(tilt));
+    push_box(
+        out,
+        rocker,
+        Vec3::ZERO,
+        Vec3::new(0.017, 0.011, 0.004),
+        Vec3::new(0.75, 0.06, 0.05),
+    );
+    push_box(
+        out,
+        rocker,
+        Vec3::new(0.0, 0.007, 0.0045),
+        Vec3::new(0.012, 0.0015, 0.0005),
+        Vec3::ONE,
+    );
+    // The key's bow, upright at Both and a step either way per position.
+    let turn = -(key_index(magnetos) as f32 - 3.0) * KEY_STEP;
+    let key = Pose::new(IGNITION_KEY + Vec3::Z * 0.008, Quat::from_rotation_z(turn));
+    push_box(
+        out,
+        key,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0035, 0.004, 0.008),
+        Vec3::splat(0.55),
+    );
+    push_box(
+        out,
+        key,
+        Vec3::new(0.0, 0.0, 0.016),
+        Vec3::new(0.004, 0.014, 0.0025),
+        Vec3::new(0.15, 0.15, 0.17),
+    );
+}
+
+/// A ring around a control's handle: pale within reach, bright while held.
+pub fn draw_ring(handle: Handle, at: Vec3, held: bool, out: &mut Vec<Vertex>) {
+    let radius = ring_radius(handle);
+    let color = if held {
+        Vec3::new(1.0, 0.8, 0.15)
+    } else {
+        Vec3::new(0.2, 0.85, 1.0)
+    };
+    push_ring_z(
+        out,
+        &Pose::at(at + Vec3::Z * 0.012),
+        Vec3::ZERO,
+        radius,
+        radius + if held { 0.005 } else { 0.0025 },
+        32,
+        color,
+    );
+}
+
+fn ring_radius(handle: Handle) -> f32 {
+    match handle {
+        Handle::Yoke => 0.045,
+        Handle::Trim => 0.075,
+        _ => 0.026,
+    }
+}
+
 /// The hand's angle around the yoke's column, seen from the pilot's seat.
 fn hub_angle(pose: Mat4) -> f32 {
     (pose.w_axis.y - PILOT_YOKE_SHAFT.y).atan2(pose.w_axis.x - PILOT_YOKE_SHAFT.x)
@@ -325,7 +343,7 @@ fn twist(pose: Mat4) -> f32 {
 }
 
 /// The key's positions, counter-clockwise to clockwise.
-const KEY: [MagnetoSwitch; 5] = [
+pub const KEY: [MagnetoSwitch; 5] = [
     MagnetoSwitch::Off,
     MagnetoSwitch::Right,
     MagnetoSwitch::Left,
@@ -333,7 +351,7 @@ const KEY: [MagnetoSwitch; 5] = [
     MagnetoSwitch::Start,
 ];
 
-fn key_index(magnetos: MagnetoSwitch) -> usize {
+pub fn key_index(magnetos: MagnetoSwitch) -> usize {
     KEY.iter().position(|&m| m == magnetos).unwrap_or(0)
 }
 
@@ -346,7 +364,7 @@ fn wrap(angle: f32) -> f32 {
 /// its handle is.
 fn nearest(pose: Mat4, controls: &Controls) -> Option<(Handle, Vec3)> {
     let hand = pose.w_axis.truncate();
-    handles(hand, controls)
+    handles(controls)
         .into_iter()
         .map(|(handle, at, reach)| (handle, at, at.distance(hand) - reach))
         .filter(|(_, _, margin)| *margin <= 0.0)
@@ -354,9 +372,26 @@ fn nearest(pose: Mat4, controls: &Controls) -> Option<(Handle, Vec3)> {
         .map(|(handle, at, _)| (handle, at))
 }
 
-/// Every control's handle as it stands (the yoke's grip nearest `hand`),
-/// and how far from it a squeeze still takes it.
-fn handles(hand: Vec3, controls: &Controls) -> [(Handle, Vec3, f32); 7] {
+/// The control under the way the pilot looks (`look`, a unit vector from the
+/// eye), and where its handle is: the one whose ring the look passes through,
+/// or `held` wherever it has gone.
+pub fn pointed(look: Vec3, held: Option<Handle>, controls: &Controls) -> Option<(Handle, Vec3)> {
+    handles(controls)
+        .into_iter()
+        .map(|(handle, at, _)| {
+            let ahead = at.dot(look);
+            (handle, at, ahead, at.distance(look * ahead) - ring_radius(handle))
+        })
+        .filter(|&(handle, _, ahead, margin)| {
+            held.map_or(ahead > 0.0 && margin <= 0.0, |held| held == handle)
+        })
+        .min_by(|a, b| a.3.total_cmp(&b.3))
+        .map(|(handle, at, _, _)| (handle, at))
+}
+
+/// Every control's handle as it stands, the yoke's by both its grips, and how
+/// far from it a squeeze still takes it.
+fn handles(controls: &Controls) -> [(Handle, Vec3, f32); 8] {
     let [roll, pitch] = controls.yoke.value();
     let hub = Vec3::new(
         PILOT_YOKE_SHAFT.x,
@@ -364,14 +399,7 @@ fn handles(hand: Vec3, controls: &Controls) -> [(Handle, Vec3, f32); 7] {
         YOKE_HUB_Z + pitch * YOKE_PITCH_TRAVEL,
     );
     let turn = Quat::from_rotation_z(-roll * YOKE_ROLL_ANGLE);
-    let yoke = [
-        turn * YOKE_GRIP,
-        turn * (YOKE_GRIP * Vec3::new(-1.0, 1.0, 1.0)),
-    ]
-    .map(|grip| hub + grip)
-    .into_iter()
-    .min_by(|a, b| a.distance(hand).total_cmp(&b.distance(hand)))
-    .unwrap_or(hub);
+    let grip = |side: f32| hub + turn * (YOKE_GRIP * Vec3::new(side, 1.0, 1.0));
     let knob = |[x, y]: [f32; 2], value: f32| {
         Vec3::new(x, y, PANEL_FRONT_Z + 0.018 + value * PLUNGER_TRAVEL)
     };
@@ -383,7 +411,8 @@ fn handles(hand: Vec3, controls: &Controls) -> [(Handle, Vec3, f32); 7] {
         FLAP_HANDLE_Z,
     );
     [
-        (Handle::Yoke, yoke, YOKE_REACH),
+        (Handle::Yoke, grip(1.0), YOKE_REACH),
+        (Handle::Yoke, grip(-1.0), YOKE_REACH),
         (
             Handle::Throttle,
             knob(THROTTLE_POSITION, controls.throttle.value()),

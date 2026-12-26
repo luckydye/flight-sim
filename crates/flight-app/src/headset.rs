@@ -170,13 +170,7 @@ impl App {
             let controls = &self.sim.controls;
             self.cockpit_hands
                 .draw(controls.master_switch, controls.magnetos, &mut local);
-            let rotation = self.sim.state.orientation;
-            self.dynamic_verts
-                .extend(local.into_iter().map(|v| cheet_renderer::Vertex {
-                    position: (rotation * Vec3::from_array(v.position)).to_array(),
-                    normal: (rotation * Vec3::from_array(v.normal)).to_array(),
-                    ..v
-                }));
+            self.add_to_cockpit(local);
         }
         let lights = self.cabin_lights();
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);

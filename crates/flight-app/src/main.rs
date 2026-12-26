@@ -4,7 +4,8 @@
 //! floating-origin world around it. The simulation advances at the engine's
 //! fixed 60 Hz from an accumulator, drawn between ticks, and the camera rides at the pilot's eye, so the
 //! view rolls and pitches with the aircraft. Click to take the mouse for head
-//! look, Escape to give it back, C to recenter it.
+//! look, Escape to give it back, C to recenter it. With the mouse taken, look
+//! at a control so the dot is on it, and hold the left button to work it.
 //!
 //! Started with no arguments it opens on a menu, where the flight is set up;
 //! with any, it goes where they say.
@@ -27,7 +28,7 @@
 
 #[cfg(xr)]
 mod bench;
-// Without OpenXR only the flap lever's travel is used.
+// Without OpenXR nothing takes the controls by a hand's pose.
 #[cfg_attr(not(xr), allow(dead_code))]
 mod hands;
 #[cfg(xr)]
@@ -36,6 +37,7 @@ mod interface;
 mod launch;
 mod menu;
 mod meter;
+mod mouse;
 mod online;
 mod photo;
 mod telemetry;
@@ -232,6 +234,8 @@ struct App {
     window: Option<Opened>,
     held: HashSet<KeyCode>,
     captured: bool,
+    /// The control the mouse holds.
+    grip: Option<mouse::Grip>,
     head_yaw: f32,
     head_pitch: f32,
     /// Photo mode's free camera, over whichever of those it was entered from.
@@ -390,6 +394,7 @@ impl App {
             window: None,
             held: HashSet::new(),
             captured: false,
+            grip: None,
             head_yaw: look[0].to_radians(),
             head_pitch: look[1].to_radians(),
             photo: None,
@@ -554,6 +559,8 @@ impl App {
         window.set_cursor_visible(!captured);
         self.captured = captured;
         self.held.clear();
+        self.let_go();
+        self.refresh_hud();
         Ok(())
     }
 
@@ -619,7 +626,7 @@ impl App {
 
         if roll != 0.0 {
             self.yoke_roll = (self.yoke_roll + roll * YOKE_RATE * dt).clamp(-1.0, 1.0);
-        } else {
+        } else if !self.grip.is_some_and(|grip| grip.handle == hands::Handle::Yoke) {
             // Roll commands roll rate, so centering when A/D is released holds the current bank angle.
             let decay = 1.6 * dt;
             if self.yoke_roll.abs() <= decay {
@@ -730,6 +737,7 @@ impl App {
         self.was_seat = self.sim.seat;
         let on_foot = self.sim.on_foot();
         self.held.clear();
+        self.let_go();
         if self.sim.flying() {
             self.take_controls();
         }
@@ -979,6 +987,30 @@ impl App {
         (turned * eye, turned * (ahead * 13.0 - right * 2.6).normalize())
     }
 
+    /// Adds what is `local` to the cockpit to this frame, turned with the
+    /// aircraft.
+    fn add_to_cockpit(&mut self, local: Vec<Vertex>) {
+        let rotation = self.sim.state.orientation;
+        self.dynamic_verts.extend(local.into_iter().map(|vertex| Vertex {
+            position: (rotation * Vec3::from_array(vertex.position)).to_array(),
+            normal: (rotation * Vec3::from_array(vertex.normal)).to_array(),
+            ..vertex
+        }));
+    }
+
+    fn flip_master(&mut self) {
+        self.sim.controls.master_switch = !self.sim.controls.master_switch;
+        self.audio.trigger_switch_click();
+        self.refresh_hud();
+    }
+
+    fn turn_key(&mut self, magnetos: MagnetoSwitch) {
+        self.sim.controls.magnetos = magnetos;
+        self.sim.controls.ignition = magnetos != MagnetoSwitch::Off;
+        self.audio.trigger_switch_click();
+        self.refresh_hud();
+    }
+
     /// Rebuilds the world and cockpit meshes for this frame. The world is
     /// authored in absolute coordinates and shifted by the aircraft position;
     /// the cockpit is local to the pilot eye and only rotated, since the eye
@@ -1008,6 +1040,7 @@ impl App {
     /// world settings, and the cockpit's readouts. Laid out again as often as
     /// the readouts change, and whenever the window does.
     fn refresh_hud(&mut self) {
+        let dot = self.pointing();
         let Some(opened) = self.window.as_mut() else {
             return;
         };
@@ -1080,6 +1113,7 @@ impl App {
             theme: None,
             gauge: None,
             meter: None,
+            dot,
         };
         // The surface is sized in logical pixels: the HUD's are the same.
         hud.update(&model, config.width, config.height, 1.0);
@@ -1114,6 +1148,7 @@ impl App {
 
     /// Into photo mode from wherever the eye is, or back to it.
     fn toggle_photo(&mut self) {
+        self.let_go();
         if self.photo.take().is_some() {
             if self.in_cockpit() {
                 self.head_yaw = 0.0;
@@ -1131,6 +1166,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.let_go();
         // Back to how the game started: cold and dark, or running. Online the
         // server puts the aircraft back on its stand, always cold.
         if self.link.is_some() {
@@ -1328,6 +1364,9 @@ impl App {
         self.update()?;
         let dt = (self.last - before).as_secs_f32();
         let flying = matches!(self.stage, Stage::Fly);
+        if flying && self.in_cockpit() {
+            self.draw_mouse_controls();
+        }
         let lights = self.cabin_lights();
         let (seated, offset, beside) = (self.in_cockpit(), self.view_offset(), self.beside());
         let (physical, factor) = {
@@ -1462,6 +1501,8 @@ impl App {
                     _ => {}
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => self.take(),
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => self.let_go(),
             WindowEvent::Focused(false) if self.captured => self.capture(false)?,
             WindowEvent::KeyboardInput { event, .. } if !matches!(self.stage, Stage::Fly) => {
                 let (shift, shortcut) = (self.shift, self.shortcut);
@@ -1521,29 +1562,16 @@ impl App {
                         self.yoke_pitch = 0.0;
                         self.rudder = 0.0;
                     }
-                    (ElementState::Pressed, KeyCode::KeyK) if !event.repeat && self.sim.flying() => {
-                        self.sim.controls.master_switch = !self.sim.controls.master_switch;
-                        self.audio.trigger_switch_click();
-                        self.refresh_hud();
-                    }
+                    (ElementState::Pressed, KeyCode::KeyK) if !event.repeat && self.sim.flying() => self.flip_master(),
                     (ElementState::Pressed, KeyCode::KeyI) if !event.repeat && self.sim.flying() => {
-                        self.sim.controls.magnetos = match self.sim.controls.magnetos {
+                        self.turn_key(match self.sim.controls.magnetos {
                             MagnetoSwitch::Off => MagnetoSwitch::Right,
                             MagnetoSwitch::Right => MagnetoSwitch::Left,
                             MagnetoSwitch::Left => MagnetoSwitch::Both,
                             MagnetoSwitch::Both | MagnetoSwitch::Start => MagnetoSwitch::Off,
-                        };
-                        self.sim.controls.ignition =
-                            self.sim.controls.magnetos != MagnetoSwitch::Off;
-                        self.audio.trigger_switch_click();
-                        self.refresh_hud();
+                        });
                     }
-                    (ElementState::Pressed, KeyCode::KeyH) if !event.repeat && self.sim.flying() => {
-                        self.sim.controls.magnetos = MagnetoSwitch::Start;
-                        self.sim.controls.ignition = true;
-                        self.audio.trigger_switch_click();
-                        self.refresh_hud();
-                    }
+                    (ElementState::Pressed, KeyCode::KeyH) if !event.repeat && self.sim.flying() => self.turn_key(MagnetoSwitch::Start),
                     (ElementState::Released, KeyCode::KeyH) if self.sim.flying() => {
                         if self.sim.controls.magnetos == MagnetoSwitch::Start {
                             self.sim.controls.magnetos = MagnetoSwitch::Both;
@@ -1654,6 +1682,10 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.captured) {
+            if let Some(grip) = self.grip {
+                self.drag(grip, [delta.0 as f32, delta.1 as f32]);
+                return;
+            }
             self.head_yaw -= delta.0 as f32 * TURN;
             if self.in_cockpit() {
                 self.head_yaw = self.head_yaw.clamp(-HEAD_YAW_LIMIT, HEAD_YAW_LIMIT);
