@@ -363,9 +363,9 @@ impl Source {
     }
 
     /// Whether tiles of `size` have their own of `kind`, not a larger one for
-    /// them.
+    /// them: that would hide what smaller ones have.
     pub fn holds(&self, kind: Kind, size: usize) -> bool {
-        size >= crate::land::COMMON || !self.alike(kind, size)
+        size >= crate::land::COMMON || (0..=size).any(|size| !self.alike(kind, size))
     }
 
     /// Which of its looks `kind` has on tiles of `size`.

@@ -163,7 +163,7 @@ pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option
         Cover::Vertices(_) => None,
     };
     let mut material = Material { roughness: 0.95, alpha_cutoff: 0.0, double_sided: false, ..Default::default() };
-    material.detail = detail.map(|map| Detail { map: map.clone(), repeats: ((x1 - x0) / crate::detail::TILE).round() as u32 });
+    material.detail = detail.map(|map| Detail { map: map.clone(), repeats: ((x1 - x0) / crate::detail::TILE).round() as u32, width: crate::detail::TILE });
     material.textures[0] =
         texture.as_ref().map(|(picture, pixels)| TextureData { width: picture.width as u32, height: picture.height as u32, pixels });
     let mut vertices = corners.clone();

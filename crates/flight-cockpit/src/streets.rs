@@ -54,7 +54,7 @@ pub(crate) const LEVELS: [Level; 3] = [
     Level { longest: 10.0, strays: 0.02, sunk: 0.0, rank: 0.4, stacked: 0.1 },
     Level { longest: 32.0, strays: 0.05, sunk: 0.03, rank: 0.2, stacked: 0.1 },
     // Past here a street is a pixel wide or two, lost in the haze.
-    Level { longest: PIECE, strays: 0.3, sunk: 0.35, rank: 0.6, stacked: 0.0 },
+    Level { longest: PIECE, strays: 0.3, sunk: 0.35, rank: 15.0, stacked: 0.0 },
 ];
 /// The levels with what stands on and beside the streets.
 const NEAR: usize = 2;
