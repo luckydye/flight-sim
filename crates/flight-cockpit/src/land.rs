@@ -5,8 +5,7 @@ use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
 use crate::relief::Relief;
 use crate::streets::{self, PIECE};
 use crate::tiles::{Built, Kind, Tile, SMALLEST};
-use crate::world::{Mesh, TREE_NEAR, TREE_SUNK, TREE_HEIGHT, WALLS};
-use cheet_core::scenery::{normal_of, Building};
+use crate::world::{Mesh, TREE_NEAR, TREE_SUNK, TREE_HEIGHT};
 use cheet_core::terrain::Terrain;
 use cheet_renderer::wgpu::TextureView;
 use cheet_renderer::{AssetMesh, AssetVertex, Material, TextureData, TextureKind, Uploads};
@@ -37,8 +36,6 @@ pub(crate) const WOODED: usize = 1;
 const CLOSING: f32 = 1.2;
 /// A pixel, as a share of how far off it is.
 const PIXEL: f32 = 1.0 / 600.0;
-/// Roof colours, as tools/fetch_terrain.py's ROOF_PALETTE (sRGB).
-const ROOF_PALETTE: [[u8; 3]; 6] = [[150, 78, 58], [112, 74, 60], [92, 92, 96], [140, 142, 144], [175, 170, 160], [70, 68, 66]];
 
 /// What stands on a square as wide as the smallest tiles.
 #[derive(Default)]
@@ -86,6 +83,8 @@ pub(crate) struct Source {
     across: usize,
     /// Holds the streets' pictures.
     pictures: AssetMesh,
+    /// Holds the buildings'.
+    facades: AssetMesh,
 }
 
 impl Land {
@@ -150,7 +149,8 @@ impl Source {
             plots[at(lamp.at)].lamps.push(lamp);
         }
         let pictures = streets::pictures(&uploads)?;
-        Ok(Self { ground, scene, network, land, woods, uploads, plots, across, pictures })
+        let facades = crate::buildings::pictures(&uploads)?;
+        Ok(Self { ground, scene, network, land, woods, uploads, plots, across, pictures, facades })
     }
 
     /// The meshes of `tile`, on whichever thread asks.
@@ -208,22 +208,8 @@ impl Source {
     /// The walls and roofs, without what is less than half a pixel from as near
     /// as the tile is drawn.
     fn buildings(&self, tile: Tile, plots: &[&Plot]) -> Result<Option<AssetMesh>, String> {
-        let error = if tile.size <= SHAPED { 0.0 } else { Tile::within(tile.size - 1) * PIXEL / 2.0 };
-        let mut mesh = Mesh::default();
-        for &i in plots.iter().flat_map(|plot| &plot.buildings) {
-            let Some(building) = simpler(&self.scene.scenery.buildings[i as usize], error) else { continue };
-            let paint = &self.scene.paints[i as usize];
-            let raised = building.raise(self.ground);
-            let roof = Vec3::from_array(ROOF_PALETTE[paint.roof].map(f32::from)) / 255.0;
-            for (material, triangles, color) in [(0, raised.walls, WALLS[paint.wall % WALLS.len()]), (1, raised.roof, roof)] {
-                for corners in triangles {
-                    mesh.tri(material, corners.map(Vec3::from_array), [Vec3::from_array(normal_of(corners)).normalize(); 3], color);
-                }
-            }
-        }
-        // Walls face outward and roofs up: `Building::raise` winds them so.
-        let surface = |roughness| Material { roughness, double_sided: false, ..Default::default() };
-        mesh.build(&self.uploads, &[surface(0.9), surface(0.75)])
+        let error = if tile.size == 0 { 0.0 } else { Tile::within(tile.size - 1) * PIXEL / 2.0 };
+        crate::buildings::build(&self.uploads, &self.facades, self.scene, self.ground, plots.iter().flat_map(|plot| &plot.buildings).copied(), error)
     }
 
     /// The trees as impostors.
@@ -302,41 +288,6 @@ impl Woods {
         let atlases = sample.build(uploads, &textured)?.expect("the sample has a triangle");
         Ok(Self { shapes, atlases, materials })
     }
-}
-
-/// `building` with fewer corners, none of its outline further than `error`
-/// metres from where it was, its roof flat if it falls by less, and none of it
-/// if that is all there is of it.
-fn simpler(building: &Building, error: f32) -> Option<Building> {
-    let mut building = building.clone();
-    if error == 0.0 {
-        return Some(building);
-    }
-    let [low, high] = building.bounds();
-    if (high[0] - low[0]).max(high[1] - low[1]).max(building.ridge) < error {
-        return None;
-    }
-    if building.ridge - building.eave < error {
-        let height = (building.ridge + building.eave) / 2.0;
-        (building.eave, building.ridge) = (height, height);
-    }
-    let ring = &mut building.ring;
-    // Each corner takes at least one of them away.
-    while ring.len() > 4 {
-        let n = ring.len();
-        let away = |i: usize| {
-            let [before, at, after] = [ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]].map(glam::Vec2::from_array);
-            let along = after - before;
-            let share = ((at - before).dot(along) / along.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            at.distance(before + along * share)
-        };
-        let (least, i) = (0..n).map(|i| (away(i), i)).min_by(|a, b| a.0.total_cmp(&b.0)).expect("it has corners");
-        if least >= error {
-            break;
-        }
-        ring.remove(i);
-    }
-    Some(building)
 }
 
 /// A place's rivers and lakes in `area`: a sheet at the water's level, over the

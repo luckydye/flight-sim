@@ -368,8 +368,7 @@ impl Source {
     pub fn look(&self, kind: Kind, size: usize) -> usize {
         match kind {
             Kind::Water => 0,
-            Kind::Ground => size,
-            Kind::Buildings => size.max(1),
+            Kind::Ground | Kind::Buildings => size,
             Kind::Trees => size.max(crate::land::WOODED),
             Kind::Streets => crate::streets::level(size).unwrap_or(usize::MAX),
             Kind::Glow => size.min(crate::streets::GLOWS.len()),

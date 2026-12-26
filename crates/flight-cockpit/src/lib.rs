@@ -13,8 +13,10 @@
 //!   paint, built from [`cheet_renderer::Vertex`] with `material: 0.0`.
 
 pub mod assets;
+mod buildings;
 pub mod geometry;
 mod detail;
+mod facades;
 mod ground;
 pub mod imagery;
 pub mod instruments;

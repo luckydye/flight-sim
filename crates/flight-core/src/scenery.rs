@@ -36,11 +36,31 @@ pub struct Look {
     pub tint: [f32; 3],
 }
 
-/// Which of the wall and roof colours a building has.
+/// What a building is used as, which says how its walls look, as
+/// tools/fetch_terrain.py numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    House,
+    Apartment,
+    OldTown,
+    Office,
+    Hall,
+    /// Of boards.
+    Shed,
+    /// Walls without windows: garages, and churches.
+    Plain,
+}
+
+impl Use {
+    pub const ALL: [Self; 7] = [Self::House, Self::Apartment, Self::OldTown, Self::Office, Self::Hall, Self::Shed, Self::Plain];
+}
+
+/// How a building looks: its colours are sRGB.
 #[derive(Clone, Copy, Debug)]
 pub struct Paint {
-    pub wall: usize,
-    pub roof: usize,
+    pub used: Use,
+    pub wall: [f32; 3],
+    pub roof: [f32; 3],
 }
 
 /// The scenery, and how to draw it: a look for each tree, and a paint for each
@@ -177,7 +197,7 @@ fn post(lamp: &Lamp) -> Building {
 }
 
 /// Whether `at` lies inside the footprint `ring` (even-odd).
-fn covers(ring: &[[f32; 2]], at: [f32; 2]) -> bool {
+pub fn covers(ring: &[[f32; 2]], at: [f32; 2]) -> bool {
     let crossed = |(i, a): (usize, &[f32; 2])| {
         let b = ring[(i + 1) % ring.len()];
         (a[1] > at[1]) != (b[1] > at[1]) && at[0] < a[0] + (b[0] - a[0]) * (at[1] - a[1]) / (b[1] - a[1])
@@ -194,19 +214,25 @@ fn read_buildings(bytes: &[u8]) -> Result<(Vec<Building>, Vec<Paint>), String> {
     }
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(bad);
     let f32_at = |at: usize| u32_at(at).map(f32::from_bits);
+    let version = u32_at(4)?;
+    if version != 2 {
+        return Err(format!("buildings.bin: version {version}, not 2 (run tools/fetch_terrain.py with --buildings)"));
+    }
     let (mut buildings, mut paints) = (Vec::new(), Vec::new());
     let mut at = 12;
     for _ in 0..u32_at(8)? {
-        let head = bytes.get(at..at + 6).ok_or_else(bad)?;
+        let head = bytes.get(at..at + 10).ok_or_else(bad)?;
         let corners = u16::from_le_bytes([head[0], head[1]]) as usize;
-        let (pitched, roof, wall) = (head[2] == 1, head[3] as usize, head[4] as usize);
-        let (eave, ridge, along) = (f32_at(at + 6)?, f32_at(at + 10)?, f32_at(at + 14)?);
-        at += 18;
+        let pitched = head[2] == 1;
+        let used = *Use::ALL.get(head[3] as usize).ok_or_else(|| format!("buildings.bin: no use is {}", head[3]))?;
+        let color = |from: usize| [0, 1, 2].map(|i| f32::from(head[from + i]) / 255.0);
+        let (eave, ridge, along) = (f32_at(at + 10)?, f32_at(at + 14)?, f32_at(at + 18)?);
+        at += 22;
         let ring = (0..corners).map(|i| Ok([f32_at(at + 8 * i)?, f32_at(at + 8 * i + 4)?])).collect::<Result<_, String>>()?;
         at += 8 * corners;
         // A roof hardly pitched is drawn flat.
         buildings.push(Building { ring, eave, ridge: if pitched && ridge > eave + 0.5 { ridge } else { eave }, along });
-        paints.push(Paint { wall, roof });
+        paints.push(Paint { used, roof: color(4), wall: color(7) });
     }
     Ok((buildings, paints))
 }

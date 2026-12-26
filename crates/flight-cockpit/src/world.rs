@@ -15,14 +15,6 @@ use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// Walls' colours, sRGB, as the renderer reads vertex colour.
-pub(crate) const WALLS: [Vec3; 4] = [
-    Vec3::new(0.86, 0.82, 0.74),
-    Vec3::new(0.80, 0.74, 0.62),
-    Vec3::new(0.90, 0.88, 0.84),
-    Vec3::new(0.74, 0.70, 0.66),
-];
-
 /// The world's meshes, registered with the renderer.
 pub struct World {
     /// What is always there.

@@ -226,8 +226,8 @@ CANOPY_PIXELS = (1090, 1060)
 
 def building_rings(data):
     """buildings.bin's footprints, each closed, as engine (x, z) arrays."""
-    magic, _, count = struct.unpack_from("<4sII", data)
-    assert magic == b"BLDG", "not a buildings.bin"
+    magic, version, count = struct.unpack_from("<4sII", data)
+    assert (magic, version) == (b"BLDG", 2), "not a buildings.bin of today's"
     at, rings = 12, []
     for _ in range(count):
         points = struct.unpack_from("<H", data, at)[0]
@@ -469,14 +469,92 @@ WATER_SUPERSAMPLE = 4
 # raises into walls and roofs.
 BUILDING_HALF = FOREST_HALF
 # Points, kind, roof, wall, eave, ridge, direction; the ring follows.
-BUILDING_RECORD = "<HBBBxfff"
+# Corners, kind (1 pitched), what it is used as, the roof's colour and the
+# walls', eave, ridge and the ridge's direction.
+BUILDING_RECORD = "<HBB3B3Bfff"
 ALS_WCS = "https://gis.tirol.gv.at/arcgis/services/Service_Public/terrain/MapServer/WCSServer"
 # The scan in tiles this many degrees across (about 750 m), at about 1 m.
 ALS_TILE = (0.007, 0.01)
 ALS_PIXELS = (780, 755)
-# Roof colours the imagery's are matched to (sRGB): tiled, weathered,
-# slate, metal, gravel, and the dark of a tar roof.
-ROOF_PALETTE = np.array([(150, 78, 58), (112, 74, 60), (92, 92, 96), (140, 142, 144), (175, 170, 160), (70, 68, 66)], np.float32)
+# What buildings are used as, which says how their walls look
+# (flight_core::scenery::Use), by their tag.
+HOUSE, APARTMENT, OLD_TOWN, OFFICE, HALL, SHED, PLAIN = range(7)
+USES = {
+    HOUSE: "detached house semidetached_house farm cabin allotment_house bungalow kindergarten",
+    OFFICE: "office commercial university school hospital college government public civic train_station transportation fire_station",
+    HALL: "industrial warehouse hangar sports_centre sports_hall retail supermarket parking grandstand greenhouse",
+    SHED: "shed hut barn farm_auxiliary stable cowshed sty carport roof",
+    PLAIN: "garage garages service container church chapel cathedral wayside_shrine wayside_chapel monastery castle tower transformer_tower "
+           "silo bridge ruins toilets kiosk bunker",
+}
+USE_OF = {tag: use for use, tags in USES.items() for tag in tags.split()}
+# Walls' colours (sRGB), paler than they look once the game grades them, those there are most of more than once.
+PASTELS = [(230, 224, 210), (224, 210, 179), (216, 196, 176), (210, 185, 173), (205, 209, 196), (201, 209, 214), (234, 233, 229), (213, 204, 189)]
+WHITES = [(238, 237, 232), (238, 237, 232), (233, 229, 218), (226, 220, 206), (231, 223, 199), (224, 221, 217)]
+GREYS = [(226, 226, 222), (208, 208, 206), (190, 192, 194), (232, 228, 218)]
+WOODS = [(141, 118, 97), (121, 104, 89), (103, 86, 72), (154, 140, 123)]
+WALL_COLOURS = {HOUSE: WHITES, APARTMENT: WHITES + PASTELS[:2], OLD_TOWN: PASTELS, OFFICE: GREYS, HALL: GREYS, SHED: WOODS, PLAIN: WHITES}
+# The named colours that walls and roofs are tagged with, as they weather.
+NAMED = dict(white=(241, 239, 236), yellow=(222, 205, 156), beige=(225, 218, 201), red=(160, 107, 97), grey=(178, 178, 177), gray=(178, 178, 177),
+             lightyellow=(234, 225, 195), green=(167, 181, 157), tan=(203, 188, 165), brown=(127, 105, 90), lightgrey=(212, 212, 211),
+             orange=(206, 169, 134), blue=(160, 176, 190), pink=(219, 193, 187), black=(60, 60, 61))
+
+
+def tagged_colour(text):
+    """The colour an OSM tag names, as it weathers, or None for one that isn't
+    known."""
+    text = (text or "").strip().lower()
+    if len(text) == 7 and text[0] == "#" and all(c in "0123456789abcdef" for c in text[1:]):
+        colour = np.array([int(text[i:i + 2], 16) for i in (1, 3, 5)], np.float32)
+        grey = colour.mean()
+        colour -= grey
+        return tuple(max(grey, 60) + colour * min(1, 30 / max(np.abs(colour).max(), 1)))
+    return NAMED.get(text)
+
+
+def building_use(tags, area, eave, pitched, joined):
+    """What a building's walls look like: by its tag, or else its size;
+    `joined` if it is built against another."""
+    tag = tags["building"]
+    use = USE_OF.get(tag)
+    if use is None:
+        if area < 40 and eave < 4:
+            use = SHED if pitched else PLAIN
+        elif eave < 8 and area < 400 and tag != "apartments":
+            use = HOUSE
+        elif eave < 11 and area > 1500 and tag != "apartments":
+            use = HALL
+        elif joined and pitched and eave > 8:
+            use = OLD_TOWN
+        elif area > 900 and tag not in ("apartments", "residential", "dormitory", "hotel"):
+            use = OFFICE
+        else:
+            use = APARTMENT
+    return use
+
+
+# Roofs of tiles (sRGB): of concrete or slate, and of clay.
+SLATE, CLAY = np.array([98, 95, 93]), np.array([142, 98, 82])
+
+
+def roof_colour(imagery, px, py, pitched):
+    """A roof's colour, by the imagery inside its footprint (its pixels').
+    Small ones are blurred into the gardens around them, so a pitched one is of
+    the tiles it is nearest to."""
+    x0, y0 = int(px.min()), int(py.min())
+    mask = polygon_mask(px - x0, py - y0, int(px.max()) + 1 - x0, int(py.max()) + 1 - y0)
+    inside = imagery[y0:y0 + mask.shape[0], x0:x0 + mask.shape[1]][mask].astype(np.float32)
+    if len(inside) == 0:
+        inside = bilinear(imagery, px.mean(keepdims=True), py.mean(keepdims=True))
+    # The darkest of it is in shadow.
+    light = inside.sum(1)
+    colour = inside[light >= np.median(light)].mean(0)
+    grey = max(colour.mean(), 1)
+    if pitched:
+        warm = np.clip(((colour[0] - colour[1]) / grey + 0.03) / 0.12, 0, 1)
+        return (SLATE + (CLAY - SLATE) * warm) * np.clip(grey / 165, 0.7, 1.1)
+    # Neither black in shadow nor white in the sun.
+    return np.clip(grey * 0.85, 70, 160) + (colour - grey) * 0.4
 
 
 def overpass(query, path, label, attempts=9):
@@ -648,8 +726,15 @@ def buildings(place, imagery, ox, oy):
             continue
         by_tile.setdefault((int(math.floor(lat.mean() / ALS_TILE[0])), int(math.floor(lon.mean() / ALS_TILE[1]))), []).append(k)
     print(f"[buildings] {len(footprints)} footprints, {sum(map(len, by_tile.values()))} in range over {len(by_tile)} scan tiles", flush=True)
+    # The walls that two buildings share, by their ends.
+    walls = {}
+    for lat, lon, _ in footprints:
+        ends = [(round(a, 6), round(o, 6)) for a, o in zip(lat, lon)]
+        for wall in {frozenset(pair) for pair in zip(ends, ends[1:])}:
+            walls[wall] = walls.get(wall, 0) + 1
     records = []
-    kinds = [0, 0, 0]
+    kinds = [0, 0]
+    uses = [0] * 7
     for done, ((ti, tj), members) in enumerate(sorted(by_tile.items())):
         try:
             (ground, top, left), (surface, _, _) = als_tile(place.key, 7, ti, tj), als_tile(place.key, 8, ti, tj)
@@ -727,15 +812,14 @@ def buildings(place, imagery, ox, oy):
                     eave = ridge = 7.0 if area > 60 else 3.0
                 kind = 0
             kinds[kind] += 1
-            # Roof colour: the imagery's mean over the footprint, matched to
-            # the palette.
+            ends = [(round(a, 6), round(o, 6)) for a, o in zip(lat, lon)]
+            joined = any(walls[frozenset(pair)] > 1 for pair in zip(ends, ends[1:]))
+            use = building_use(tags, area, eave, kind == 1, joined)
+            uses[use] += 1
             mx, my = mercator(lat, lon, IMAGE_ZOOM)
-            ix = np.clip((mx - ox).astype(int), 0, imagery.shape[1] - 1)
-            iy = np.clip((my - oy).astype(int), 0, imagery.shape[0] - 1)
-            box = imagery[iy.min():iy.max() + 1, ix.min():ix.max() + 1].reshape(-1, 3).astype(np.float32)
-            mean = box.mean(0) if len(box) else ROOF_PALETTE[2]
-            roof = int(np.argmin(np.sum((ROOF_PALETTE - mean) ** 2, 1) / np.maximum(ROOF_PALETTE.sum(1), 1)))
-            wall = k % 4
+            roof = tagged_colour(tags.get("roof:colour")) or roof_colour(imagery, mx - ox, my - oy, kind == 1)
+            colours = WALL_COLOURS[use]
+            wall = tagged_colour(tags.get("building:colour")) or colours[k * 7919 % 104729 % len(colours)]
             ring = np.stack([x, z], 1).astype("<f4")
             if np.allclose(ring[0], ring[-1]):
                 ring = ring[:-1]
@@ -747,11 +831,11 @@ def buildings(place, imagery, ox, oy):
             ax, az = engine_xz(place, lat.mean() + math.sin(angle) / metres_lat, lon.mean() + math.cos(angle) / metres_lon)
             cx, cz = engine_xz(place, lat.mean(), lon.mean())
             direction = math.atan2(float(az - cz), float(ax - cx)) + (0 if along else math.pi / 2)
-            records.append(struct.pack(BUILDING_RECORD, len(ring), kind, roof, wall, eave, ridge, direction) + ring.tobytes())
+            records.append(struct.pack(BUILDING_RECORD, len(ring), kind, use, *map(int, roof), *map(int, wall), eave, ridge, direction) + ring.tobytes())
         if done % 20 == 0:
             print(f"[buildings] {done + 1}/{len(by_tile)} scan tiles, {len(records)} buildings", flush=True)
-    print(f"[buildings] {len(records)} buildings: {kinds[0]} flat, {kinds[1]} pitched", flush=True)
-    return b"BLDG" + struct.pack("<II", 1, len(records)) + b"".join(records)
+    print(f"[buildings] {len(records)} buildings: {kinds[0]} flat, {kinds[1]} pitched; by use {uses}", flush=True)
+    return b"BLDG" + struct.pack("<II", 2, len(records)) + b"".join(records)
 
 
 # Streets: OpenStreetMap's ways (ODbL) as centre lines, which the game paves
