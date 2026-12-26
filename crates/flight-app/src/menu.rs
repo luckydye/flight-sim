@@ -1,7 +1,9 @@
 //! The menu a flight is set up in, and the card shown while it is made ready.
 //! [`Menu`] is what was chosen and what a key or click does to it;
-//! [`Menu::page`] and [`waiting`] only say how that looks.
-use crate::interface::{BODY, BUTTON, HEADING, OPTION, TITLE};
+//! [`Menu::page`] and [`waiting`] only say how that looks:
+//! like the radios in the aircraft's panel, black units screwed into a rack one
+//! over the other, with amber displays and push buttons whose lamps are lit.
+use crate::interface::{BODY, BUTTON, HEADING, LEGEND, OPTION, TITLE};
 use crate::launch::{Flight, Place};
 use layout_engine::constraint::NodeId;
 use layout_engine::document::{tab_sequence, Align, Document, Element, Extent, Hold, Justify, Layout, Role, Style};
@@ -12,12 +14,26 @@ use winit::keyboard::{Key, NamedKey};
 /// The most characters a field takes.
 const LONGEST: usize = 48;
 
-/// The aircraft's paint: its navy and gold, over the white of its fuselage.
-const NAVY: u32 = 0x0E1B30;
-const GOLD: u32 = 0xE0B64C;
-const WHITE: u32 = 0xF2F0EA;
-const HAZE: u32 = 0xA9B5C8;
-const WARNING: u32 = 0xFFB4A0;
+/// The rack behind the units, their painted faces, and what is let into those.
+const RACK: u32 = 0x0B0C0D;
+const FACE: u32 = 0x282A2D;
+const EDGE: u32 = 0x45484C;
+const WELL: u32 = 0x060707;
+/// A button's cap, and under the pointer.
+const CAP: u32 = 0x17181A;
+const CAP_HOVERED: u32 = 0x33363A;
+const ENGRAVED: u32 = 0xE9E6DC;
+/// A display's digits, lit and dimmed.
+const AMBER: u32 = 0xFFA83D;
+const DIMMED: u32 = 0x9A6426;
+const RED: u32 = 0xFF6B57;
+/// A button's lamp, lit and out.
+const LAMP: u32 = 0x7BE58F;
+const LAMP_OUT: u32 = 0x26302A;
+/// The button that flies, and under the pointer.
+const GO: u32 = 0xF0B23C;
+const GO_HOVERED: u32 = 0xFFC658;
+const SCREW: u32 = 0x74777A;
 const CARD: f64 = 424.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,35 +146,39 @@ impl Menu {
     pub fn page(&self, size: [f64; 2]) -> Page {
         let mut page = Page::default();
         let flight = &self.flight;
-        let card = page.card(size);
-        page.heading(card, "Cessna 172", TITLE);
+        let rack = page.rack(size);
+        page.nameplate(rack, "Cessna 172", TITLE);
 
-        let places: Vec<_> = self.places.iter().enumerate().map(|(i, place)| (place.name.as_str(), Action::Place(i), place.folder == flight.place)).collect();
-        page.choice(self, card, "Place", &places);
-        if flight.place != self.open {
-            page.note(card, "elsewhere", "Fly keeps this for the next start of the game.", HAZE);
+        let places = page.unit(rack, "Place", Some("Place"));
+        for (i, place) in self.places.iter().enumerate() {
+            page.line(self, places, &format!("place/{i}"), &place.name, place.folder == flight.place, Action::Place(i));
         }
-        page.choice(self, card, "Pilots", &[("Alone", Action::Together(false), !flight.together), ("Together", Action::Together(true), flight.together)]);
+        if flight.place != self.open {
+            page.note(places, "elsewhere", "Fly keeps this for the next start of the game.", ENGRAVED);
+        }
+        let pilots = page.unit(rack, "Pilots", Some("Pilots"));
+        page.choice(self, pilots, "Pilots", &[("Alone", Action::Together(false), !flight.together), ("Together", Action::Together(true), flight.together)]);
         if flight.together {
-            let fields = page.add(Some(card), "fields", Element { layout: column(6.0), ..Element::new("") });
-            page.field(self, fields, "Name", &flight.name, Field::Name);
-            page.field(self, fields, "Room", &flight.room, Field::Room);
-            page.field(self, fields, "Server", &flight.server, Field::Server);
+            page.field(self, pilots, "Name", &flight.name, Field::Name);
+            page.field(self, pilots, "Room", &flight.room, Field::Room);
+            page.field(self, pilots, "Server", &flight.server, Field::Server);
         }
         if cfg!(xr) {
-            page.choice(self, card, "View", &[("Screen", Action::Headset(false), !flight.headset), ("Headset", Action::Headset(true), flight.headset)]);
+            let view = page.unit(rack, "View", Some("View"));
+            page.choice(self, view, "View", &[("Screen", Action::Headset(false), !flight.headset), ("Headset", Action::Headset(true), flight.headset)]);
         }
+        let actions = page.unit(rack, "actions", None);
         if let Some(error) = &self.error {
-            page.note(card, "error", error, WARNING);
+            let display = page.display(actions, "error", false);
+            page.note(display, "error/text", error, RED);
         }
-
         let row = Layout::Row { gap: 8.0, justify: Justify::Start, align: Align::Stretch };
-        let row = page.add(Some(card), "actions", Element { layout: row, padding: [0.0, 6.0, 0.0, 0.0], ..Element::new("") });
-        let gold = if self.hovered == Some(Action::Fly) { 0xEFC966 } else { GOLD };
-        let fly = page.button(self, row, "fly", "Fly", BUTTON, hex(NAVY, 1.0), hex(gold, 1.0), Action::Fly);
+        let row = page.add(Some(actions), "actions/row", Element { layout: row, ..Element::new("") });
+        let lit = if self.hovered == Some(Action::Fly) { GO_HOVERED } else { GO };
+        let fly = page.button(self, row, "fly", "Fly", BUTTON, RACK, lit, Action::Fly);
         *page.document.element_mut(fly) = fluid(page.document.element(fly).clone(), 0);
-        let shade = if self.hovered == Some(Action::Quit) { 0.16 } else { 0.08 };
-        page.button(self, row, "quit", "Quit", BUTTON, hex(WHITE, 1.0), hex(WHITE, shade), Action::Quit);
+        let cap = if self.hovered == Some(Action::Quit) { CAP_HOVERED } else { CAP };
+        page.button(self, row, "quit", "Quit", BUTTON, ENGRAVED, cap, Action::Quit);
         page
     }
 }
@@ -166,9 +186,11 @@ impl Menu {
 /// What is shown at `title` while the flight there is made ready.
 pub fn waiting(size: [f64; 2], title: &str, status: &str) -> Page {
     let mut page = Page::default();
-    let card = page.card(size);
-    page.heading(card, title, HEADING);
-    page.note(card, "status", status, HAZE);
+    let rack = page.rack(size);
+    page.nameplate(rack, title, HEADING);
+    let unit = page.unit(rack, "waiting", None);
+    let display = page.display(unit, "status", false);
+    page.note(display, "status/text", status, AMBER);
     page
 }
 
@@ -200,67 +222,120 @@ impl Page {
         tab_sequence(&self.document).iter().map(|id| self.actions[id]).collect()
     }
 
-    /// The card on the left, beside the aircraft.
-    pub fn card(&mut self, size: [f64; 2]) -> NodeId {
+    /// The rack on the left, beside the aircraft.
+    pub fn rack(&mut self, size: [f64; 2]) -> NodeId {
         let root = self.add(None, "page", Element { size: size.map(Extent::px), ..Element::new("") });
-        let style = Style { fill: hex(NAVY, 0.88), border: hex(WHITE, 0.12), border_width: 1.0, radius: 16.0, shadow: 48.0, ..Style::NONE };
-        let card = Element {
+        let style = Style { fill: hex(RACK, 1.0), border: hex(EDGE, 0.5), border_width: 1.0, radius: 8.0, shadow: 48.0, ..Style::NONE };
+        let rack = Element {
             hold: [Hold::Start(48.0), Hold::Center(0.0)],
             size: [Extent::px(CARD), Extent::HUG],
-            padding: [28.0, 24.0, 28.0, 28.0],
-            layout: column(16.0),
+            padding: [5.0; 4],
+            layout: column(3.0),
             style,
             ..Element::new("")
         };
-        self.add(Some(root), "card", card)
+        self.add(Some(root), "rack", rack)
     }
 
-    /// A title over the stripes along the aircraft's side.
-    pub fn heading(&mut self, card: NodeId, content: &str, size: f32) {
-        let heading = self.add(Some(card), "heading", Element { layout: column(8.0), ..Element::new("") });
-        self.add(Some(heading), "title", text(content, size, hex(WHITE, 1.0), Role::Heading));
-        let stripes = self.add(Some(heading), "stripes", Element { layout: column(2.0), ..Element::new("") });
-        for (name, height, color) in [("blue", 4.0, 0x3567BD), ("gold", 2.0, GOLD)] {
-            let stripe = block(name, 0.0, height, hex(color, 1.0));
-            self.add(Some(stripes), name, Element { size: [Extent::CONTENT, Extent::px(height)], style: Style { radius: 1.0, ..stripe.style }, ..stripe });
+    /// A unit in the `rack`, held by a screw in each corner, what it is for
+    /// engraved over what is in it.
+    pub fn unit(&mut self, rack: NodeId, name: &str, legend: Option<&str>) -> NodeId {
+        let style = Style { fill: hex(FACE, 1.0), border: hex(EDGE, 1.0), border_width: 1.0, radius: 4.0, ..Style::NONE };
+        let layout = Layout::Row { gap: 10.0, justify: Justify::Start, align: Align::Stretch };
+        let unit = self.add(Some(rack), &format!("{name}/unit"), Element { layout, padding: [8.0; 4], style, ..Element::new("") });
+        self.screws(unit, &format!("{name}/left"), [true, false]);
+        let face = Element { layout: column(8.0), padding: [0.0, 6.0, 0.0, 6.0], ..Element::new("") };
+        let face = self.add(Some(unit), &format!("{name}/face"), fluid(face, 0));
+        self.screws(unit, &format!("{name}/right"), [false, true]);
+        if let Some(legend) = legend {
+            self.engrave(face, &format!("{name}/legend"), legend);
+        }
+        face
+    }
+
+    /// The two screws down one side of a unit, their slots as `level` as
+    /// whoever drove them in left them.
+    pub fn screws(&mut self, unit: NodeId, name: &str, level: [bool; 2]) {
+        let side = Layout::Column { gap: 0.0, justify: Justify::SpaceBetween, align: Align::Center };
+        let side = self.add(Some(unit), name, Element { layout: side, ..Element::new("") });
+        for (i, level) in level.into_iter().enumerate() {
+            let head = Element {
+                size: [Extent::px(10.0); 2],
+                layout: Layout::Row { gap: 0.0, justify: Justify::Center, align: Align::Center },
+                style: Style { fill: hex(SCREW, 1.0), border: hex(RACK, 1.0), border_width: 1.0, radius: 5.0, ..Style::NONE },
+                ..Element::new("")
+            };
+            let head = self.add(Some(side), &format!("{name}/{i}"), head);
+            let [width, height] = if level { [7.0, 1.5] } else { [1.5, 7.0] };
+            let slot = block("", width, height, hex(RACK, 1.0));
+            self.add(Some(head), &format!("{name}/{i}/slot"), Element { style: Style { radius: 0.0, ..slot.style }, ..slot });
         }
     }
 
-    pub fn note(&mut self, card: NodeId, name: &str, content: &str, color: u32) {
-        self.add(Some(card), name, text(content, BODY, hex(color, 1.0), Role::Paragraph));
+    /// Engraved in capitals, as everything on a panel is.
+    pub fn engrave(&mut self, parent: NodeId, name: &str, content: &str) -> NodeId {
+        self.add(Some(parent), name, text(&content.to_uppercase(), LEGEND, hex(ENGRAVED, 1.0), Role::Paragraph))
     }
 
-    /// One of a few, side by side.
-    pub fn choice(&mut self, menu: &Menu, card: NodeId, label: &str, options: &[(&str, Action, bool)]) {
-        let section = self.add(Some(card), label, Element { layout: column(6.0), ..Element::new("") });
-        self.add(Some(section), &format!("{label}/label"), text(label, BODY, hex(HAZE, 1.0), Role::Paragraph));
-        let track = Element {
-            layout: Layout::Row { gap: 3.0, justify: Justify::Start, align: Align::Stretch },
-            padding: [3.0; 4],
-            style: Style { fill: hex(0x000000, 0.28), radius: 10.0, ..Style::NONE },
+    /// The unit on top, with the title engraved in it.
+    pub fn nameplate(&mut self, rack: NodeId, content: &str, size: f32) {
+        let face = self.unit(rack, "nameplate", None);
+        self.add(Some(face), "title", text(content, size, hex(ENGRAVED, 1.0), Role::Heading));
+    }
+
+    pub fn note(&mut self, parent: NodeId, name: &str, content: &str, color: u32) {
+        self.add(Some(parent), name, text(content, BODY, hex(color, 1.0), Role::Paragraph));
+    }
+
+    /// A window with something lit behind it.
+    pub fn display(&mut self, parent: NodeId, name: &str, focused: bool) -> NodeId {
+        let display = Element {
+            layout: Layout::Row { gap: 1.0, justify: Justify::Start, align: Align::Center },
+            padding: [12.0, 7.0, 12.0, 7.0],
+            style: Style { fill: hex(WELL, 1.0), border: hex(if focused { AMBER } else { EDGE }, 1.0), border_width: if focused { 2.0 } else { 1.0 }, radius: 3.0, clip: true, ..Style::NONE },
             ..Element::new("")
         };
-        let track = self.add(Some(section), &format!("{label}/track"), track);
+        self.add(Some(parent), name, display)
+    }
+
+    /// One of several on displays one over the other, the `chosen` one bright.
+    pub fn line(&mut self, menu: &Menu, parent: NodeId, name: &str, content: &str, chosen: bool, action: Action) {
+        let line = self.display(parent, name, menu.focus == Some(action));
+        let semantics = &mut self.document.element_mut(line).semantics;
+        (semantics.role, semantics.label, semantics.focusable) = (Role::Button, content.into(), true);
+        let color = if chosen || menu.hovered == Some(action) { AMBER } else { DIMMED };
+        self.add(Some(line), &format!("{name}/text"), text(content, HEADING, hex(color, 1.0), Role::Paragraph));
+        self.actions.insert(line, action);
+    }
+
+    /// One of a few, side by side, a lamp lit over the chosen one.
+    pub fn choice(&mut self, menu: &Menu, parent: NodeId, label: &str, options: &[(&str, Action, bool)]) {
+        let row = Layout::Row { gap: 8.0, justify: Justify::Start, align: Align::Stretch };
+        let row = self.add(Some(parent), &format!("{label}/row"), Element { layout: row, ..Element::new("") });
         for (i, &(name, action, chosen)) in options.iter().enumerate() {
-            let shade = if menu.hovered == Some(action) { 0.10 } else { 0.0 };
-            let (ink, fill) = if chosen { (hex(NAVY, 1.0), hex(WHITE, 1.0)) } else { (hex(WHITE, 1.0), hex(WHITE, shade)) };
-            let option = self.button(menu, track, &format!("{label}/{i}"), name, OPTION, ink, fill, action);
+            let cap = if menu.hovered == Some(action) { CAP_HOVERED } else { CAP };
+            let id = format!("{label}/{i}");
+            let option = self.button(menu, row, &id, name, OPTION, ENGRAVED, cap, action);
             let element = fluid(self.document.element(option).clone(), 0);
-            *self.document.element_mut(option) = Element { padding: [6.0, 8.0, 6.0, 8.0], ..element };
+            let layout = Layout::Row { gap: 10.0, justify: Justify::Center, align: Align::Center };
+            *self.document.element_mut(option) = Element { layout, padding: [10.0, 9.0, 10.0, 9.0], ..element };
+            let lamp = block("", 18.0, 5.0, hex(if chosen { LAMP } else { LAMP_OUT }, 1.0));
+            let glow = if chosen { 6.0 } else { 0.0 };
+            self.add(Some(option), &format!("{id}/lamp"), Element { style: Style { radius: 1.5, shadow: glow, ..lamp.style }, ..lamp });
         }
     }
 
-    pub fn button(&mut self, menu: &Menu, parent: NodeId, name: &str, label: &str, size: f32, ink: [f32; 4], fill: [f32; 4], action: Action) -> NodeId {
+    pub fn button(&mut self, menu: &Menu, parent: NodeId, name: &str, label: &str, size: f32, ink: u32, cap: u32, action: Action) -> NodeId {
         let focused = menu.focus == Some(action);
         let mut button = Element {
             layout: Layout::Row { gap: 0.0, justify: Justify::Center, align: Align::Center },
             padding: [22.0, 12.0, 22.0, 12.0],
-            style: Style { fill, border: hex(GOLD, 1.0), border_width: if focused { 2.0 } else { 0.0 }, radius: 8.0, ..Style::NONE },
+            style: Style { fill: hex(cap, 1.0), border: hex(if focused { AMBER } else { RACK }, 1.0), border_width: 2.0, radius: 5.0, shadow: 6.0, ..Style::NONE },
             ..Element::new("")
         };
         (button.semantics.role, button.semantics.label, button.semantics.focusable) = (Role::Button, label.into(), true);
         let button = self.add(Some(parent), name, button);
-        self.add(Some(button), &format!("{name}/text"), text(label, size, ink, Role::Paragraph));
+        self.add(Some(button), &format!("{name}/text"), text(&label.to_uppercase(), size, hex(ink, 1.0), Role::Paragraph));
         self.actions.insert(button, action);
         button
     }
@@ -269,26 +344,21 @@ impl Page {
     pub fn field(&mut self, menu: &Menu, parent: NodeId, label: &str, value: &str, field: Field) {
         let action = Action::Edit(field);
         let focused = menu.focus == Some(action);
-        let centred = |gap| Layout::Row { gap, justify: Justify::Start, align: Align::Center };
-        let row = self.add(Some(parent), label, Element { layout: centred(8.0), ..Element::new("") });
-        let name = Element { size: [Extent::px(52.0), Extent::CONTENT], ..text(label, BODY, hex(HAZE, 1.0), Role::Paragraph) };
-        self.add(Some(row), &format!("{label}/label"), name);
-        let shade = if focused || menu.hovered == Some(action) { 0.42 } else { 0.28 };
-        let mut input = Element {
-            size: [Extent::CONTENT, Extent::px(36.0)],
-            layout: centred(1.0),
-            padding: [12.0, 0.0, 12.0, 0.0],
-            style: Style { fill: hex(0x000000, shade), border: hex(GOLD, 1.0), border_width: if focused { 2.0 } else { 0.0 }, radius: 8.0, clip: true, ..Style::NONE },
-            ..Element::new("")
-        };
-        (input.semantics.label, input.semantics.description, input.semantics.focusable) = (label.into(), value.into(), true);
-        let input = self.add(Some(row), &format!("{label}/input"), fluid(input, 0));
+        let row = self.add(Some(parent), label, Element { layout: Layout::Row { gap: 8.0, justify: Justify::Start, align: Align::Center }, ..Element::new("") });
+        let legend = self.engrave(row, &format!("{label}/legend"), label);
+        self.document.element_mut(legend).size[0] = Extent::px(52.0);
+        let input = self.display(row, &format!("{label}/input"), focused);
+        let mut element = fluid(self.document.element(input).clone(), 0);
+        (element.semantics.label, element.semantics.description, element.semantics.focusable) = (label.into(), value.into(), true);
+        element.size[1] = Extent::px(34.0);
+        *self.document.element_mut(input) = Element { padding: [12.0, 0.0, 12.0, 0.0], ..element };
         self.actions.insert(input, action);
         if !value.is_empty() {
-            self.add(Some(input), &format!("{label}/value"), text(value, BODY, hex(WHITE, 1.0), Role::Paragraph));
+            let color = if focused || menu.hovered == Some(action) { 0xFFC172 } else { AMBER };
+            self.add(Some(input), &format!("{label}/value"), text(value, OPTION, hex(color, 1.0), Role::Paragraph));
         }
         if focused {
-            self.add(Some(input), &format!("{label}/caret"), block("", 2.0, 18.0, hex(GOLD, 1.0)));
+            self.add(Some(input), &format!("{label}/caret"), block("", 2.0, 18.0, hex(AMBER, 1.0)));
         }
     }
 }

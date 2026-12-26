@@ -16,11 +16,13 @@ use std::path::Path;
 
 /// The type scale, in logical pixels. A document's texts name no typeface:
 /// each size has its own, see [`face`].
-pub const TITLE: f32 = 52.0;
+pub const TITLE: f32 = 40.0;
 pub const HEADING: f32 = 30.0;
 pub const BUTTON: f32 = 18.0;
 pub const OPTION: f32 = 15.0;
 pub const BODY: f32 = 14.0;
+/// What is engraved beside a control.
+pub const LEGEND: f32 = 12.0;
 
 const FACES: [&str; 3] = ["BarlowCondensed-SemiBold.ttf", "Barlow-SemiBold.ttf", "Barlow-Regular.ttf"];
 /// Line height over the typeface's own.
@@ -33,7 +35,7 @@ const GAP: u32 = 1;
 pub fn face(size: f32) -> usize {
     if size >= HEADING {
         0
-    } else if size >= OPTION {
+    } else if size >= OPTION || size <= LEGEND {
         1
     } else {
         2
