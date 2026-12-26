@@ -1,7 +1,8 @@
 //! A real place's ground as meshes: squares of its height grid, under the
-//! imagery of them.
+//! imagery of them, sunk to its bed where water lies.
 use crate::imagery::{Area, Picture};
 use cheet_core::terrain::Terrain;
+use flight_core::water::Water;
 use cheet_renderer::{AssetVertex, DrawRange, Material, Renderer, TextureData};
 use glam::Vec3;
 
@@ -41,10 +42,71 @@ fn normal(ground: &Terrain, row: usize, column: usize) -> Vec3 {
     Vec3::new(-slope_x, 1.0, -slope_z).normalize()
 }
 
-/// Uploads `patch`, without its cells inside `cut`. A skirt hangs `skirt`
+/// A cell of a patch, cut as finely as the water's map where it meets water.
+/// Its corners are at (0, 0), (1, 0), (0, 1) and (1, 1) of its width and depth.
+pub struct Shore<'a> {
+    pub water: &'a Water,
+    pub corners: [AssetVertex; 4],
+    /// How many of the water's cells it is across.
+    pub across: usize,
+}
+
+impl Shore<'_> {
+    /// Where the water's corner (`c`, `r`) of the cell lies, in x and z.
+    pub fn place(&self, c: usize, r: usize) -> [f32; 2] {
+        let [x, _, z] = self.corners[0].position;
+        [x + c as f32 * self.water.cell, z + r as f32 * self.water.cell]
+    }
+
+    /// The ground at (`c`, `r`): on the cell's triangles, as they are without
+    /// water, then sunk under it.
+    pub fn vertex(&self, c: usize, r: usize) -> AssetVertex {
+        let (u, v) = (c as f32 / self.across as f32, r as f32 / self.across as f32);
+        // On (0, 0), (0, 1), (1, 1), or on (0, 0), (1, 1), (1, 0).
+        let weights = if v >= u { [1.0 - v, 0.0, v - u, u] } else { [1.0 - u, u - v, 0.0, v] };
+        let blend = |of: &dyn Fn(&AssetVertex) -> f32| self.corners.iter().zip(weights).map(|(corner, weight)| of(corner) * weight).sum::<f32>();
+        let [x, z] = self.place(c, r);
+        AssetVertex {
+            position: [x, self.water.sunk(x, z, blend(&|corner| corner.position[1])), z],
+            normal: std::array::from_fn(|i| blend(&|corner| corner.normal[i])),
+            color: std::array::from_fn(|i| blend(&|corner| corner.color[i])),
+            uv: std::array::from_fn(|i| blend(&|corner| corner.uv[i])),
+            ..self.corners[0]
+        }
+    }
+
+    /// Whether any of the square of `cells` from (`c`, `r`) is water, its
+    /// edges included, which a neighbour then cuts alike.
+    pub fn wet(&self, c: usize, r: usize, cells: usize) -> bool {
+        (r..=r + cells).any(|r| {
+            (c..=c + cells).any(|c| {
+                let [x, z] = self.place(c, r);
+                self.water.inside(x, z) > 0.0
+            })
+        })
+    }
+
+    /// Adds the square of `cells` from (`c`, `r`): whole where it is dry, else
+    /// in ever smaller ones.
+    pub fn cut(&self, c: usize, r: usize, cells: usize, vertices: &mut Vec<AssetVertex>, indices: &mut Vec<u32>) {
+        if cells > 1 && self.wet(c, r, cells) {
+            let parts = if cells % 2 == 0 { 2 } else { cells };
+            let part = cells / parts;
+            for i in 0..parts * parts {
+                self.cut(c + i % parts * part, r + i / parts * part, part, vertices, indices);
+            }
+            return;
+        }
+        let first = vertices.len() as u32;
+        vertices.extend([(c, r), (c, r + cells), (c + cells, r + cells), (c + cells, r)].map(|(c, r)| self.vertex(c, r)));
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+}
+
+/// Uploads `patch`, sunk under `water`, without its cells inside `cut`. A skirt hangs `skirt`
 /// metres below its edge, covering the cracks where a coarser neighbour's
 /// edge cuts straight across samples. Rays only find it where `traced`.
-pub fn upload(renderer: &mut Renderer, ground: &Terrain, patch: Patch, cover: &Cover, skirt: f32, cut: Option<Area>, traced: bool) -> Result<u32, String> {
+pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, patch: Patch, cover: &Cover, skirt: f32, cut: Option<Area>, traced: bool) -> Result<u32, String> {
     let Patch { row, column, cells, stride } = patch;
     let [x0, z0, x1, z1] = patch.area(ground);
     let across = cells + 1;
@@ -70,12 +132,26 @@ pub fn upload(renderer: &mut Renderer, ground: &Terrain, patch: Patch, cover: &C
         }
     }
     let mut indices = Vec::with_capacity(6 * cells * cells + 48 * cells);
+    let width = stride as f32 * ground.step;
+    let fine = (width / water.cell).round() as usize;
+    assert_eq!(fine as f32 * water.cell, width, "the water's cells divide the ground's");
+    // The cell at (`c`, `r`), if it meets water.
+    let corners = vertices.clone();
+    let shore = |c: usize, r: usize| {
+        let a = r * across + c;
+        let shore = Shore { water, corners: [a, a + 1, a + across, a + across + 1].map(|i| corners[i]), across: fine };
+        shore.wet(0, 0, fine).then_some(shore)
+    };
     for r in 0..cells {
         for c in 0..cells {
             let a = r * across + c;
             let [x, _, z] = vertices[a].position;
-            let half = (stride as f32 * ground.step) / 2.0;
+            let half = width / 2.0;
             if cut.is_some_and(|[cx0, cz0, cx1, cz1]| x + half > cx0 && x + half < cx1 && z + half > cz0 && z + half < cz1) {
+                continue;
+            }
+            if let Some(shore) = shore(c, r) {
+                shore.cut(0, 0, fine, &mut vertices, &mut indices);
                 continue;
             }
             // Counter-clockwise seen from above.
@@ -85,22 +161,33 @@ pub fn upload(renderer: &mut Renderer, ground: &Terrain, patch: Patch, cover: &C
     }
     if skirt > 0.0 {
         // The edge, once round, and a copy of it dropped by `skirt`: a strip
-        // wound both ways, so it shows from either side.
-        let ring: Vec<usize> = (0..cells)
-            .chain((0..cells).map(|r| r * across + cells))
-            .chain((1..across).rev().map(|c| cells * across + c))
-            .chain((1..across).rev().map(|r| r * across))
-            .collect();
-        let low = vertices.len();
-        for &i in &ring {
-            let mut dropped = vertices[i];
-            dropped.position[1] -= skirt;
-            vertices.push(dropped);
+        // wound both ways, so it shows from either side. Each side by its
+        // cells, and the corners along each in turn, into the water too.
+        let last = cells - 1;
+        let sides = (0..cells)
+            .map(|c| ((c, 0), [(0, 0), (1, 0)]))
+            .chain((0..cells).map(|r| ((last, r), [(1, 0), (1, 1)])))
+            .chain((0..cells).rev().map(|c| ((c, last), [(1, 1), (0, 1)])))
+            .chain((0..cells).rev().map(|r| ((0, r), [(0, 1), (0, 0)])));
+        let mut ring: Vec<AssetVertex> = Vec::with_capacity(4 * cells);
+        for ((c, r), [from, to]) in sides {
+            match shore(c, r) {
+                Some(shore) => ring.extend((0..fine).map(|i| {
+                    let along = |from: usize, to: usize| from * (fine - i) + to * i;
+                    shore.vertex(along(from.0, to.0), along(from.1, to.1))
+                })),
+                None => ring.push(corners[(r + from.1) * across + c + from.0]),
+            }
         }
-        for n in 0..ring.len() {
-            let next = (n + 1) % ring.len();
-            let (i, j, i2, j2) = (ring[n], low + n, ring[next], low + next);
-            indices.extend([i, j, i2, i2, j, j2, i, i2, j, i2, j2, j].map(|i| i as u32));
+        let (first, count) = (vertices.len() as u32, ring.len() as u32);
+        for vertex in ring {
+            let [x, y, z] = vertex.position;
+            vertices.extend([vertex, AssetVertex { position: [x, y - skirt, z], ..vertex }]);
+        }
+        for n in 0..count {
+            let (i, i2) = (first + 2 * n, first + 2 * ((n + 1) % count));
+            let (j, j2) = (i + 1, i2 + 1);
+            indices.extend([i, j, i2, i2, j, j2, i, i2, j, i2, j2, j]);
         }
     }
     let texture = match cover {

@@ -12,6 +12,7 @@ pub mod level;
 mod model;
 pub mod scenery;
 pub mod terrain;
+pub mod water;
 pub mod weather;
 
 use cheet_core::flight::FlightControls;

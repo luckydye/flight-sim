@@ -2,6 +2,7 @@
 //! the engine to collide with and the world to be drawn from, so what you see
 //! is what you hit.
 use crate::terrain::{fbm, field_distance, ground_height, hash, lake_distance, place_scene};
+use crate::water::Water;
 use cheet_core::level::LevelBrush;
 use cheet_core::scenery::{Building, Scenery, Tree, TreeKind};
 use cheet_core::terrain::Terrain;
@@ -118,10 +119,11 @@ pub fn scene() -> &'static Scene {
 }
 
 /// A real place's woods and buildings: the trees where its forest map has
-/// them, their species by height above the valley: broadleaf and pine low
-/// down, spruce on the slopes, larch up to the tree line. Dense near the
-/// airfield, sparser and taller further out.
-pub fn surveyed(ground: &Terrain, forest: &ShareMap, buildings: &[u8]) -> Result<Scene, String> {
+/// them, but for those whose crowns it saw over water, their species by height
+/// above the valley: broadleaf and pine low down, spruce on the slopes, larch
+/// up to the tree line. Dense near the airfield, sparser and taller further
+/// out.
+pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &[u8]) -> Result<Scene, String> {
     let valley = ground.height(0.0, 0.0);
     let (mut trees, mut looks) = (Vec::new(), Vec::new());
     let plots = (2.0 * forest.half / PLOT) as i32;
@@ -136,7 +138,7 @@ pub fn surveyed(ground: &Terrain, forest: &ShareMap, buildings: &[u8]) -> Result
             let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
             let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
             let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
-            if hash(gx, gz, 7) >= forest.density(x, z) {
+            if hash(gx, gz, 7) >= forest.density(x, z) || water.inside(x, z) > 0.0 {
                 continue;
             }
             let roll = hash(gx, gz, 23);

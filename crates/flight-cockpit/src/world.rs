@@ -12,11 +12,12 @@ use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
 use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Material, Renderer, SkinVertex, Vertex};
 use cheet_core::scenery::normal_of;
 use cheet_core::sway::{Sway, STIFFNESS};
-use flight_core::scenery::{is_forest, scene, Scene, ShareMap, SPECIES, VILLAGES};
+use flight_core::scenery::{is_forest, scene, Scene, SPECIES, VILLAGES};
 use flight_core::terrain::{
-    field_distance, ground, ground_height, ground_normal, hash, lake_distance, LAKE_CENTER, LAKE_LEVEL, LAKE_RADII,
-    TERRAIN_HALF_EXTENT,
+    field_distance, ground, ground_height, ground_normal, hash, lake_distance, place_water, LAKE_CENTER, LAKE_LEVEL,
+    LAKE_RADII, TERRAIN_HALF_EXTENT,
 };
+use flight_core::water::Water;
 use glam::{Mat4, Quat, Vec3};
 use std::f32::consts::TAU;
 
@@ -266,7 +267,7 @@ impl WorldLoader {
                 // Cells under the sharp patches are theirs: they always draw
                 // with the leaves around them.
                 let cut = leaf.then_some(areas(&self.info)?.1);
-                let id = crate::ground::upload(renderer, &ground, patch, &cover, skirt, cut, false)?;
+                let id = crate::ground::upload(renderer, &ground, water(), patch, &cover, skirt, cut, false)?;
                 self.levels[level].push(id);
                 self.stage = if i + 1 < across * across {
                     Stage::Tiles(level, i + 1)
@@ -278,13 +279,13 @@ impl WorldLoader {
             }
             Stage::Reflection => {
                 // The mountains a river or the glass shows: every sample of
-                // the ground, as the water is laid over them, so a river's
-                // banks never stand above its surface in a mirror.
+                // the ground, as it is drawn close by, so a river's banks
+                // meet its surface in a mirror.
                 let ground = ground();
                 let patch = Patch { row: 0, column: 0, cells: ground.size - 1, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
                 let cover = Cover::Vertices(imagery.picture(patch.area(&ground), 2048)?.shrunk(8));
-                self.reflected = Some(crate::ground::upload(renderer, &ground, patch, &cover, 0.0, None, true)?);
+                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), patch, &cover, 0.0, None, true)?);
                 self.imagery = Some(Imagery::new(Site::new(&self.info)?, areas(&self.info)?.1, DETAIL_ZOOM));
                 self.stage = Stage::Detail(0);
             }
@@ -298,7 +299,7 @@ impl WorldLoader {
                 let patch = Patch { row: cell(z0) + i / columns * cells, column: cell(x0) + i % columns * cells, cells, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the last stage opened the imagery");
                 let cover = Cover::Texture(imagery.picture(patch.area(&ground), DETAIL_TEXTURE)?);
-                self.meshes.push(crate::ground::upload(renderer, &ground, patch, &cover, 0.0, None, false)?);
+                self.meshes.push(crate::ground::upload(renderer, &ground, water(), patch, &cover, 0.0, None, false)?);
                 self.stage = if i + 1 < columns * rows { Stage::Detail(i + 1) } else { Stage::Airfield };
             }
             Stage::Airfield => {
@@ -318,9 +319,8 @@ impl WorldLoader {
                 self.stage = Stage::Water;
             }
             Stage::Water => {
-                let water = ShareMap::new(&self.info, "water", self.read("water.bin")?)?;
                 let mut surface = Mesh::default();
-                let area = build_water(&water, &mut surface);
+                let area = build_water(water(), &mut surface);
                 eprintln!("Water: {:.2} km²", area / 1e6);
                 // Glacial meltwater: green-grey, not the blue of a lake.
                 let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
@@ -403,54 +403,18 @@ impl World {
     }
 }
 
-/// How far the water lies above the ground it covers at least: deep enough
-/// that its body hides the imagery's river beneath, so it reads dark rather
-/// than shallow, yet too little to see as a ledge.
-const WATER_DEPTH: f32 = 2.0;
-/// Over this much of the (smoothed) share past the shore's half, the water
-/// shoals from its level to SHORE_FILM over the ground.
-const SHORE_FRINGE: f32 = 0.35;
-const SHORE_FILM: f32 = 0.3;
-/// The water's level is the highest ground within this many metres along it,
-/// averaged over as far again: a river's surface runs smooth over its bed,
-/// and the elevation data's bumps would otherwise tilt it as steeply as the
-/// water shader takes for a fall, whitening it.
-const WATER_LEVEL_REACH: f32 = 150.0;
-
-/// The water map's (a place's rivers and lakes) surface: a sheet over the
-/// ground, at WATER_DEPTH over the highest of it nearby, sloping down the
-/// river smoothly. The map holds each cell's share of water; between cell
-/// centres the share is taken as linear and the sheet cut where it crosses
-/// one half (marching triangles), so the shore runs smoothly instead of in
-/// steps. Returns the area, m².
-fn build_water(water: &ShareMap, mesh: &mut Mesh) -> f32 {
-    const SHORE: f32 = 0.5;
+/// A place's rivers and lakes: a sheet at the water's level, over the bed the
+/// ground sinks to under it. Between the corners of the water's cells the
+/// sheet is cut where the shore crosses (marching triangles), so it runs
+/// smoothly instead of in steps. Returns the area, m².
+fn build_water(water: &Water, mesh: &mut Mesh) -> f32 {
     let n = water.size;
-    let smoothed = smooth_share(water);
-    let share = |c: usize, r: usize| smoothed[r * n + c] - SHORE;
-    let centre = |i: usize| (i as f32 + 0.5) * water.cell - water.half;
-    // The level from the river as mapped, not as blurred: the blur reaches up
-    // the banks, and their ground would lift it.
-    let level = water_level(water, &|c, r| water.map[r * n + c] >= 128, &|c, r| ground_height(centre(c), centre(r)));
-    let at = |x: f32, z: f32| {
-        // Between the cells' levels, as the share is.
-        let (gx, gz) = ((x + water.half) / water.cell - 0.5, (z + water.half) / water.cell - 0.5);
-        let (c, r) = ((gx.floor().max(0.0) as usize).min(n - 2), (gz.floor().max(0.0) as usize).min(n - 2));
-        let (u, v) = ((gx - c as f32).clamp(0.0, 1.0), (gz - r as f32).clamp(0.0, 1.0));
-        let l = |c: usize, r: usize| level[r * n + c];
-        let bilinear = |f: &dyn Fn(usize, usize) -> f32| (f(c, r) * (1.0 - u) + f(c + 1, r) * u) * (1.0 - v) + (f(c, r + 1) * (1.0 - u) + f(c + 1, r + 1) * u) * v;
-        let full = bilinear(&l);
-        // Shallow toward the shore: over the last of the share the surface
-        // comes down to just above the ground, so the bank shows through
-        // thin water and the edge fades instead of cutting off deep.
-        let inland = (bilinear(&|c, r| share(c, r)) / SHORE_FRINGE).clamp(0.0, 1.0);
-        let shallow = (ground_height(x, z) + SHORE_FILM).min(full);
-        let y = shallow + (full - shallow) * inland * inland * (3.0 - 2.0 * inland);
-        Vec3::new(x, y, z)
-    };
+    let inside = |c: usize, r: usize| water.inside[r * (n + 1) + c];
+    let corner = |i: usize| i as f32 * water.cell - water.half;
+    let at = |x: f32, z: f32| Vec3::new(x, water.level(x, z), z);
     let mut area = 0.0;
     let mut part = |corners: [(f32, f32, f32); 3], mesh: &mut Mesh| {
-        // The triangle clipped to where the share is over one half.
+        // The part of the triangle inside the shore.
         let mut poly: Vec<(f32, f32)> = Vec::with_capacity(4);
         for i in 0..3 {
             let (x0, z0, s0) = corners[i];
@@ -470,13 +434,13 @@ fn build_water(water: &ShareMap, mesh: &mut Mesh) -> f32 {
             mesh.tri(0, [a, b, c], [Vec3::Y; 3], Vec3::ONE);
         }
     };
-    for r in 0..n - 1 {
-        for c in 0..n - 1 {
-            let s = [share(c, r), share(c, r + 1), share(c + 1, r + 1), share(c + 1, r)];
+    for r in 0..n {
+        for c in 0..n {
+            let s = [inside(c, r), inside(c, r + 1), inside(c + 1, r + 1), inside(c + 1, r)];
             if s.iter().all(|&v| v < 0.0) {
                 continue;
             }
-            let (x0, x1, z0, z1) = (centre(c), centre(c + 1), centre(r), centre(r + 1));
+            let (x0, x1, z0, z1) = (corner(c), corner(c + 1), corner(r), corner(r + 1));
             // a (x0,z0), b (x0,z1), c (x1,z1), d (x1,z0): counter-clockwise
             // from above, as the terrain's.
             let (a, b, cc, d) = ((x0, z0, s[0]), (x0, z1, s[1]), (x1, z1, s[2]), (x1, z0, s[3]));
@@ -485,6 +449,11 @@ fn build_water(water: &ShareMap, mesh: &mut Mesh) -> f32 {
         }
     }
     area
+}
+
+/// The water of the place being loaded.
+fn water() -> &'static Water {
+    place_water().expect("a place is open before its world is loaded")
 }
 
 /// Buildings are grouped into square tiles this wide, a mesh each.
@@ -513,94 +482,6 @@ fn build_buildings(renderer: &mut Renderer, meshes: &mut Vec<u32>) -> Result<(),
         meshes.push(mesh.upload(renderer, &[surface(0.9), surface(0.75)])?);
     }
     Ok(())
-}
-
-/// The water map's shares, 0 to 1, blurred over about SHORE_SOFTEN metres
-/// (three box passes, near enough a Gaussian): the mapped outlines' notches,
-/// spikes and stray pools a cell or two across, which the shore traced
-/// through them shows as ragged banks, melt away, while a river many cells
-/// wide keeps its edge where it was, the half-share line of a straight bank
-/// staying put under a symmetric blur.
-fn smooth_share(water: &ShareMap) -> Vec<f32> {
-    const SHORE_SOFTEN: f32 = 15.0;
-    let n = water.size;
-    let radius = ((SHORE_SOFTEN / water.cell) / 1.5).round().max(1.0) as usize;
-    let mut grid: Vec<f32> = water.map.iter().map(|&v| f32::from(v) / 255.0).collect();
-    let pass = |grid: &mut Vec<f32>, along_rows: bool| {
-        let mut out = vec![0.0; n * n];
-        for a in 0..n {
-            // A running sum along the line, the edges held at their value.
-            let at = |k: usize| if along_rows { a * n + k } else { k * n + a };
-            let width = (2 * radius + 1) as f32;
-            let value = |k: isize| grid[at(k.clamp(0, n as isize - 1) as usize)];
-            let mut sum: f32 = (-(radius as isize)..=radius as isize).map(value).sum();
-            for b in 0..n {
-                out[at(b)] = sum / width;
-                sum += value(b as isize + radius as isize + 1) - value(b as isize - radius as isize);
-            }
-        }
-        *grid = out;
-    };
-    for _ in 0..3 {
-        pass(&mut grid, true);
-        pass(&mut grid, false);
-    }
-    grid
-}
-
-/// Per cell of the water map, the water's level: over each wet cell, the
-/// highest ground of the wet cells within WATER_LEVEL_REACH, averaged over
-/// the wet cells as far again, plus WATER_DEPTH. Each wet cell lies within
-/// reach of every cell averaged, so the level is never under its own ground.
-/// Dry cells next to water take their wet neighbours' level, for the shore.
-fn water_level(water: &ShareMap, wet: &dyn Fn(usize, usize) -> bool, ground: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
-    let n = water.size;
-    let reach = (WATER_LEVEL_REACH / water.cell).round() as usize;
-    let mut top = vec![f32::NEG_INFINITY; n * n];
-    for r in 0..n {
-        for c in 0..n {
-            if wet(c, r) {
-                top[r * n + c] = ground(c, r);
-            }
-        }
-    }
-    // Highest, along rows then columns (a square window).
-    let window_max = |grid: &[f32], along_rows: bool| -> Vec<f32> {
-        let mut out = vec![f32::NEG_INFINITY; n * n];
-        for a in 0..n {
-            for b in 0..n {
-                let at = |k: usize| if along_rows { a * n + k } else { k * n + a };
-                let mut m = f32::NEG_INFINITY;
-                for k in b.saturating_sub(reach)..(b + reach + 1).min(n) {
-                    m = m.max(grid[at(k)]);
-                }
-                out[at(b)] = m;
-            }
-        }
-        out
-    };
-    let top = window_max(&window_max(&top, true), false);
-    // Mean of the wet cells' highest, the same window, by summed areas.
-    let mut sum = vec![0.0f64; (n + 1) * (n + 1)];
-    let mut count = vec![0u32; (n + 1) * (n + 1)];
-    for r in 0..n {
-        for c in 0..n {
-            let (v, k) = if wet(c, r) { (top[r * n + c] as f64, 1) } else { (0.0, 0) };
-            let i = (r + 1) * (n + 1) + c + 1;
-            sum[i] = v + sum[i - 1] + sum[i - n - 1] - sum[i - n - 2];
-            count[i] = k + count[i - 1] + count[i - n - 1] - count[i - n - 2];
-        }
-    }
-    let mut level = vec![0.0; n * n];
-    for r in 0..n {
-        for c in 0..n {
-            let (r0, r1, c0, c1) = (r.saturating_sub(reach), (r + reach + 1).min(n), c.saturating_sub(reach), (c + reach + 1).min(n));
-            let box_of = |g: &dyn Fn(usize) -> f64| g(r1 * (n + 1) + c1) - g(r0 * (n + 1) + c1) - g(r1 * (n + 1) + c0) + g(r0 * (n + 1) + c0);
-            let k = box_of(&|i| f64::from(count[i]));
-            level[r * n + c] = if k > 0.0 { (box_of(&|i| sum[i]) / k) as f32 + WATER_DEPTH } else { ground(c, r) + WATER_DEPTH };
-        }
-    }
-    level
 }
 
 /// Within this many metres of the eye a tree is its real model; just past it
