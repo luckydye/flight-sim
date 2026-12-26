@@ -14,6 +14,7 @@ use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Light, Material, Ren
 use cheet_core::scenery::normal_of;
 use cheet_core::sway::{Sway, STIFFNESS};
 use flight_core::scenery::{is_forest, scene, Scene, SPECIES};
+use flight_core::streets::{network, Grading};
 use flight_core::terrain::{
     field_distance, ground, ground_height, ground_normal, hash, lake_distance, place_water, LAKE_CENTER, LAKE_LEVEL,
     LAKE_RADII, TERRAIN_HALF_EXTENT,
@@ -105,12 +106,18 @@ pub(crate) struct Mesh {
 }
 
 impl Mesh {
-    fn tri(&mut self, material: usize, corners: [Vec3; 3], normals: [Vec3; 3], color: Vec3) {
+    /// The vertices drawn with `material`.
+    pub(crate) fn part(&mut self, material: usize) -> &mut Vec<AssetVertex> {
         if self.parts.len() <= material {
             self.parts.resize_with(material + 1, Vec::new);
         }
+        &mut self.parts[material]
+    }
+
+    fn tri(&mut self, material: usize, corners: [Vec3; 3], normals: [Vec3; 3], color: Vec3) {
+        let part = self.part(material);
         for (p, n) in corners.into_iter().zip(normals) {
-            self.parts[material].push(AssetVertex {
+            part.push(AssetVertex {
                 position: p.to_array(),
                 normal: n.to_array(),
                 color: color.to_array(),
@@ -267,7 +274,7 @@ impl WorldLoader {
                 // Cells under the sharp patches are theirs: they always draw
                 // with the leaves around them.
                 let cut = leaf.then_some(areas(&self.info)?.1);
-                let id = crate::ground::upload(renderer, &ground, water(), patch, &cover, skirt, cut, false)?;
+                let id = crate::ground::upload(renderer, &ground, water(), leaf.then(grading), patch, &cover, skirt, cut, false)?;
                 self.levels[level].push(id);
                 self.stage = if i + 1 < across * across {
                     Stage::Tiles(level, i + 1)
@@ -285,7 +292,7 @@ impl WorldLoader {
                 let patch = Patch { row: 0, column: 0, cells: ground.size - 1, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
                 let cover = Cover::Vertices(imagery.picture(patch.area(&ground), 2048)?.shrunk(8));
-                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), patch, &cover, 0.0, None, true)?);
+                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), None, patch, &cover, 0.0, None, true)?);
                 self.imagery = Some(Imagery::new(Site::new(&self.info)?, areas(&self.info)?.1, DETAIL_ZOOM));
                 self.stage = Stage::Detail(0);
             }
@@ -299,7 +306,7 @@ impl WorldLoader {
                 let patch = Patch { row: cell(z0) + i / columns * cells, column: cell(x0) + i % columns * cells, cells, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the last stage opened the imagery");
                 let cover = Cover::Texture(imagery.picture(patch.area(&ground), DETAIL_TEXTURE)?);
-                self.meshes.push(crate::ground::upload(renderer, &ground, water(), patch, &cover, 0.0, None, false)?);
+                self.meshes.push(crate::ground::upload(renderer, &ground, water(), Some(grading()), patch, &cover, 0.0, None, false)?);
                 self.stage = if i + 1 < columns * rows { Stage::Detail(i + 1) } else { Stage::Airfield };
             }
             Stage::Airfield => {
@@ -472,6 +479,11 @@ fn water() -> &'static Water {
     place_water().expect("a place is open before its world is loaded")
 }
 
+/// How its ground is shaped for its streets.
+fn grading() -> &'static Grading {
+    &network().grading
+}
+
 /// Buildings are grouped into square tiles this wide, a mesh each.
 const BUILDING_TILE: f32 = 1000.0;
 /// Roof colours, as tools/fetch_terrain.py's ROOF_PALETTE (sRGB).
@@ -587,7 +599,8 @@ impl Forest {
         let mut trees = Vec::with_capacity(scene.looks.len());
         let mut tiles = std::collections::BTreeMap::<[i32; 2], Mesh>::new();
         for (tree, look) in scene.scenery.trees.iter().zip(&scene.looks) {
-            let base = Vec3::from_array(tree.root(&ground)) - Vec3::Y * TREE_SUNK;
+            let [x, z] = tree.at;
+            let base = Vec3::new(x, grading().height(&ground, tree.at) - TREE_SUNK, z);
             let (scale, turned) = (tree.height / TREE_HEIGHT, Quat::from_rotation_y(look.turn));
             // The impostor: every corner at the crown's centre, its UV
             // the corner's signed half-size, which the shader turns

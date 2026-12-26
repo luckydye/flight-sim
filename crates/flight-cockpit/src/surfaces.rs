@@ -11,6 +11,9 @@ pub const VARIANTS: usize = 3;
 /// A picture's size, texels: across the street and along it.
 pub const SIZE: [usize; 2] = [512, 1024];
 
+/// The side of a picture of ground without a direction, metres.
+pub const SQUARE: f32 = 32.0;
+
 const WHITE: Vec3 = Vec3::new(0.84, 0.84, 0.81);
 const GRASS: Vec3 = Vec3::new(0.38, 0.44, 0.24);
 const GRAVEL: Vec3 = Vec3::new(0.52, 0.49, 0.43);
@@ -29,27 +32,35 @@ pub fn period(kind: Kind) -> f32 {
 
 /// A picture of the street from above, sRGB, opaque.
 pub fn picture(kind: Kind, variant: usize) -> Vec<u8> {
-    let [width, length] = SIZE;
     let canvas = Canvas { period: period(kind), seed: (kind as u32 * VARIANTS as u32 + variant as u32) * 16 + 900 };
-    let mut pixels = Vec::with_capacity(width * length * 4);
-    for row in 0..length {
-        for column in 0..width {
-            let x = ((column as f32 + 0.5) / width as f32 * 2.0 - 1.0) * kind.half();
-            let y = (row as f32 + 0.5) / length as f32 * canvas.period;
-            let grain = hash(column as i32, row as i32, canvas.seed) - 0.5;
-            let color = match kind {
-                Kind::Highway => canvas.highway(x, y, variant),
-                Kind::Country => canvas.country(x, y, variant),
-                Kind::Village => canvas.village(x, y, variant),
-                Kind::Lane => canvas.lane(x, y, variant),
-                Kind::Track => canvas.track(x, y, variant),
-                Kind::Motorway => canvas.motorway(x, y, variant),
-            } + Vec3::splat(grain * 0.07);
-            pixels.extend(color.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| (v * 255.0).round() as u8));
-            pixels.push(255);
+    canvas.paint(kind.half(), |x, y| match kind {
+        Kind::Highway => canvas.highway(x, y, variant),
+        Kind::Country => canvas.country(x, y, variant),
+        Kind::Village => canvas.village(x, y, variant),
+        Kind::Lane => canvas.lane(x, y, variant),
+        Kind::Track => canvas.track(x, y, variant),
+        Kind::Motorway => canvas.motorway(x, y, variant),
+    })
+}
+
+/// How many pictures of ground without a direction there are, and which are
+/// gravel, for where only tracks meet, and grass, for banks. The first
+/// `VARIANTS` are asphalt, for the other junctions.
+pub const SQUARES: usize = VARIANTS + 2;
+pub const GRAVELLED: usize = VARIANTS;
+pub const GRASSED: usize = VARIANTS + 1;
+
+/// The pictures of such ground, `SQUARE` metres a side.
+pub fn square(look: usize) -> Vec<u8> {
+    let canvas = Canvas { period: SQUARE, seed: ((Kind::ALL.len() * VARIANTS + look) * 16 + 900) as u32 };
+    canvas.paint(SQUARE * 0.5, |x, y| {
+        let rough = |size: f32| 0.9 + 0.12 * canvas.noise(x, y, size, 1.0, 14);
+        match look {
+            GRAVELLED => GRAVEL * rough(0.2),
+            GRASSED => GRASS * rough(0.3) * rough(2.5),
+            _ => canvas.asphalt(x, y, look, &[]),
         }
-    }
-    pixels
+    })
 }
 
 /// Whether `v` lies in a band `wide` about `at`.
@@ -65,6 +76,23 @@ struct Canvas {
 }
 
 impl Canvas {
+    /// The picture that has `color` at each place, `half` metres to either side.
+    fn paint(&self, half: f32, color: impl Fn(f32, f32) -> Vec3) -> Vec<u8> {
+        let [width, length] = SIZE;
+        let mut pixels = Vec::with_capacity(width * length * 4);
+        for row in 0..length {
+            for column in 0..width {
+                let x = ((column as f32 + 0.5) / width as f32 * 2.0 - 1.0) * half;
+                let y = (row as f32 + 0.5) / length as f32 * self.period;
+                let grain = hash(column as i32, row as i32, self.seed) - 0.5;
+                let color = color(x, y) + Vec3::splat(grain * 0.07);
+                pixels.extend(color.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| (v * 255.0).round() as u8));
+                pixels.push(255);
+            }
+        }
+        pixels
+    }
+
     /// Smooth noise in -1..1, with bumps about `size` metres wide and `long`
     /// times that along the street.
     fn noise(&self, x: f32, y: f32, size: f32, long: f32, seed: u32) -> f32 {

@@ -13,7 +13,8 @@ Writes assets/terrain/<place>/:
     model and for the game to build the meshes from, under the aerial imagery
     it downloads itself (crates/flight-cockpit/src/imagery.rs);
   - forest.bin, water.bin, buildings.bin, streets.bin: what stands and lies
-    on it. `-- innsbruck --streets` remakes only the last.
+    on it. `-- innsbruck --streets` remakes only the last, and heights.bin,
+    whose ground is graded for the streets.
 
 Engine frame: metres, +X right of the runway heading, +Y up, -Z along the
 heading (the takeoff direction), Y = 0 at the runway, whose centre lies at
@@ -679,7 +680,8 @@ def buildings(place, imagery, ox, oy):
 # Streets: OpenStreetMap's ways (ODbL) as centre lines, which the game paves
 # (flight_core::streets). Written as streets.bin: per street its points, type,
 # flags, half the width of what is driven on, and a number its looks are drawn
-# by, the same for all of a street's ways; the points in engine (x, z) follow.
+# by, the same for all of a street's ways; the points follow, in engine (x, z)
+# and how high the street lies there, which on bridges is the game's to say.
 STREET_HALF = FOREST_HALF
 STREET_RECORD = "<HBBfi"
 TRACK, LANE, COUNTRY, VILLAGE, _, MOTORWAY = range(6)  # flight_core::streets::Kind
@@ -690,6 +692,16 @@ STREET_WIDTHS = dict(
     primary_link=5.0, secondary_link=5.0, tertiary_link=5.0, unclassified=5.5, residential=5.5, living_street=5.0,
     pedestrian=5.0, service=3.5, track=3.0)
 MAJOR = ("trunk", "primary", "secondary", "tertiary")
+# Bends are rounded off from this far before to as far after, and the points no
+# further apart than this, metres.
+STREET_BEND = 15.0
+STREET_CUT = 16.0
+# Per type, over about how many metres a street evens out the ground's bumps.
+STREET_EVEN = np.array([12.0, 30.0, 60.0, 50.0, 0.0, 110.0])
+# How firmly the ground stays as surveyed against the streets' pull on it, and
+# how far around the runway it stays for good.
+GROUND_HOLD = 4.0
+RUNWAY_CLEAR = 300.0
 
 
 def number(text):
@@ -764,8 +776,103 @@ def chained(ways):
     return list(ways.values())
 
 
-def streets(place):
-    """streets.bin, from the ways within STREET_HALF."""
+def rounded(points, held):
+    """`points` with their bends rounded off, but for those `held`, and cut
+    finely."""
+    bends = [points[:1]]
+    for a, corner, b, hold in zip(points, points[1:], points[2:], held[1:]):
+        before, after = corner - a, b - corner
+        lengths = np.hypot(*before), np.hypot(*after)
+        turn = math.acos(np.clip(before @ after / (lengths[0] * lengths[1]), -1, 1))
+        if hold or turn < 0.06:
+            bends.append(corner[None])
+            continue
+        reach = min(STREET_BEND, lengths[0] / 2, lengths[1] / 2)
+        a, b = corner - before / lengths[0] * reach, corner + after / lengths[1] * reach
+        t = np.linspace(0, 1, min(math.ceil(turn / 0.15), 8) + 1)[:, None]
+        bends.append(a * (1 - t) ** 2 + corner * 2 * t * (1 - t) + b * t ** 2)
+    points = np.concatenate(bends + [points[-1:]])
+    cut = [a + (b - a) * np.arange(parts)[:, None] / parts for a, b in zip(points, points[1:])
+           for parts in [max(1, math.ceil(np.hypot(*(b - a)) / STREET_CUT))]]
+    points = np.concatenate(cut + [points[-1:]]).astype("<f4")
+    # Halfway between two bends, both may have the same point.
+    return points[np.concatenate([[True], np.hypot(*np.diff(points, axis=0).T) > 0.1])]
+
+
+def conjugate_gradients(apply, rhs, diagonal, least, attempts=2000):
+    """x where apply(x) = rhs, to within `least` of its last step."""
+    x = np.zeros_like(rhs)
+    rest, step = rhs.copy(), rhs / diagonal
+    size = rest @ step
+    for _ in range(attempts):
+        if np.abs(rest / diagonal).max() < least:
+            return x
+        pushed = apply(step)
+        share = size / (step @ pushed)
+        x += share * step
+        rest -= share * pushed
+        size, before = rest @ (rest / diagonal), size
+        step = rest / diagonal + size / before * step
+    raise RuntimeError("the streets' heights do not settle")
+
+
+def graded(place, grid, lines):
+    """How high the streets `lines` [(type, bridge, points)] lie at each of
+    their points: evenly, as they are built, not over every bump. And the ground
+    `grid` brought closer to that, as far as its samples can."""
+    n = grid.shape[0]
+    points, index = np.unique(np.concatenate([line for _, _, line in lines]), axis=0, return_inverse=True)
+    index = index.ravel()
+    starts = np.cumsum([0] + [len(line) for _, _, line in lines])
+    ends = np.array([(a, b, kind) for (kind, bridge, _), first, last in zip(lines, starts, starts[1:]) if not bridge
+                     for a, b in zip(index[first:last], index[first + 1:last]) if a != b])
+    a, b, kind = ends.T
+    count = len(points)
+    away = np.hypot(*(points[a] - points[b]).T)
+    # Each point stands for the street halfway to those beside it.
+    mass = np.bincount(a, away / 2, count) + np.bincount(b, away / 2, count)
+    lone = mass == 0
+    mass[lone] = 1.0
+    pull = STREET_EVEN[kind] ** 2 / away
+
+    # The samples a point's height is of, and their shares: see
+    # cheet_core::terrain::Terrain::height.
+    at = np.clip((points.astype(float) + place.half) / STEP, 0, n - 1.001)
+    cell = at.astype(int)
+    (u, v), (column, row) = (at - cell).T, cell.T
+    upper = v >= u
+    samples = np.stack([row * n + column, row * n + column + 1, (row + 1) * n + column, (row + 1) * n + column + 1], 1)
+    shares = np.stack([np.where(upper, 1 - v, 1 - u), np.where(upper, 0, u - v), np.where(upper, v - u, 0), np.where(upper, u, v)], 1)
+    ground = grid.astype(float).ravel()
+    over = lambda heights: (heights[samples] * shares).sum(1)
+    onto = lambda values: np.bincount(samples.ravel(), (shares * (mass * values)[:, None]).ravel(), n * n)
+
+    def even(heights):
+        flow = lambda x: pull * (x[a] - x[b])
+        apply = lambda x: mass * x + np.bincount(a, flow(x), count) - np.bincount(b, flow(x), count)
+        diagonal = mass + np.bincount(a, pull, count) + np.bincount(b, pull, count)
+        return heights + conjugate_gradients(apply, mass * heights - apply(heights), diagonal, 1e-3)
+
+    x, z = np.meshgrid(np.arange(n) * STEP - place.half, np.arange(n) * STEP - place.half)
+    z = z - RUNWAY_CENTER_Z
+    free = ((np.abs(x) > RUNWAY_CLEAR) | (np.abs(z) > place.length / 2 + RUNWAY_CLEAR)).ravel()
+    before = ground.copy()
+    diagonal = np.bincount(samples.ravel(), (shares ** 2 * mass[:, None]).ravel(), n * n) + GROUND_HOLD
+    for _ in range(4):
+        short = np.where(lone, 0, even(over(ground)) - over(ground))
+        ground += conjugate_gradients(lambda x: free * onto(over(x)) + GROUND_HOLD * x, free * onto(short), diagonal, 1e-3)
+    ground = ground.astype("<f4")
+    heights = even(over(ground.astype(float)))
+    moved, off = np.abs(ground - before), (over(ground.astype(float)) - heights)[~lone]
+    print(f"[streets] the ground moved by up to {moved.max():.1f} m, by {np.percentile(moved[moved > 0.1], 95):.1f} m at most in 95% of where it did; "
+          f"it lies {np.percentile(off, 99):.1f} m over to {-np.percentile(off, 1):.1f} m under the streets in 98% of places", flush=True)
+    each = [heights[index[first:last]].astype("<f4") for first, last in zip(starts, starts[1:])]
+    return each, ground.reshape(n, n)
+
+
+def streets(place, grid):
+    """streets.bin, from the ways within STREET_HALF, and the ground `grid`
+    graded for them."""
     h = STREET_HALF
     lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
     la, lo = np.linspace(lat.min(), lat.max(), 4), np.linspace(lon.min(), lon.max(), 4)
@@ -797,20 +904,32 @@ def streets(place):
                 ways.append(((kind, flags, half, look), one_way, run))
             run = [run[-1], node] if inside and run[-1] != node else []
     ways = chained(ways)
-    records = []
+    met = {}
+    for node in (node for _, _, nodes in ways for node in nodes):
+        met[node] = met.get(node, 0) + 1
+    lines = []
     for (kind, flags, half, look), _, nodes in ways:
-        points = np.array([at[node] for node in nodes], "<f4")
-        records.append(struct.pack(STREET_RECORD, len(points), kind, flags, half, look) + points.tobytes())
+        points = np.array([at[node] for node in nodes])
+        # One this short is lost in what it joins.
+        if np.hypot(*np.diff(points, axis=0).T).sum() >= 1.0:
+            lines.append((kind, flags, half, look, rounded(points, [met[node] > 1 for node in nodes])))
+    heights, grid = graded(place, grid, [(kind, flags & BRIDGE, points) for kind, flags, _, _, points in lines])
+    records = [struct.pack(STREET_RECORD, len(points), kind, flags, half, look) + np.column_stack([points, height]).astype("<f4").tobytes()
+               for (kind, flags, half, look, points), height in zip(lines, heights)]
     print(f"[streets] {len(found)} ways, {len(records)} streets", flush=True)
-    return b"STRT" + struct.pack("<II", 1, len(records)) + b"".join(records)
+    return b"STRT" + struct.pack("<II", 2, len(records)) + b"".join(records), grid
 
 
 def streets_only(key):
-    """Remake only streets.bin."""
+    """Remake only streets.bin, and heights.bin, graded for them."""
     places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
-    out = ROOT / "assets" / "terrain" / key / "streets.bin"
-    out.write_bytes(streets(Place(key, places[key])))
-    print(f"[done] {out}", flush=True)
+    place = Place(key, places[key])
+    out = ROOT / "assets" / "terrain" / key
+    grid, _ = heights(place)
+    laid, grid = streets(place, grid)
+    (out / "streets.bin").write_bytes(laid)
+    (out / "heights.bin").write_bytes(grid.tobytes())
+    print(f"[done] {out / 'streets.bin'}, {out / 'heights.bin'}", flush=True)
 
 
 def buildings_only(key):
@@ -848,7 +967,9 @@ def main():
 
     grid, elevation = heights(place)
     n = grid.shape[0]
-    (out / "heights.bin").write_bytes(grid.astype("<f4").tobytes())
+    laid, grid = streets(place, grid)
+    (out / "streets.bin").write_bytes(laid)
+    (out / "heights.bin").write_bytes(grid.tobytes())
     (out / "place.json").write_text(json.dumps(dict(
         name=places[key]["name"], lat=place.lat, lon=place.lon,
         heading=places[key]["heading"], size=n, step=STEP, half_extent=place.half,
@@ -864,7 +985,6 @@ def main():
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)
     (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
-    (out / "streets.bin").write_bytes(streets(place))
     # Late, as the slowest: Overpass takes minutes a query.
     (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
     (out / "forest.bin").write_bytes(forest_map(place, (out / "buildings.bin").read_bytes()).tobytes())

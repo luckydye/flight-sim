@@ -17,6 +17,7 @@ mod ground;
 pub mod imagery;
 pub mod instruments;
 pub mod interactions;
+mod junctions;
 pub mod people;
 mod streets;
 mod surfaces;

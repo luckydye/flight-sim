@@ -8,17 +8,18 @@
 //! memory. At night every lamp glows, and the near ones light what is under
 //! them.
 use crate::geometry::{push_box, push_cylinder, push_vertex, Pose};
-use crate::surfaces::{period, picture, SIZE, VARIANTS};
+use crate::junctions;
+use crate::surfaces;
+use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE, VARIANTS};
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
 use cheet_renderer::{impostor_model_fade, AssetInstance, AssetMesh, AssetVertex, DrawRange, Light, Material, Renderer, TextureData, Vertex, IMPOSTOR_FADE};
-use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST};
+use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED};
 use flight_core::terrain::{ground, hash};
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
 
 /// The near tiles' side and the far ones', metres, and how long a piece of
 /// street goes to one of them.
@@ -33,15 +34,17 @@ const LIFT: f32 = 0.08;
 const STACKED: f32 = 0.015;
 /// How far a pavement stands over its street, and a street's middle over its
 /// sides, for the rain to run off.
-const KERB: f32 = 0.12;
-const CROWN: f32 = 0.04;
+pub(crate) const KERB: f32 = 0.12;
+pub(crate) const CROWN: f32 = 0.04;
 /// The sides reach this far out, and down into the ground. A raised street's
-/// reach out further by a share of how high it stands.
-const BANK: [f32; 2] = [0.35, 0.6];
-const SPREAD: f32 = 0.3;
+/// reach out further by a share of how high it stands, and are walls from
+/// `WALLED` metres on.
+pub(crate) const BANK: [f32; 2] = [0.35, 0.6];
+const SPREAD: f32 = 0.2;
+const WALLED: f32 = 1.0;
 
 /// A level of detail of the streets.
-struct Level {
+pub(crate) struct Level {
     /// How far off, metres, it gives way to the next.
     until: f32,
     /// The longest stretch it draws straight, and how far that may stray from
@@ -51,13 +54,13 @@ struct Level {
     /// How far it is sunk, metres, and drawn before what lies as deep all the
     /// same: see the renderer's depth ranks. Near by a further level lies out of
     /// sight under a nearer one, and from afar it shows through the ground.
-    sunk: f32,
-    rank: f32,
+    pub(crate) sunk: f32,
+    pub(crate) rank: f32,
     /// How much further before it each type of street is than the one before.
-    stacked: f32,
+    pub(crate) stacked: f32,
 }
 
-const LEVELS: [Level; 3] = [
+pub(crate) const LEVELS: [Level; 3] = [
     Level { until: 350.0, longest: 10.0, strays: 0.02, sunk: 0.0, rank: 0.4, stacked: 0.1 },
     Level { until: 1_500.0, longest: 32.0, strays: 0.05, sunk: 0.03, rank: 0.2, stacked: 0.1 },
     // Past here a street is a pixel wide or two, lost in the haze.
@@ -96,10 +99,12 @@ const LIGHT_REACH: f32 = 500.0;
 const MOST_LIGHTS: usize = 400;
 
 /// The materials, after the pictures of every type of street.
-const PLAIN: usize = Kind::ALL.len() * VARIANTS;
+pub(crate) const PLAIN: usize = Kind::ALL.len() * VARIANTS;
 const STEEL: usize = PLAIN + 1;
+/// Junctions and banks: see `surfaces::square`.
+pub(crate) const GROUNDS: usize = STEEL + 1;
 
-const PAINT: Vec3 = Vec3::new(0.84, 0.84, 0.81);
+pub(crate) const PAINT: Vec3 = Vec3::new(0.84, 0.84, 0.81);
 const CONCRETE: Vec3 = Vec3::new(0.62, 0.61, 0.58);
 const GALVANISED: Vec3 = Vec3::new(0.62, 0.64, 0.66);
 const IRON: Vec3 = Vec3::new(0.10, 0.12, 0.11);
@@ -109,6 +114,8 @@ const GRAPHITE: Vec3 = Vec3::new(0.24, 0.25, 0.27);
 struct Site {
     /// Pieces of streets: which street, and from and to where along it.
     pieces: Vec<(usize, f32, f32)>,
+    /// Their places among the network's.
+    junctions: Vec<usize>,
     lamps: Vec<Lamp>,
 }
 
@@ -161,13 +168,13 @@ impl Streets {
     pub fn build(renderer: &mut Renderer) -> Result<Self, String> {
         let (network, ground) = (network(), ground());
         // The pictures upload once, with a mesh that only holds them.
-        let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).collect();
+        let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).chain((0..surfaces::SQUARES).map(square)).collect();
         let mut sample = Mesh::default();
         sample.flat(PLAIN, [Vec3::ZERO, Vec3::Z, Vec3::X], PAINT);
         let (vertices, indices, ranges) = indexed(sample);
         let pictures = renderer.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(&pictures)))?.untraced();
 
-        let square = |at: [f32; 2], side: f32| at.map(|v| (v / side).floor() as i32);
+        let cell = |at: [f32; 2], side: f32| at.map(|v| (v / side).floor() as i32);
         let mut sites = BTreeMap::<[i32; 2], Site>::new();
         let mut far = BTreeMap::<[i32; 2], Mesh>::new();
         for (index, street) in network.streets.iter().enumerate() {
@@ -175,15 +182,20 @@ impl Streets {
                 let from = piece as f32 * PIECE;
                 let to = (from + PIECE).min(street.length());
                 let middle = street.at((from + to) * 0.5).0;
-                sites.entry(square(middle, TILE)).or_insert_with(Site::empty).pieces.push((index, from, to));
-                Stretch::new(network, &ground, (index, from, to)).lay(NEAR, far.entry(square(middle, FAR_TILE)).or_default());
+                let site = sites.entry(cell(middle, TILE)).or_insert_with(Site::empty);
+                site.pieces.extend(street.paved(from, to).into_iter().map(|[from, to]| (index, from, to)));
+                // From afar they are whole: a junction is a few pixels.
+                Stretch::new(network, &ground, (index, from, to)).lay(NEAR, far.entry(cell(middle, FAR_TILE)).or_default());
             }
         }
+        for (index, junction) in network.junctions.iter().enumerate() {
+            sites.entry(cell(junction.at, TILE)).or_insert_with(Site::empty).junctions.push(index);
+        }
         for &lamp in &network.lamps {
-            sites.entry(square(lamp.at, TILE)).or_insert_with(Site::empty).lamps.push(lamp);
+            sites.entry(cell(lamp.at, TILE)).or_insert_with(Site::empty).lamps.push(lamp);
         }
         let far = far.into_values().map(|mesh| upload(renderer, mesh, &materials(None), Some(&pictures))).collect::<Result<Vec<_>, _>>()?;
-        let sites: Vec<Site> = sites.into_values().collect();
+        let sites: Vec<Site> = sites.into_values().filter(|site| !site.pieces.is_empty() || !site.junctions.is_empty() || !site.lamps.is_empty()).collect();
         let tiles = sites.iter().map(|site| Self::tile(renderer, network, &ground, site)).collect::<Result<_, _>>()?;
 
         let (orders, ordered) = mpsc::channel::<(usize, usize)>();
@@ -202,13 +214,14 @@ impl Streets {
 
     /// A near tile without its near levels.
     fn tile(renderer: &mut Renderer, network: &Network, ground: &Terrain, site: &Site) -> Result<Tile, String> {
-        let feet = site.lamps.iter().map(|lamp| (lamp, foot(lamp, ground)));
+        let feet = site.lamps.iter().map(|lamp| (lamp, foot(lamp)));
         let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         let edges = site.pieces.iter().flat_map(|&piece| {
             let stretch = Stretch::new(network, ground, piece);
             [piece.1, (piece.1 + piece.2) * 0.5, piece.2].into_iter().flat_map(move |s| [-1.0, 1.0].map(|side| stretch.over(s, side * stretch.street.half(), 0.0)))
         });
-        for point in edges.chain(feet.clone().map(|(_, foot)| foot)) {
+        let middles = site.junctions.iter().map(|&junction| junctions::middle(network, ground, &network.junctions[junction]));
+        for point in edges.chain(middles).chain(feet.clone().map(|(_, foot)| foot)) {
             (low, high) = (low.min(point), high.max(point));
         }
         let mut glows = [None; GLOWS.len() - NEAR];
@@ -314,7 +327,7 @@ impl Streets {
 
 impl Site {
     fn empty() -> Self {
-        Self { pieces: Vec::new(), lamps: Vec::new() }
+        Self { pieces: Vec::new(), junctions: Vec::new(), lamps: Vec::new() }
     }
 
     /// Its streets and lamps at `level`, one of the near ones, and their glow.
@@ -324,12 +337,16 @@ impl Site {
             let stretch = Stretch::new(network, ground, piece);
             stretch.lay(level, &mut streets);
             stretch.furnish(level, &mut streets);
+            stretch.abut(&mut streets);
             if level == 0 {
                 stretch.mark_ends(&mut streets);
             }
         }
+        for &junction in &self.junctions {
+            junctions::pave(network, ground, &network.junctions[junction], level, &mut streets);
+        }
         for lamp in &self.lamps {
-            let foot = foot(lamp, ground);
+            let foot = foot(lamp);
             build_lamp(lamp, foot, level, &mut streets);
             build_glow(lamp, foot, level, &mut glow);
         }
@@ -337,9 +354,9 @@ impl Site {
     }
 }
 
-fn foot(lamp: &Lamp, ground: &Terrain) -> Vec3 {
+fn foot(lamp: &Lamp) -> Vec3 {
     let [x, z] = lamp.at;
-    Vec3::new(x, ground.height(x, z), z)
+    Vec3::new(x, lamp.foot, z)
 }
 
 /// Draws the level that stands `distance` off, and past the edge of one, both
@@ -389,21 +406,22 @@ fn upload(renderer: &mut Renderer, mesh: Mesh, materials: &[Material], pictures:
     Ok(Some(id))
 }
 
-/// Every type of street in each of its looks, then what stands beside them.
+/// What is driven on, as `picture` has it.
+fn paved(picture: Option<&Vec<u8>>) -> Material<'_> {
+    let picture = picture.map(|pixels| TextureData { width: SIZE[0] as u32, height: SIZE[1] as u32, pixels });
+    Material { double_sided: false, casts_shadow: false, textures: [picture, None, None, None, None], ..Default::default() }
+}
+
+/// Every type of street in each of its looks, then what stands beside them, and
+/// junctions and banks.
 fn materials(pictures: Option<&[Vec<u8>]>) -> Vec<Material<'_>> {
-    let mut materials: Vec<Material> = (0..PLAIN)
-        .map(|i| Material {
-            // Fresh asphalt shines a little; gravel does not.
-            roughness: if i / VARIANTS == Kind::Track as usize { 0.97 } else { [0.78, 0.9, 0.86][i % VARIANTS] },
-            double_sided: false,
-            casts_shadow: false,
-            textures: [pictures.map(|p| TextureData { width: SIZE[0] as u32, height: SIZE[1] as u32, pixels: &p[i] }), None, None, None, None],
-            ..Default::default()
-        })
-        .collect();
+    // Fresh asphalt shines a little; gravel does not.
+    let roughness = |i: usize| if i / VARIANTS == Kind::Track as usize { 0.97 } else { [0.78, 0.9, 0.86][i % VARIANTS] };
+    let mut materials: Vec<Material> = (0..PLAIN).map(|i| Material { roughness: roughness(i), ..paved(pictures.map(|p| &p[i])) }).collect();
     // The greybox builders' winding is not to be trusted: both sides draw.
     materials.push(Material { roughness: 0.8, ..Default::default() });
     materials.push(Material { roughness: 0.45, metallic: 0.6, ..Default::default() });
+    materials.extend((0..surfaces::SQUARES).map(|look| Material { roughness: 0.88, ..paved(pictures.map(|p| &p[PLAIN + look])) }));
     materials
 }
 
@@ -425,11 +443,11 @@ fn glowing(level: usize) -> Vec<Material<'static>> {
 /// surface, and whether it belongs to what is driven on, or is the foot of its
 /// bank, in the ground or at the bottom of a bridge's deck.
 #[derive(Clone, Copy)]
-struct Rib {
-    x: f32,
-    lift: f32,
-    driven: bool,
-    foot: bool,
+pub(crate) struct Rib {
+    pub(crate) x: f32,
+    pub(crate) lift: f32,
+    pub(crate) driven: bool,
+    pub(crate) foot: bool,
 }
 
 /// The street's cross section at `level`, left to right.
@@ -448,18 +466,31 @@ fn ribs(street: &Street, level: usize) -> Vec<Rib> {
 
 /// Where a street's pictures hold what is `x` right of its middle, 0 to 1: they
 /// are as wide as its type usually is, and only what is driven on stretches.
-fn across(street: &Street, x: f32) -> f32 {
+pub(crate) fn across(street: &Street, x: f32) -> f32 {
     let (kind, off) = (street.kind, x.abs());
     let usual = if off <= street.carriage { off / street.carriage * kind.carriage() } else { kind.carriage() + off - street.carriage };
     // A bank goes on as the edge it falls from.
     ((usual / kind.half()).min(0.995).copysign(x) + 1.0) * 0.5
 }
 
+/// A bank's corners as its grass lies on them, whichever way it faces.
+pub(crate) fn on_grass(corners: [AssetVertex; 6]) -> [AssetVertex; 6] {
+    corners.map(|corner| {
+        let [x, y, z] = corner.position;
+        AssetVertex { uv: [(x + y) / SQUARE, (z + y) / SQUARE], ..corner }
+    })
+}
+
+/// The same corners as those of a wall.
+pub(crate) fn in_concrete(corners: [AssetVertex; 6]) -> [AssetVertex; 6] {
+    corners.map(|corner| AssetVertex { color: CONCRETE.to_array(), uv: [0.0; 2], ..corner })
+}
+
 /// A piece of a street, `from` and `to` metres along it.
-struct Stretch<'a> {
+pub(crate) struct Stretch<'a> {
     network: &'a Network,
     ground: &'a Terrain,
-    street: &'a Street,
+    pub(crate) street: &'a Street,
     /// Its place among the network's streets.
     index: usize,
     from: f32,
@@ -467,27 +498,50 @@ struct Stretch<'a> {
 }
 
 impl<'a> Stretch<'a> {
-    fn new(network: &'a Network, ground: &'a Terrain, (index, from, to): (usize, f32, f32)) -> Self {
+    pub(crate) fn new(network: &'a Network, ground: &'a Terrain, (index, from, to): (usize, f32, f32)) -> Self {
         Self { network, ground, street: &network.streets[index], index, from, to }
     }
 
-    fn over(&self, s: f32, x: f32, lift: f32) -> Vec3 {
+    pub(crate) fn over(&self, s: f32, x: f32, lift: f32) -> Vec3 {
         let [px, pz] = self.street.beside(s, x);
         // Two streets of a type lie a little apart as well.
         let stacked = self.street.kind as usize as f32 * STACKED + (self.index % 3) as f32 * 0.004;
-        let ground = if self.street.bridge { 0.0 } else { self.ground.height(px, pz) };
-        Vec3::new(px, ground + self.street.height(s) + LIFT + stacked + lift, pz)
+        Vec3::new(px, self.street.over(self.ground, s, x) + LIFT + stacked + lift, pz)
     }
 
-    fn place(&self, s: f32, rib: Rib) -> Vec3 {
+    pub(crate) fn place(&self, s: f32, rib: Rib) -> Vec3 {
         if !rib.foot {
             return self.over(s, rib.x, rib.lift);
         }
         if self.street.bridge {
             return self.over(s, rib.x, -DECK);
         }
-        let raised = self.street.height(s);
-        self.over(s, rib.x + (SPREAD * raised).copysign(rib.x), -raised - BANK[1])
+        self.footing(s, rib)
+    }
+
+    /// Where the bank of a street, or the wall a bridge ends at, stands.
+    pub(crate) fn footing(&self, s: f32, rib: Rib) -> Vec3 {
+        // Out by a share of how high it is, then into the ground.
+        let edge = self.over(s, rib.x, 0.0);
+        let raised = (edge.y - self.shaped([edge.x, edge.z])).max(0.0);
+        let [x, z] = self.street.beside(s, rib.x + (SPREAD * raised).copysign(rib.x));
+        Vec3::new(x, self.shaped([x, z]).min(edge.y) - BANK[1], z)
+    }
+
+    /// The ground's height as the streets have it.
+    fn shaped(&self, at: [f32; 2]) -> f32 {
+        self.network.grading.height(self.ground, at)
+    }
+
+    /// How far it lies over the ground.
+    fn raised(&self, s: f32) -> f32 {
+        let at = self.over(s, 0.0, 0.0);
+        at.y - self.shaped([at.x, at.z])
+    }
+
+    /// Whether its sides are concrete there, not grass.
+    pub(crate) fn walled(&self, s: f32) -> bool {
+        self.street.bridge || self.raised(s) > WALLED
     }
 
     fn way(&self, s: f32, x: f32) -> Vec3 {
@@ -502,7 +556,7 @@ impl<'a> Stretch<'a> {
     /// over it is not in its way.
     fn clear_of(&self, s: f32, x: f32, of: impl Fn(&Street) -> bool) -> f32 {
         let streets = &self.network.streets;
-        self.network.clearance(self.street.beside(s, x), |other| other != self.index && streets[other].bridge == self.street.bridge && of(&streets[other]))
+        self.network.clearance(self.street.beside(s, x), |other| other != self.index && !self.street.goes_on.contains(&other) && streets[other].bridge == self.street.bridge && of(&streets[other]))
     }
 
     /// Whether the edge on that side (-1 left, 1 right) lies in the mouth of
@@ -512,7 +566,7 @@ impl<'a> Stretch<'a> {
     }
 
     /// Which of its looks this piece of it has.
-    fn variant(&self) -> usize {
+    pub(crate) fn variant(&self) -> usize {
         let laid = (self.from / RESURFACED).floor() as i32;
         (hash(self.street.look, laid, 89 + self.street.kind as u32) * VARIANTS as f32) as usize
     }
@@ -548,9 +602,7 @@ impl<'a> Stretch<'a> {
         let detail = &LEVELS[level];
         let rank = 1.0 + detail.rank + detail.stacked * kind as usize as f32;
         let material = kind as usize * VARIANTS + self.variant();
-        if mesh.parts.len() <= material {
-            mesh.parts.resize_with(material + 1, Vec::new);
-        }
+        let (mut paving, mut banks, mut walls) = (Vec::new(), Vec::new(), Vec::new());
         let length = period(kind);
         // From the start of a picture, so the numbers stay small.
         let first = (self.from / length).floor() * length;
@@ -583,8 +635,36 @@ impl<'a> Stretch<'a> {
                 };
                 let (near, far) = (normal(from), normal(to));
                 let [a0, b0, a1, b1] = [vertex(from, a, near), vertex(from, b, near), vertex(to, a, far), vertex(to, b, far)];
-                mesh.parts[material].extend([a0, b0, b1, a0, b1, a1]);
+                let corners = [a0, b0, b1, a0, b1, a1];
+                if !(a.foot || b.foot) {
+                    paving.extend(corners);
+                } else if self.walled(middle) {
+                    walls.extend(in_concrete(corners));
+                } else {
+                    banks.extend(on_grass(corners));
+                }
             }
+        }
+        mesh.part(material).extend(paving);
+        mesh.part(GROUNDS + GRASSED).extend(banks);
+        mesh.part(PLAIN).extend(walls);
+    }
+
+    /// The walls a bridge ends at, which close what leads up to it.
+    fn abut(&self, mesh: &mut Mesh) {
+        let street = self.street;
+        let paved = street.paved(0.0, street.length());
+        let (Some(first), Some(last)) = (paved.first(), paved.last()) else { return };
+        for (lands, s, here) in [(street.lands[0], first[0], self.from), (street.lands[1], last[1], self.to)] {
+            if !lands || s != here {
+                continue;
+            }
+            let half = street.half();
+            let [left, right] = [-1.0, 1.0].map(|side| {
+                let foot = Rib { x: side * (half + BANK[0]), lift: 0.0, driven: false, foot: true };
+                [self.over(s, side * half, 0.0), self.footing(s, foot)]
+            });
+            mesh.quad(PLAIN, [left[1], right[1], right[0], left[0]], CONCRETE);
         }
     }
 
@@ -619,7 +699,7 @@ impl<'a> Stretch<'a> {
     fn furnish(&self, level: usize, mesh: &mut Mesh) {
         let (street, kind) = (self.street, self.street.kind);
         let fast = matches!(kind, Kind::Highway | Kind::Motorway);
-        let raised = [self.from, (self.from + self.to) * 0.5, self.to].into_iter().any(|s| street.height(s) > 1.0);
+        let raised = [self.from, (self.from + self.to) * 0.5, self.to].into_iter().any(|s| self.raised(s) > RAISED);
         if !(fast || street.bridge || raised || kind == Kind::Country) {
             return;
         }
@@ -636,23 +716,27 @@ impl<'a> Stretch<'a> {
             if to - from < 0.5 {
                 continue;
             }
+            // Round a bend it takes a few bars, each straight.
+            let ways = [from, (from + to) * 0.5, to].map(|s| Vec2::from_array(street.at(s).1));
+            let turn = ways[0].angle_to(ways[1]).abs() + ways[1].angle_to(ways[2]).abs();
+            let bars = (turn / 0.12).ceil().clamp(1.0, 8.0) as usize;
+            let line = |x: f32, lift: f32| -> Vec<Vec3> { (0..=bars).map(|bar| self.over(from + (to - from) * bar as f32 / bars as f32, x, lift)).collect() };
             for side in [-1.0, 1.0] {
                 if [from, (from + to) * 0.5, to].into_iter().any(|s| self.open(s, side)) {
                     continue;
                 }
                 let x = side * out;
-                let falls = street.bridge || street.height(from) > 1.0 || {
-                    let [bx, bz] = street.beside(from, side * (street.half() + 6.0));
-                    self.over(from, x, 0.0).y - self.ground.height(bx, bz) > 1.7
+                let falls = street.bridge || self.raised(from) > RAISED || {
+                    let beyond = street.beside(from, side * (street.half() + 6.0));
+                    self.over(from, x, 0.0).y - self.shaped(beyond) > 1.7
                 };
-                let ends = |height: f32| [self.over(from, x, kerb + height), self.over(to, x, kerb + height)];
                 if solid {
-                    push_bar(&mut plain, ends(0.42), [0.12, 0.42], CONCRETE);
+                    push_bars(&mut plain, &line(x, kerb + 0.42), [0.12, 0.42], CONCRETE);
                 } else if fast || falls {
-                    push_bar(&mut steel, ends(0.62), [0.04, 0.155], GALVANISED);
+                    push_bars(&mut steel, &line(x, kerb + 0.62), [0.04, 0.155], GALVANISED);
                     // Over a drop, a handrail.
                     if street.bridge {
-                        push_bar(&mut steel, ends(1.05), [0.03, 0.03], GALVANISED);
+                        push_bars(&mut steel, &line(x, kerb + 1.05), [0.03, 0.03], GALVANISED);
                     }
                     if level == 0 {
                         let foot = self.over(from, x + side * 0.08, kerb + 0.35);
@@ -667,8 +751,8 @@ impl<'a> Stretch<'a> {
                 }
             }
             if kind == Kind::Highway {
-                push_bar(&mut plain, [self.over(from, 0.0, 0.2), self.over(to, 0.0, 0.2)], [0.3, 0.2], CONCRETE);
-                push_bar(&mut plain, [self.over(from, 0.0, 0.65), self.over(to, 0.0, 0.65)], [0.12, 0.25], CONCRETE);
+                push_bars(&mut plain, &line(0.0, 0.2), [0.3, 0.2], CONCRETE);
+                push_bars(&mut plain, &line(0.0, 0.65), [0.12, 0.25], CONCRETE);
             }
             if street.bridge && i % 4 == 2 {
                 self.push_pier(from, &mut plain);
@@ -695,13 +779,16 @@ impl<'a> Stretch<'a> {
     }
 }
 
-/// A level bar between `ends`, this much either side of and over their line.
-fn push_bar(out: &mut Vec<Vertex>, ends: [Vec3; 2], [aside, over]: [f32; 2], color: Vec3) {
-    let span = ends[1] - ends[0];
-    let forward = span.normalize();
-    let right = forward.cross(Vec3::Y).normalize();
-    let turned = Quat::from_mat3(&Mat3::from_cols(right, right.cross(forward), -forward));
-    push_box(out, Pose::new((ends[0] + ends[1]) * 0.5, turned), Vec3::ZERO, Vec3::new(aside, over, span.length() * 0.5), color);
+/// Bars along `line`, from each of its points to the next, this much either side
+/// of and over it.
+fn push_bars(out: &mut Vec<Vertex>, line: &[Vec3], [aside, over]: [f32; 2], color: Vec3) {
+    for ends in line.windows(2) {
+        let span = ends[1] - ends[0];
+        let forward = span.normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let turned = Quat::from_mat3(&Mat3::from_cols(right, right.cross(forward), -forward));
+        push_box(out, Pose::new((ends[0] + ends[1]) * 0.5, turned), Vec3::ZERO, Vec3::new(aside, over, span.length() * 0.5), color);
+    }
 }
 
 /// Standing on `foot`, +X toward the street.
