@@ -443,7 +443,7 @@ SPECIES = {
         spray=dict(needle_length=44, density=0.7, angle=40), bark=srgb((122, 90, 70)), ridges=7),
     # Beech: the valley floor's broadleaf.
     "beech": dict(
-        build=beech, leaves=[srgb((66, 100, 42)), srgb((80, 114, 48)), srgb((54, 86, 38))], twig=srgb((90, 80, 70)),
+        build=beech, leaves=[srgb((74, 100, 42)), srgb((90, 114, 48)), srgb((61, 86, 38))], twig=srgb((90, 80, 70)),
         bark=srgb((140, 136, 128)), ridges=3),
 }
 

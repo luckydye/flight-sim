@@ -44,7 +44,7 @@ mod telemetry;
 
 use cheet_renderer::{
     wgpu, Sun, Adaptation, AssetInstance, LocalExposure, Camera, Composite, Fog, Frame, Grade, LensDistortion,
-    Light, Options, Overlay, Press, Renderer, Sky, Vertex, Vignette,
+    LiftGammaGain, Light, Options, Overlay, Press, Renderer, RgbCurves, Sky, Spline, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::{PLUNGER_TRAVEL, SEAT_EYES};
@@ -282,10 +282,15 @@ impl App {
             let parts: Vec<f32> = l.split(',').map(|v| v.parse().expect("--look takes yaw,pitch in degrees")).collect();
             parts.try_into().expect("--look takes yaw,pitch in degrees")
         });
-        // The renderer's own look: its grade, contrast, reflections and
-        // light-driven compositing, which the greybox days turned off.
-        let mut grade = Grade::default();
-        grade.grain = 0.0;
+        // A clear day as an action camera takes it: rich greens, neutral
+        // greys, and shadows that stay dark.
+        let grade = Grade {
+            vividness: 1.33,
+            // A sunlit road comes out grey, its light being warm.
+            lift_gamma_gain: LiftGammaGain { lift: [0.0; 3], gamma: [1.0; 3], gain: [0.98, 1.0, 1.045], factor: 1.0 },
+            display: RgbCurves { combined: Spline::new(&[[0.0, 0.0], [0.25, 0.2], [0.6, 0.605], [1.0, 1.0]]), ..RgbCurves::default() },
+            ..Grade::default()
+        };
         let mut composite = Composite::default();
         // The share of reflected light the compositor adds to the albedo:
         // at its default half, it washes dark surfaces (forest, tyres,
@@ -300,15 +305,17 @@ impl App {
             // and haze that warms towards it and hides the far edge.
             sun: Sun {
                 direction: Vec3::new(0.45, 0.36, 0.80).normalize().to_array(),
-                intensity: 1.0,
+                intensity: 1.2,
             },
             // The sky's, which fills what the sun leaves in shade.
-            ambient: [0.80, 0.93, 1.12],
-            background: [0.74, 0.79, 0.86],
+            ambient: [0.80, 0.90, 1.05],
+            background: [0.52, 0.57, 0.62],
             // Fair-weather cumulus over the Inn valley: bases about 2,400 m above
             // the sea, just over the Nordkette's ridges, tops near 3,600 m.
             // Heights from the runway, as the world's are.
             sky: Some(Sky {
+                // Deep blue, darker than the clouds, which stand out white.
+                zenith: [0.24, 0.35, 0.76],
                 clouds: 0.25,
                 base: 1_800.0,
                 top: 3_000.0,
@@ -316,14 +323,14 @@ impl App {
                 ..Sky::default()
             }),
             fog: Fog {
-                density: 0.00005,
+                density: 0.00004,
                 height_falloff: 0.0006,
                 base_height: 0.0,
-                scattering: 0.45,
+                scattering: 0.3,
                 anisotropy: 0.7,
                 // Its own colour; toward the sun it takes the sun's, which the
                 // renderer reddens through the air the light crosses.
-                color: [0.50, 0.60, 0.76],
+                color: [0.33, 0.40, 0.50],
             },
             composite,
             bloom_strength: 0.25,
@@ -333,7 +340,7 @@ impl App {
                 factor: 0.0,
                 ..Default::default()
             },
-            exposure: -0.5,
+            exposure: -0.2,
             // The eye opens up as the view darkens, from a look into the
             // footwell to the night, a dozen stops under the day, where the
             // panel's lamps light what it sees. The key sits under the shade
@@ -342,7 +349,7 @@ impl App {
             // the shaded cabin opens up some toward the sunlit valley through
             // its windows, as the eye does, but stays darker than sunlight.
             adaptation: Adaptation { key: -5.5, strength: 0.8, widest: 10.0 },
-            local_exposure: LocalExposure { strength: 0.5, widest: 2.0 },
+            local_exposure: LocalExposure { strength: 0.65, widest: 2.6 },
 
             grade,
 
