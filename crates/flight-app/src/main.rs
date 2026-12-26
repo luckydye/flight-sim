@@ -92,6 +92,9 @@ const YOKE_RATE: f32 = 0.45;
 /// Trim and mixture travel per second while T/G or M/N are held.
 const TRIM_RATE: f32 = 0.65;
 const MIXTURE_RATE: f32 = 0.55;
+/// The street lamps come on as the sun sinks to this height, a sine: three
+/// degrees over the horizon.
+const STREET_LIT: f32 = 0.05;
 /// The panel's flood lights: tucked under the glare shield's lip, left and
 /// right, a few centimetres in front of the instruments, in the cockpit frame
 /// (eye at the origin). Their source is wide, so the panel is lit evenly
@@ -1256,6 +1259,10 @@ impl App {
             }));
         }
         self.instances.clear();
+        let eye = self.sim.state.position + self.view_offset();
+        if let Some(opened) = self.window.as_mut() {
+            opened.world.stream(&mut opened.renderer, eye)?;
+        }
         if let Some(opened) = self.window.as_ref() {
             opened.models.build_instances(
                 Vec3::ZERO,
@@ -1281,9 +1288,8 @@ impl App {
                     &mut self.instances,
                 );
             }
-            let eye = self.sim.state.position + self.view_offset();
             let sways = self.sim.sways(self.accumulator / FIXED_DT);
-            opened.world.instances(self.sim.state.position, eye, &sways, elapsed, &mut self.instances);
+            opened.world.instances(self.sim.state.position, eye, &sways, elapsed, self.street_lit(), &mut self.instances);
         }
         let view = match (&self.photo, self.sim.on_foot()) {
             (Some(_), _) => View::Outside,
@@ -1314,13 +1320,18 @@ impl App {
         Ok(())
     }
 
-    /// The cabin's lights, which turn with the aircraft: the dome light, off,
+    fn street_lit(&self) -> bool {
+        self.world_settings.sun().y < STREET_LIT
+    }
+
+    /// The street lamps near the eye, once it gets dark, and the cabin's
+    /// lights, which turn with the aircraft: the dome light, off,
     /// as by day the sun and sky light the cabin; and the panel's flood
     /// lights under the glare shield, lit while the master switch is on, as a
     /// 172S's are. They stand still on the airframe, whose indirect light
     /// they light: its probes settle around them. By day the lamps are left
     /// out: the sun drowns them, and their shadows would cost what no one sees.
-    fn cabin_lights(&self) -> Vec<Light> {
+    fn lights(&self) -> Vec<Light> {
         let lamps = self.sim.controls.master_switch && self.world_settings.sun().y < 0.0;
         let orientation = self.sim.state.orientation;
         let flood = |at: Vec3| Light {
@@ -1356,6 +1367,10 @@ impl App {
             shadow_clearance: 0.06,
             bounce: false,
         }))
+        .chain(self.window.iter().filter(|_| self.street_lit()).flat_map(|opened| {
+            let aircraft = self.sim.state.position;
+            opened.world.lights(aircraft, aircraft + self.view_offset())
+        }))
         .collect()
     }
 
@@ -1367,7 +1382,7 @@ impl App {
         if flying && self.in_cockpit() {
             self.draw_mouse_controls();
         }
-        let lights = self.cabin_lights();
+        let lights = self.lights();
         let (seated, offset, beside) = (self.in_cockpit(), self.view_offset(), self.beside());
         let (physical, factor) = {
             let window = &self.window.as_ref().ok_or("No window to draw in")?.window;

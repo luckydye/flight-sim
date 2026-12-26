@@ -18,6 +18,8 @@ pub mod imagery;
 pub mod instruments;
 pub mod interactions;
 pub mod people;
+mod streets;
+mod surfaces;
 pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};

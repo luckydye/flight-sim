@@ -12,7 +12,8 @@ Writes assets/terrain/<place>/:
   - heights.bin + place.json: the ground as a height grid, for the flight
     model and for the game to build the meshes from, under the aerial imagery
     it downloads itself (crates/flight-cockpit/src/imagery.rs);
-  - forest.bin, water.bin, buildings.bin: what stands and lies on it.
+  - forest.bin, water.bin, buildings.bin, streets.bin: what stands and lies
+    on it. `-- innsbruck --streets` remakes only the last.
 
 Engine frame: metres, +X right of the runway heading, +Y up, -Z along the
 heading (the takeoff direction), Y = 0 at the runway, whose centre lies at
@@ -29,6 +30,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -674,6 +676,143 @@ def buildings(place, imagery, ox, oy):
     return b"BLDG" + struct.pack("<II", 1, len(records)) + b"".join(records)
 
 
+# Streets: OpenStreetMap's ways (ODbL) as centre lines, which the game paves
+# (flight_core::streets). Written as streets.bin: per street its points, type,
+# flags, half the width of what is driven on, and a number its looks are drawn
+# by, the same for all of a street's ways; the points in engine (x, z) follow.
+STREET_HALF = FOREST_HALF
+STREET_RECORD = "<HBBfi"
+TRACK, LANE, COUNTRY, VILLAGE, _, MOTORWAY = range(6)  # flight_core::streets::Kind
+LIT, BRIDGE = 1, 2
+# Per class, how wide one without a width or lanes is, metres.
+STREET_WIDTHS = dict(
+    motorway=10.2, trunk=8.5, primary=7.5, secondary=7.0, tertiary=6.5, motorway_link=5.5, trunk_link=5.5,
+    primary_link=5.0, secondary_link=5.0, tertiary_link=5.0, unclassified=5.5, residential=5.5, living_street=5.0,
+    pedestrian=5.0, service=3.5, track=3.0)
+MAJOR = ("trunk", "primary", "secondary", "tertiary")
+
+
+def number(text):
+    try:
+        return float(text.replace(",", ".").removesuffix("m").strip())
+    except ValueError:
+        return None
+
+
+def street_type(tags):
+    """A way's (type, flags, half width, whether it runs one way), or none for
+    one that is not a street to pave."""
+    road = tags["highway"]
+    if tags.get("area") == "yes" or tags.get("tunnel", "no") != "no" or tags.get("covered") == "yes":
+        return None
+    if tags.get("service") in ("driveway", "parking_aisle", "drive-through"):
+        return None
+    one_way = road == "motorway" or tags.get("oneway") in ("yes", "1", "true") or tags.get("junction") == "roundabout"
+    speed = number(tags.get("maxspeed", ""))
+    town = tags.get("lit") == "yes" or tags.get("sidewalk") in ("both", "left", "right") or (speed is not None and speed <= 50)
+    if road == "track":
+        kind = TRACK
+    elif road == "motorway" or (road == "trunk" and one_way):
+        kind = MOTORWAY
+    elif one_way or road.endswith("_link"):
+        kind = LANE
+    elif road in MAJOR:
+        kind = VILLAGE if town else COUNTRY
+    else:
+        kind = VILLAGE if tags.get("sidewalk") == "both" else LANE
+    lanes = number(tags.get("lanes", ""))
+    width = number(tags.get("width", ""))
+    if width is None:
+        # A motorway's lanes, with its shoulder and the margin on the left.
+        width = STREET_WIDTHS[road] if lanes is None else lanes * 3.6 + 3.0 if kind == MOTORWAY else max(lanes * 3.0, 3.5)
+    flags = (LIT if tags.get("lit") == "yes" else 0) | (BRIDGE if tags.get("bridge", "no") != "no" else 0)
+    return kind, flags, min(max(width, 2.5), 18.0) / 2, one_way
+
+
+def chained(ways):
+    """Ways [(key, one way, node ids)] with those that go on as each other,
+    alike in their key, joined end to end."""
+    ways = dict(enumerate(ways))
+    ends = {}
+    for i, (key, _, nodes) in ways.items():
+        for node in {nodes[0], nodes[-1]}:
+            ends.setdefault((key, node), set()).add(i)
+    for (key, node), members in sorted(ends.items(), key=lambda item: str(item[0])):
+        if len(members) != 2:
+            continue
+        i, j = sorted(members)
+        (_, one_way, a), (_, _, b) = ways[i], ways[j]
+        if a[0] == a[-1] or b[0] == b[-1]:
+            continue
+        # Two ways that meet only to run back over each other stay apart.
+        if set(a[1:-1] + [a[0], a[-1]]) & set(b) != {node}:
+            continue
+        if one_way:
+            if a[-1] != node:
+                i, j, a, b = j, i, b, a
+            if a[-1] != node or b[0] != node:
+                continue
+        else:
+            a = a if a[-1] == node else a[::-1]
+            b = b if b[0] == node else b[::-1]
+        ways[i] = (key, one_way, a + b[1:])
+        del ways[j]
+        far = ends[(key, b[-1])]
+        far.discard(j)
+        far.add(i)
+        members.clear()
+    return list(ways.values())
+
+
+def streets(place):
+    """streets.bin, from the ways within STREET_HALF."""
+    h = STREET_HALF
+    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    la, lo = np.linspace(lat.min(), lat.max(), 4), np.linspace(lon.min(), lon.max(), 4)
+    classes = "|".join(STREET_WIDTHS)
+    found = {}
+    for i in range(3):
+        for j in range(3):
+            bbox = f"{la[i]:.5f},{lo[j]:.5f},{la[i + 1]:.5f},{lo[j + 1]:.5f}"
+            query = f'[out:json][timeout:180];way[highway~"^({classes})$"]({bbox});out body geom;'
+            for way in overpass(query, CACHE / "osm" / f"{place.key}-streets-{i}-{j}.json", "streets"):
+                found[way["id"]] = way
+    at, ways = {}, []
+    for way in found.values():
+        paved = street_type(way["tags"])
+        if paved is None:
+            continue
+        kind, flags, half, one_way = paved
+        x, z = engine_xz(place, np.array([p["lat"] for p in way["geometry"]]), np.array([p["lon"] for p in way["geometry"]]))
+        at.update(zip(way["nodes"], zip(x, z)))
+        look = zlib.crc32(way["tags"].get("name", way["tags"].get("ref", str(way["id"]))).encode()) & 0xffff
+        # Only its runs inside the square.
+        run = []
+        for node, inside in zip(way["nodes"] + [None], [*((np.abs(x) < h) & (np.abs(z) < h)), False]):
+            # Nor does a street double back on itself.
+            if inside and node not in run[-2:]:
+                run.append(node)
+                continue
+            if len(run) > 1:
+                ways.append(((kind, flags, half, look), one_way, run))
+            run = [run[-1], node] if inside and run[-1] != node else []
+    ways = chained(ways)
+    records = []
+    for (kind, flags, half, look), _, nodes in ways:
+        points = np.array([at[node] for node in nodes], "<f4")
+        records.append(struct.pack(STREET_RECORD, len(points), kind, flags, half, look) + points.tobytes())
+    print(f"[streets] {len(found)} ways, {len(records)} streets", flush=True)
+    return b"STRT" + struct.pack("<II", 1, len(records)) + b"".join(records)
+
+
+def streets_only(key):
+    """Remake only streets.bin."""
+    places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
+    out = ROOT / "assets" / "terrain" / key / "streets.bin"
+    out.write_bytes(streets(Place(key, places[key])))
+    print(f"[done] {out}", flush=True)
+
+
 def buildings_only(key):
     """Remake only buildings.bin."""
     places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
@@ -698,6 +837,8 @@ def main():
         return water_only(key)
     if "--forest" in sys.argv:
         return forest_only(key)
+    if "--streets" in sys.argv:
+        return streets_only(key)
     if "--buildings" in sys.argv:
         return buildings_only(key)
     places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
@@ -723,6 +864,7 @@ def main():
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)
     (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
+    (out / "streets.bin").write_bytes(streets(place))
     # Late, as the slowest: Overpass takes minutes a query.
     (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
     (out / "forest.bin").write_bytes(forest_map(place, (out / "buildings.bin").read_bytes()).tobytes())

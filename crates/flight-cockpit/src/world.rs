@@ -1,6 +1,6 @@
 //! The world around the airfield, built once: terrain shaped by
 //! `flight_core::terrain` and coloured by what grows there, the lake, forest,
-//! villages and roads, and the airfield. Each is an asset mesh in world
+//! villages and streets, and the airfield. Each is an asset mesh in world
 //! coordinates, placed every frame by the floating origin (shifted by the
 //! aircraft's position) rather than rebuilt.
 use crate::geometry::{
@@ -8,11 +8,12 @@ use crate::geometry::{
     push_ground_rect, Pose, C_TAXIWAY, C_YELLOW, RUNWAY_FAR_Z, RUNWAY_NEAR_Z,
 };
 use crate::ground::{Cover, Patch};
+use crate::streets::Streets;
 use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
-use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Material, Renderer, SkinVertex, Vertex};
+use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Light, Material, Renderer, SkinVertex, Vertex};
 use cheet_core::scenery::normal_of;
 use cheet_core::sway::{Sway, STIFFNESS};
-use flight_core::scenery::{is_forest, scene, Scene, SPECIES, VILLAGES};
+use flight_core::scenery::{is_forest, scene, Scene, SPECIES};
 use flight_core::terrain::{
     field_distance, ground, ground_height, ground_normal, hash, lake_distance, place_water, LAKE_CENTER, LAKE_LEVEL,
     LAKE_RADII, TERRAIN_HALF_EXTENT,
@@ -25,8 +26,6 @@ use std::f32::consts::TAU;
 const CELL: f32 = 100.0;
 /// Fields: blocks of cells, each sown with one crop.
 const FIELD_SIZE: (f32, f32) = (400.0, 300.0);
-/// The highway runs north-south east of the field.
-const HIGHWAY_X: f32 = 650.0;
 
 // sRGB albedo, as the renderer reads vertex colour.
 const MEADOW: Vec3 = Vec3::new(0.40, 0.50, 0.24);
@@ -40,7 +39,6 @@ const ROCK: Vec3 = Vec3::new(0.46, 0.44, 0.40);
 const ALPINE: Vec3 = Vec3::new(0.38, 0.43, 0.27);
 const MOWN: Vec3 = Vec3::new(0.38, 0.52, 0.22);
 const SHORE: Vec3 = Vec3::new(0.44, 0.40, 0.30);
-const ROAD: Vec3 = Vec3::new(0.25, 0.25, 0.26);
 const WALLS: [Vec3; 4] = [
     Vec3::new(0.86, 0.82, 0.74),
     Vec3::new(0.80, 0.74, 0.62),
@@ -55,6 +53,7 @@ pub struct World {
     /// A real place's ground, drawn as the aircraft's distance picks.
     terrain: Option<Terrain>,
     forest: Option<Forest>,
+    streets: Option<Streets>,
 }
 
 /// How near a tile must be, in its own widths, to give way to its four
@@ -100,9 +99,9 @@ impl Terrain {
 
 /// Triangles by material, as one asset mesh draws them.
 #[derive(Default)]
-struct Mesh {
+pub(crate) struct Mesh {
     /// Per material: vertices, as triangles.
-    parts: Vec<Vec<AssetVertex>>,
+    pub(crate) parts: Vec<Vec<AssetVertex>>,
 }
 
 impl Mesh {
@@ -123,27 +122,27 @@ impl Mesh {
     }
 
     /// A flat triangle, facing the way its winding says (counter-clockwise).
-    fn flat(&mut self, material: usize, corners: [Vec3; 3], color: Vec3) {
+    pub(crate) fn flat(&mut self, material: usize, corners: [Vec3; 3], color: Vec3) {
         let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y);
         self.tri(material, corners, [normal; 3], color);
     }
 
-    fn quad(&mut self, material: usize, [a, b, c, d]: [Vec3; 4], color: Vec3) {
+    pub(crate) fn quad(&mut self, material: usize, [a, b, c, d]: [Vec3; 4], color: Vec3) {
         self.flat(material, [a, b, c], color);
         self.flat(material, [a, c, d], color);
     }
 
     /// Greybox geometry (the airfield's builders), as it is.
-    fn greybox(&mut self, vertices: &[Vertex]) {
+    pub(crate) fn greybox(&mut self, material: usize, vertices: &[Vertex]) {
         for t in vertices.chunks_exact(3) {
             let p = t.iter().map(|v| Vec3::from_array(v.position)).collect::<Vec<_>>();
             let n = t.iter().map(|v| Vec3::from_array(v.normal)).collect::<Vec<_>>();
-            self.tri(0, [p[0], p[1], p[2]], [n[0], n[1], n[2]], Vec3::from_array(t[0].color));
+            self.tri(material, [p[0], p[1], p[2]], [n[0], n[1], n[2]], Vec3::from_array(t[0].color));
         }
     }
 
     /// Its vertices, indices and ranges, as an asset mesh takes them.
-    fn flatten(self) -> (Vec<AssetVertex>, Vec<u32>, Vec<DrawRange>) {
+    pub(crate) fn flatten(self) -> (Vec<AssetVertex>, Vec<u32>, Vec<DrawRange>) {
         let mut vertices = Vec::new();
         let mut ranges = Vec::new();
         for (material, part) in self.parts.into_iter().enumerate() {
@@ -203,6 +202,7 @@ enum Stage {
     Forest,
     Water,
     Buildings,
+    Streets,
 }
 
 impl WorldLoader {
@@ -309,7 +309,7 @@ impl WorldLoader {
                 let mut out = Vec::new();
                 build_world_markings(&mut out, Pose::IDENTITY);
                 let mut airfield = Mesh::default();
-                airfield.greybox(&out);
+                airfield.greybox(0, &out);
                 // Paint on the runway, which casts no shadow of its own.
                 self.meshes.push(airfield.upload(renderer, &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?);
                 self.stage = Stage::Forest;
@@ -329,9 +329,13 @@ impl WorldLoader {
             }
             Stage::Buildings => {
                 build_buildings(renderer, &mut self.meshes)?;
+                self.stage = Stage::Streets;
+            }
+            Stage::Streets => {
+                let streets = Streets::build(renderer)?;
                 let detail = areas(&self.info)?.1;
                 let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
-                return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take() }));
+                return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take(), streets: Some(streets) }));
             }
         }
         Ok(None)
@@ -341,7 +345,7 @@ impl WorldLoader {
 impl World {
     /// Nothing yet: what draws while a [`WorldLoader`] works.
     pub fn empty() -> Self {
-        Self { meshes: Vec::new(), terrain: None, forest: None }
+        Self { meshes: Vec::new(), terrain: None, forest: None, streets: None }
     }
 
     /// The world at place, all at once.
@@ -358,7 +362,8 @@ impl World {
     pub fn remove(self, renderer: &mut Renderer) {
         let terrain = self.terrain.into_iter().flat_map(|terrain| terrain.levels.into_iter().flatten().chain(terrain.reflected));
         let forest = self.forest.into_iter().flat_map(|forest| forest.tiles.into_iter().chain(forest.models).chain(forest.bendy));
-        for mesh in self.meshes.into_iter().chain(terrain).chain(forest) {
+        let streets: Vec<u32> = self.streets.iter().flat_map(Streets::meshes).collect();
+        for mesh in self.meshes.into_iter().chain(terrain).chain(forest).chain(streets) {
             renderer.remove_instance_mesh(mesh);
         }
     }
@@ -371,22 +376,19 @@ impl World {
         build_terrain(&mut terrain);
         build_lake(&mut terrain);
         meshes.push(terrain.upload(renderer, &[ground(), water])?);
-        let mut roads = Mesh::default();
-        build_roads(&mut roads);
-        meshes.push(roads.upload(renderer, &[ground()])?);
         build_buildings(renderer, &mut meshes)?;
         let mut airfield = Mesh::default();
         build_airfield(&mut airfield);
         // The greybox builders' winding is not to be trusted.
         meshes.push(airfield.upload(renderer, &[Material { double_sided: true, ..ground() }])?);
-        Ok(Self { meshes, terrain: None, forest: Some(Forest::plant(renderer)?) })
+        Ok(Self { meshes, terrain: None, forest: Some(Forest::plant(renderer)?), streets: Some(Streets::build(renderer)?) })
     }
 
     /// The world's instances, shifted so the aircraft is at the origin.
     /// `eye` is the camera in the world: the real trees stand around it, as
     /// the impostors fade out near it, those of `sways` bent and shaking at
-    /// `time`, in seconds.
-    pub fn instances(&self, aircraft: Vec3, eye: Vec3, sways: &[Sway], time: f32, out: &mut Vec<AssetInstance>) {
+    /// `time`, in seconds. The street lamps glow if `lit`.
+    pub fn instances(&self, aircraft: Vec3, eye: Vec3, sways: &[Sway], time: f32, lit: bool, out: &mut Vec<AssetInstance>) {
         let transform = Mat4::from_translation(-aircraft).to_cols_array();
         out.extend(self.meshes.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
         if let Some(terrain) = &self.terrain {
@@ -400,6 +402,20 @@ impl World {
         if let Some(forest) = &self.forest {
             forest.instances(aircraft, eye, sways, time, transform, out);
         }
+        if let Some(streets) = &self.streets {
+            streets.instances(eye, lit, transform, out);
+        }
+    }
+
+    /// Builds the streets `eye` comes near, a part a frame, and drops those it
+    /// has left behind.
+    pub fn stream(&mut self, renderer: &mut Renderer, eye: Vec3) -> Result<(), String> {
+        self.streets.as_mut().map_or(Ok(()), |streets| streets.stream(renderer, eye))
+    }
+
+    /// The light the street lamps near `eye` cast, shifted as the instances are.
+    pub fn lights(&self, aircraft: Vec3, eye: Vec3) -> Vec<Light> {
+        self.streets.as_ref().map_or(Vec::new(), |streets| streets.lights(aircraft, eye))
     }
 }
 
@@ -737,37 +753,6 @@ fn build_lake(mesh: &mut Mesh) {
     }
 }
 
-fn build_roads(mesh: &mut Mesh) {
-    let highway: Vec<(f32, f32)> = (0..=480).map(|i| (HIGHWAY_X, i as f32 * 50.0 - TERRAIN_HALF_EXTENT)).collect();
-    push_road(mesh, &highway, 7.0);
-    // Each village to the highway, and the airfield's access road.
-    for &((x, z), _) in &VILLAGES {
-        push_road(mesh, &line((x, z), (HIGHWAY_X, z)), 4.0);
-    }
-    push_road(mesh, &line((180.0, -200.0), (HIGHWAY_X, -200.0)), 4.0);
-}
-
-fn line(a: (f32, f32), b: (f32, f32)) -> Vec<(f32, f32)> {
-    let length = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-    let steps = (length / 40.0).ceil().max(1.0) as usize;
-    (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-        })
-        .collect()
-}
-
-/// A road draped over the ground along `points`, `half` metres either side.
-fn push_road(mesh: &mut Mesh, points: &[(f32, f32)], half: f32) {
-    let at = |(x, z): (f32, f32)| Vec3::new(x, ground_height(x, z).max(LAKE_LEVEL + 0.3) + 0.35, z);
-    for w in points.windows(2) {
-        let (a, b) = (at(w[0]), at(w[1]));
-        let side = (b - a).cross(Vec3::Y).normalize_or(Vec3::X) * half;
-        mesh.quad(0, [a + side, a - side, b - side, b + side], ROAD);
-    }
-}
-
 fn build_airfield(mesh: &mut Mesh) {
     let mut out = Vec::new();
     let pose = Pose::IDENTITY;
@@ -783,5 +768,5 @@ fn build_airfield(mesh: &mut Mesh) {
     build_world_markings(&mut out, pose);
     build_world_side_objects(&mut out, pose);
     build_world_airport_landmarks(&mut out, pose);
-    mesh.greybox(&out);
+    mesh.greybox(0, &out);
 }

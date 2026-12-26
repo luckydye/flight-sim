@@ -11,6 +11,7 @@
 pub mod level;
 mod model;
 pub mod scenery;
+pub mod streets;
 pub mod terrain;
 pub mod water;
 pub mod weather;

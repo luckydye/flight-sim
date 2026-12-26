@@ -1,6 +1,7 @@
 //! What stands on the ground: the woods and the buildings, planted once for
 //! the engine to collide with and the world to be drawn from, so what you see
 //! is what you hit.
+use crate::streets::{network, Lamp, Network, Village, LAMP_STYLES, POST};
 use crate::terrain::{fbm, field_distance, ground_height, hash, lake_distance, place_scene};
 use crate::water::Water;
 use cheet_core::level::LevelBrush;
@@ -74,8 +75,9 @@ pub struct Paint {
 }
 
 /// The scenery, and how to draw it: a look for each tree, and a paint for each
-/// building that is drawn as one. The generated airfield's own buildings come
-/// after those, drawn in more detail than they collide.
+/// building that is drawn as one. The street lamps and the generated airfield's
+/// own buildings come after those, drawn in more detail than they
+/// collide.
 pub struct Scene {
     pub scenery: Arc<Scenery>,
     pub looks: Vec<Look>,
@@ -122,8 +124,12 @@ pub fn scene() -> &'static Scene {
 /// them, but for those whose crowns it saw over water, their species by height
 /// above the valley: broadleaf and pine low down, spruce on the slopes, larch
 /// up to the tree line. Dense near the airfield, sparser and taller further
-/// out.
-pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &[u8]) -> Result<Scene, String> {
+/// out. And its streets, which both keep clear of.
+pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &[u8], streets: &[u8]) -> Result<(Network, Scene), String> {
+    let (mut buildings, paints) = read_buildings(buildings)?;
+    let town = Scenery::new(Vec::new(), Vec::new(), buildings);
+    let network = Network::surveyed(ground, water, streets, |at| town.buildings_near(at, 0.0).into_iter().any(|i| covers(&town.buildings[i as usize].ring, at)))?;
+    buildings = town.buildings;
     let valley = ground.height(0.0, 0.0);
     let (mut trees, mut looks) = (Vec::new(), Vec::new());
     let plots = (2.0 * forest.half / PLOT) as i32;
@@ -138,7 +144,7 @@ pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &
             let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
             let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
             let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
-            if hash(gx, gz, 7) >= forest.density(x, z) || water.inside(x, z) > 0.0 {
+            if hash(gx, gz, 7) >= forest.density(x, z) || water.inside(x, z) > 0.0 || network.clearance([x, z], |_| true) < KERB {
                 continue;
             }
             let roll = hash(gx, gz, 23);
@@ -152,8 +158,24 @@ pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &
             looks.push(Look { turn: hash(gx, gz, 19) * TAU, tint: 0.85 + 0.15 * hash(gx, gz, 17) });
         }
     }
-    let (buildings, paints) = read_buildings(buildings)?;
-    Ok(Scene { scenery: Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings)), looks, paints })
+    buildings.extend(network.lamps.iter().map(post));
+    let scene = Scene { scenery: Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings)), looks, paints };
+    Ok((network, scene))
+}
+
+/// A street lamp's post, as it is collided with.
+fn post(lamp: &Lamp) -> Building {
+    let height = LAMP_STYLES[lamp.style].height;
+    house(lamp.at, 0.0, [2.0 * POST; 2], height, height)
+}
+
+/// Whether `at` lies inside the footprint `ring` (even-odd).
+fn covers(ring: &[[f32; 2]], at: [f32; 2]) -> bool {
+    let crossed = |(i, a): (usize, &[f32; 2])| {
+        let b = ring[(i + 1) % ring.len()];
+        (a[1] > at[1]) != (b[1] > at[1]) && at[0] < a[0] + (b[0] - a[0]) * (at[1] - a[1]) / (b[1] - a[1])
+    };
+    ring.iter().enumerate().filter(|&edge| crossed(edge)).count() % 2 == 1
 }
 
 /// buildings.bin (tools/fetch_terrain.py): each building's footprint and
@@ -182,8 +204,14 @@ fn read_buildings(bytes: &[u8]) -> Result<(Vec<Building>, Vec<Paint>), String> {
     Ok((buildings, paints))
 }
 
-/// The generated world's woods, villages and hangars.
+/// Trees stand at least this far off what is driven on, metres: in the open,
+/// and in a real place, whose woods are mapped around its streets.
+const VERGE: f32 = 5.0;
+const KERB: f32 = 1.0;
+
+/// The generated world's woods, villages, street lamps and hangars.
 fn generated() -> Scene {
+    let network = network();
     let (mut trees, mut looks) = (Vec::new(), Vec::new());
     let steps = (TREE_RADIUS / TREE_SPACING) as i32;
     for (iz, ix) in (-steps..=steps).flat_map(|iz| (-steps..=steps).map(move |ix| (iz, ix))) {
@@ -191,7 +219,7 @@ fn generated() -> Scene {
         let (x, z) = (ix as f32 * TREE_SPACING + jitter(11), iz as f32 * TREE_SPACING + jitter(13));
         let within = x * x + (z + 600.0) * (z + 600.0) <= TREE_RADIUS * TREE_RADIUS;
         // Some are missing, for clearings.
-        if !within || !is_forest(x, z) || hash(ix, iz, 19) < 0.18 {
+        if !within || !is_forest(x, z) || hash(ix, iz, 19) < 0.18 || network.clearance([x, z], |_| true) < VERGE {
             continue;
         }
         let roll = hash(ix, iz, 29);
@@ -200,16 +228,14 @@ fn generated() -> Scene {
         looks.push(Look { turn: hash(ix, iz, 37) * TAU, tint: 0.85 + 0.15 * hash(ix, iz, 31) });
     }
     let (mut buildings, mut paints) = (Vec::new(), Vec::new());
-    for (v, &((cx, cz), houses)) in VILLAGES.iter().enumerate() {
-        let v = v as i32;
-        // Houses along a main street and its side lanes, facing them.
-        let street = hash(v, 0, 41) * TAU;
-        let (sin, cos) = street.sin_cos();
+    for (v, (village, &(_, houses))) in network.villages.iter().zip(&VILLAGES).enumerate() {
+        let (v, street) = (v as i32, village.turn);
+        // Houses along the main street and its lanes, facing them.
         for h in 0..houses as i32 {
-            let (lane, slot) = ((h % 4) - 2, (h / 4) - (houses as i32 / 8));
-            let along = slot as f32 * 26.0 + (hash(v, h, 43) - 0.5) * 8.0;
+            let lane = (h % 4) - 2;
+            let along = Village::plot(h, houses) + (hash(v, h, 43) - 0.5) * 8.0;
             let across = lane as f32 * 34.0 + 17.0 + (hash(v, h, 47) - 0.5) * 6.0;
-            let (x, z) = (cx + cos * along - sin * across, cz + sin * along + cos * across);
+            let [x, z] = village.place(along, across);
             if lake_distance(x, z) < 1.3 || field_distance(x, z) < 120.0 {
                 continue;
             }
@@ -218,11 +244,12 @@ fn generated() -> Scene {
             buildings.push(house([x, z], street, [length, width], eave, eave + width * 0.45));
             paints.push(Paint { wall: (hash(v, h, 67) * 4.0) as usize, roof: (hash(v, h, 71) * 3.0) as usize });
         }
-        // A church at the centre, its tower at the end of the nave.
-        buildings.push(house([cx, cz], street, [22.0, 11.0], 9.0, 14.0));
-        buildings.push(house([cx + cos * 13.0, cz + sin * 13.0], street, [6.0, 6.0], 24.0, 30.0));
+        // A church at the main street's head, its tower toward it.
+        buildings.push(house(village.place(village.from - 24.0, 0.0), street, [22.0, 11.0], 9.0, 14.0));
+        buildings.push(house(village.place(village.from - 11.0, 0.0), street, [6.0, 6.0], 24.0, 30.0));
         paints.extend([Paint { wall: 2, roof: 2 }; 2]);
     }
+    buildings.extend(network.lamps.iter().map(post));
     for (x, z, width, depth, wall, roof, turn) in HANGARS {
         // The ridge runs from the door to the back, along the hangar's own Z.
         buildings.push(house([x, z], FRAC_PI_2 - turn, [depth, width], wall, wall + roof));

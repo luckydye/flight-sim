@@ -7,6 +7,7 @@
 //! north and west horizon. A lake lies south-east of the field.
 
 use crate::scenery::{surveyed, Scene, ShareMap};
+use crate::streets::Network;
 use crate::water::Water;
 use cheet_core::terrain::Terrain;
 use std::path::Path;
@@ -38,6 +39,7 @@ struct Place {
     name: String,
     ground: Arc<Terrain>,
     water: Water,
+    streets: Network,
     scene: Scene,
 }
 
@@ -59,9 +61,9 @@ pub fn open_place(dir: &Path) -> Result<(), String> {
     ground.validate()?;
     let forest = ShareMap::new(&info, "forest", read("forest.bin")?)?;
     let water = Water::new(&ShareMap::new(&info, "water", read("water.bin")?)?, &ground);
-    let scene = surveyed(&ground, &forest, &water, &read("buildings.bin")?)?;
+    let (streets, scene) = surveyed(&ground, &forest, &water, &read("buildings.bin")?, &read("streets.bin")?)?;
     let name = dir.file_name().and_then(|name| name.to_str()).ok_or("the place's folder has no name")?.to_owned();
-    PLACE.set(Place { name, ground: Arc::new(ground), water, scene }).map_err(|_| "a place is already open".to_string())
+    PLACE.set(Place { name, ground: Arc::new(ground), water, streets, scene }).map_err(|_| "a place is already open".to_string())
 }
 
 /// The name of the open place, or the generated world's.
@@ -72,6 +74,11 @@ pub fn place() -> &'static str {
 /// What stands on the open place, if one is.
 pub fn place_scene() -> Option<&'static Scene> {
     PLACE.get().map(|place| &place.scene)
+}
+
+/// The open place's streets, if one is.
+pub fn place_streets() -> Option<&'static Network> {
+    PLACE.get().map(|place| &place.streets)
 }
 
 /// The open place's rivers and lakes, if one is.

@@ -172,7 +172,7 @@ impl App {
                 .draw(controls.master_switch, controls.magnetos, &mut local);
             self.add_to_cockpit(local);
         }
-        let lights = self.cabin_lights();
+        let lights = self.lights();
         let seat = self.seat.unwrap_or(Mat4::IDENTITY);
         // The floating origin is the pilot's eye: in the cockpit your seat
         // turns with the aircraft; walking around, it stands where you walk.
@@ -258,7 +258,7 @@ impl App {
             for frame in 0..bench::WARMUP + bench::FRAMES {
                 let start = Instant::now();
                 self.update()?;
-                let lights = self.cabin_lights();
+                let lights = self.lights();
                 let aircraft = Mat4::from_quat(self.sim.state.orientation);
                 let opened = self.window.as_mut().ok_or("No bench renderer")?;
                 let Display::Bench { eyes } = &opened.display else {
@@ -429,7 +429,7 @@ impl App {
                     angle_up: half,
                     angle_down: -half,
                 };
-                let lights = self.cabin_lights();
+                let lights = self.lights();
                 let opened = self.window.as_mut().ok_or("No shot renderer")?;
                 let Display::Bench { eyes } = &opened.display else {
                     return Ok(());
