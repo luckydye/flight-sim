@@ -39,7 +39,7 @@ fn grass() -> Vec<f32> {
 }
 
 /// Pebbles, few of them large, on fine grit.
-fn gravel() -> Vec<f32> {
+pub fn gravel() -> Vec<f32> {
     let mut heights = vec![0.12; SIZE * SIZE];
     stones(&mut heights, 14_000, 0.012, 0.05, 710);
     rough(&mut heights, &[(5, 0.05), (15, 0.1)], 711);
@@ -47,7 +47,7 @@ fn gravel() -> Vec<f32> {
 }
 
 /// Clods, with a stone here and there.
-fn soil() -> Vec<f32> {
+pub fn soil() -> Vec<f32> {
     let mut heights = vec![0.0; SIZE * SIZE];
     stones(&mut heights, 900, 0.01, 0.03, 720);
     rough(&mut heights, &[(6, 0.6), (15, 0.8), (21, 0.7), (53, 0.7), (120, 0.6), (260, 0.5)], 721);

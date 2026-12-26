@@ -2,7 +2,10 @@
 //! map (CC BY 4.0, credited as "basemap.at"): downloaded once, as the map's
 //! own tiles, and read in the engine's coordinates.
 use crate::geometry::{RUNWAY_FAR_Z, RUNWAY_NEAR_Z};
+use flight_core::streets::Network;
+use glam::Vec2;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +22,14 @@ pub const DETAIL_ZOOM: u32 = 18;
 /// A map tile's side, pixels.
 const TILE: usize = 256;
 const EARTH: f64 = 6_378_137.0;
+
+/// The photographed streets lie beside the drawn ones by up to some metres. So
+/// far past what is driven on they are painted over, less and less between the
+/// two, with what lies `BEYOND` or further.
+const GHOSTS: [f32; 2] = [4.5, 7.0];
+const BEYOND: f32 = 7.5;
+/// How far off that is looked for, metres.
+const SEARCHED: f32 = 26.0;
 
 /// A rectangle of the engine's ground: x0, z0, x1, z1.
 pub type Area = [f32; 4];
@@ -190,18 +201,21 @@ impl Picture {
 pub struct Imagery {
     pub site: Site,
     pub zoom: u32,
+    /// All there is of it.
+    pub area: Area,
 }
 
 impl Imagery {
     /// `area` seen from above, `size` pixels square, its first row at z0, each
-    /// pixel the mean of `block` by `block`.
-    pub fn picture(&self, area: Area, size: usize, block: usize) -> Result<Picture, String> {
+    /// pixel the mean of `block` by `block`. Around `streets`, which are drawn
+    /// over it, without those in it.
+    pub fn picture(&self, area: Area, size: usize, block: usize, streets: Option<&Network>) -> Result<Picture, String> {
         // Named by all it is made from, so a place moved or cut up otherwise
         // gets pictures of its own.
         let Site { lat, lon, heading } = self.site;
         let folder = Path::new(PICTURES).join(format!("{lat}_{lon}_{heading}"));
         let [x0, z0, x1, z1] = area;
-        let file = folder.join(format!("{}_{x0}_{z0}_{x1}_{z1}_{size}x{block}.rgb", self.zoom));
+        let file = folder.join(format!("{}_{x0}_{z0}_{x1}_{z1}_{size}x{block}{}.rgb", self.zoom, streets.map_or(String::new(), |streets| format!("_{:x}", fingerprint(streets)))));
         let fail = |e: std::io::Error| format!("{}: {e}", file.display());
         if file.exists() {
             let pixels = std::fs::read(&file).map_err(fail)?;
@@ -210,7 +224,12 @@ impl Imagery {
             }
             return Ok(Picture { width: size, height: size, pixels });
         }
-        let picture = Tiles::open(self.site, area, self.zoom)?.picture(area, size * block).shrunk(block);
+        let picture = {
+            let around = [area[0] - SEARCHED, area[1] - SEARCHED, area[2] + SEARCHED, area[3] + SEARCHED];
+            let [x0, z0, x1, z1] = self.area;
+            let around = [around[0].max(x0), around[1].max(z0), around[2].min(x1), around[3].min(z1)];
+            Tiles::open(self.site, around, self.zoom)?.picture(area, size * block, streets)
+        }.shrunk(block);
         std::fs::create_dir_all(&folder).map_err(fail)?;
         // Under this process's own name until it is whole.
         let part = file.with_extension(format!("{}.part", std::process::id()));
@@ -247,7 +266,7 @@ impl Tiles {
     }
 
     /// See [`Imagery::picture`].
-    fn picture(&self, area: Area, size: usize) -> Picture {
+    fn picture(&self, area: Area, size: usize, streets: Option<&Network>) -> Picture {
         let [x0, z0, x1, z1] = area.map(f64::from);
         let mut pixels = vec![0; size * size * 3];
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -259,14 +278,50 @@ impl Tiles {
                         let (column, row) = (i % size, n * band + i / size);
                         let x = x0 + (column as f64 + 0.5) / size as f64 * (x1 - x0);
                         let z = z0 + (row as f64 + 0.5) / size as f64 * (z1 - z0);
-                        let (px, py) = self.site.pixel(x, z, self.zoom);
-                        pixel.copy_from_slice(&self.picture.sample(px - self.corner.0, py - self.corner.1).map(|v| v as u8));
+                        let at = Vec2::new(x as f32, z as f32);
+                        let color = streets.map_or_else(|| self.color(at), |streets| self.cleared(at, streets));
+                        pixel.copy_from_slice(&color.map(|v| v as u8));
                     }
                 });
             }
         });
         Picture { width: size, height: size, pixels }
     }
+
+    fn color(&self, at: Vec2) -> [f32; 3] {
+        let (x, y) = self.site.pixel(f64::from(at.x), f64::from(at.y), self.zoom);
+        self.picture.sample(x - self.corner.0, y - self.corner.1)
+    }
+
+    /// The colour at `at`, or where a street in the picture shows beside one of
+    /// `streets`, that of what grows beyond it.
+    fn cleared(&self, at: Vec2, streets: &Network) -> [f32; 3] {
+        let color = self.color(at);
+        let nearest = |at: Vec2| streets.nearest(at.to_array(), |street| !streets.streets[street].bridge);
+        let Some((away, middle)) = nearest(at).filter(|(away, _)| *away < GHOSTS[1]) else { return color };
+        let out = (at - Vec2::from_array(middle)).normalize_or(Vec2::X);
+        // On its own side of the street, or else across it.
+        let clear = |way: Vec2| {
+            (1..=SEARCHED as usize * 2).map(|step| at + way * (step as f32 * 0.5)).find(|&at| nearest(at).is_none_or(|(away, _)| away >= BEYOND))
+        };
+        let Some(beyond) = clear(out).or_else(|| clear(-out)) else { return color };
+        let grown = self.color(beyond);
+        // Only what is greener is painted over it: no roofs, and no fields.
+        let green = |[r, g, b]: [f32; 3]| (g - (r + b) * 0.5) / (r + g + b + 1.0);
+        let greener = ((green(grown) - green(color)) / 0.03).clamp(0.0, 1.0);
+        let share = greener * ((GHOSTS[1] - away) / (GHOSTS[1] - GHOSTS[0])).clamp(0.0, 1.0);
+        std::array::from_fn(|c| color[c] + (grown[c] - color[c]) * share)
+    }
+}
+
+/// Tells networks of streets that lie otherwise apart.
+fn fingerprint(streets: &Network) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for street in &streets.streets {
+        (street.bridge, street.carriage.to_bits(), street.points.len()).hash(&mut hasher);
+        street.points.iter().flatten().for_each(|v| v.to_bits().hash(&mut hasher));
+    }
+    hasher.finish()
 }
 
 /// A downloaded tile's RGB pixels.

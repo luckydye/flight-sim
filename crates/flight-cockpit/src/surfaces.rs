@@ -1,10 +1,14 @@
 //! What the streets are paved with, painted here: per type of street
 //! `VARIANTS` pictures, each as wide as the street and `period` metres long,
 //! over and over along it. Markings, wheel tracks, cracks and paving are all in
-//! them, so further off they blur as the renderer's mip levels do.
+//! them, so further off they blur as the renderer's mip levels do. Their alpha
+//! says where a street lies: at its sides it crumbles into the ground around it.
+use crate::detail;
+use crate::streets::BANK;
 use flight_core::streets::{Kind, VARIANTS};
 use flight_core::terrain::hash;
 use glam::Vec3;
+use std::sync::LazyLock;
 
 /// A picture's size, texels: across the street and along it.
 pub const SIZE: [usize; 2] = [512, 1024];
@@ -14,7 +18,7 @@ pub const SQUARE: f32 = 32.0;
 
 const WHITE: Vec3 = Vec3::new(0.84, 0.84, 0.81);
 const GRASS: Vec3 = Vec3::new(0.38, 0.44, 0.24);
-const GRAVEL: Vec3 = Vec3::new(0.52, 0.49, 0.43);
+const GRAVEL: Vec3 = Vec3::new(0.57, 0.545, 0.49);
 const DIRT: Vec3 = Vec3::new(0.42, 0.34, 0.25);
 const CONCRETE: Vec3 = Vec3::new(0.58, 0.57, 0.54);
 
@@ -28,37 +32,40 @@ pub fn period(kind: Kind) -> f32 {
     }
 }
 
-/// A picture of the street from above, sRGB, opaque.
+/// What gravel and dirt are painted with: the ground's own, as `detail` has them.
+static PEBBLES: LazyLock<Vec<f32>> = LazyLock::new(detail::gravel);
+static CLODS: LazyLock<Vec<f32>> = LazyLock::new(detail::soil);
+
+/// How far the pictures of `kind` reach either side of its middle, metres.
+pub fn reach(kind: Kind) -> f32 {
+    kind.half() + BANK[0]
+}
+
+/// A picture of the street from above, sRGB, solid where its alpha is over a half.
 pub fn picture(kind: Kind, variant: usize) -> Vec<u8> {
     let canvas = Canvas { period: period(kind), seed: (kind as u32 * VARIANTS as u32 + variant as u32) * 16 + 900 };
-    canvas.paint(kind.half(), |x, y| match kind {
+    let color = |x: f32, y: f32| match kind {
         Kind::Highway => canvas.highway(x, y, variant),
         Kind::Country => canvas.country(x, y, variant),
         Kind::Village => canvas.village(x, y, variant),
         Kind::Lane => canvas.lane(x, y, variant),
         Kind::Track => canvas.track(x, y, variant),
         Kind::Motorway => canvas.motorway(x, y, variant),
-    })
+    };
+    canvas.paint(reach(kind), color, |x, y| canvas.crumbles(x, y, canvas.solid(kind, x, y, variant)))
 }
 
-/// How many pictures of ground without a direction there are, and which are
-/// gravel, for where only tracks meet, and grass, for banks. The first
-/// `VARIANTS` are asphalt, for the other junctions.
-pub const SQUARES: usize = VARIANTS + 2;
+/// How many pictures of ground without a direction there are, and which is
+/// gravel, for where only tracks meet. The first `VARIANTS` are asphalt, for the
+/// other junctions.
+pub const SQUARES: usize = VARIANTS + 1;
 pub const GRAVELLED: usize = VARIANTS;
-pub const GRASSED: usize = VARIANTS + 1;
 
 /// The pictures of such ground, `SQUARE` metres a side.
 pub fn square(look: usize) -> Vec<u8> {
     let canvas = Canvas { period: SQUARE, seed: ((Kind::ALL.len() * VARIANTS + look) * 16 + 900) as u32 };
-    canvas.paint(SQUARE * 0.5, |x, y| {
-        let rough = |size: f32| 0.9 + 0.12 * canvas.noise(x, y, size, 1.0, 14);
-        match look {
-            GRAVELLED => GRAVEL * rough(0.2),
-            GRASSED => GRASS * rough(0.3) * rough(2.5),
-            _ => canvas.asphalt(x, y, look, &[]),
-        }
-    })
+    let color = |x: f32, y: f32| if look == GRAVELLED { canvas.gravel(x, y) } else { canvas.asphalt(x, y, look, &[]) };
+    canvas.paint(SQUARE * 0.5, color, |_, _| 1.0)
 }
 
 /// Whether `v` lies in a band `wide` about `at`.
@@ -74,8 +81,9 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// The picture that has `color` at each place, `half` metres to either side.
-    fn paint(&self, half: f32, color: impl Fn(f32, f32) -> Vec3) -> Vec<u8> {
+    /// The picture that has `color` and `alpha` at each place, `half` metres to
+    /// either side.
+    fn paint(&self, half: f32, color: impl Fn(f32, f32) -> Vec3, alpha: impl Fn(f32, f32) -> f32) -> Vec<u8> {
         let [width, length] = SIZE;
         let mut pixels = Vec::with_capacity(width * length * 4);
         for row in 0..length {
@@ -85,7 +93,7 @@ impl Canvas {
                 let grain = hash(column as i32, row as i32, self.seed) - 0.5;
                 let color = color(x, y) + Vec3::splat(grain * 0.07);
                 pixels.extend(color.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| (v * 255.0).round() as u8));
-                pixels.push(255);
+                pixels.push((alpha(x, y) * 255.0).round() as u8);
             }
         }
         pixels
@@ -155,16 +163,59 @@ impl Canvas {
         y.rem_euclid(long + apart) < long
     }
 
-    /// The verge outside `from`: gravel, then grass.
-    fn verge(&self, x: f32, y: f32, from: f32) -> Vec3 {
-        let out = x.abs() - from + 0.25 * self.noise(x, y, 0.3, 1.5, 10);
-        GRAVEL.lerp(GRASS, (out / 0.6).clamp(0.0, 1.0)) * (0.9 + 0.1 * self.noise(x, y, 0.2, 1.0, 11))
+    /// The height there of one of `detail`'s materials.
+    fn height(&self, x: f32, y: f32, heights: &[f32]) -> f32 {
+        let size = detail::SIZE as i32;
+        let [column, row] = [x, y].map(|v| (v / detail::TILE * size as f32).floor() as i32);
+        // As many texels as one of a picture's is long.
+        (0..8).map(|i| heights[((row + i / 2).rem_euclid(size) * size + (column + i % 2).rem_euclid(size)) as usize]).sum::<f32>() / 8.0
+    }
+
+    /// `color` lying as `heights` does, dark where that is low.
+    fn loose(&self, x: f32, y: f32, heights: &[f32], color: Vec3) -> Vec3 {
+        color * (0.45 + 1.1 * self.height(x, y, heights)) * (0.95 + 0.08 * self.noise(x, y, 1.6, 2.0, 11))
+    }
+
+    fn gravel(&self, x: f32, y: f32) -> Vec3 {
+        self.loose(x, y, &PEBBLES, GRAVEL)
+    }
+
+    fn dirt(&self, x: f32, y: f32) -> Vec3 {
+        self.loose(x, y, &CLODS, DIRT)
+    }
+
+    /// How deep `off` lies in a track's rut, up to 1. Its edges wander.
+    fn rut(&self, x: f32, y: f32) -> f32 {
+        1.0 - ((x.abs() - 0.85).abs() / (0.42 + 0.1 * self.noise(x.signum(), y, 0.8, 1.0, 15))).powi(4).min(1.0)
+    }
+
+    /// How much of the ground a street covers there, 0 to 1: all of it where it
+    /// is driven on, and less and less past that.
+    fn solid(&self, kind: Kind, x: f32, y: f32, variant: usize) -> f32 {
+        let off = x.abs();
+        let ends = |from: f32, to: f32| 1.0 - (off - from) / (to - from);
+        match (kind, variant) {
+            (Kind::Track, 0) => ends(1.2, 2.5),
+            // Little grows between the ruts either.
+            (Kind::Track, 1) => self.rut(x, y).max(0.45 * ends(1.0, 1.9).min(1.0)),
+            (Kind::Track, _) => if band(off, 0.85, 0.8) { 1.0 } else { 0.4 * ends(1.2, 1.7).min(1.0) },
+            (Kind::Village, _) => ends(kind.half(), reach(kind)),
+            // Its edge of setts.
+            (Kind::Lane, 0) => ends(kind.half() - 0.15, reach(kind)),
+            _ => ends(kind.carriage() + 0.1, reach(kind)),
+        }
+    }
+
+    /// The alpha of what covers the ground so much, pebble by pebble rather than thinly.
+    fn crumbles(&self, x: f32, y: f32, solid: f32) -> f32 {
+        let lot = 1.1 - self.height(x, y, &PEBBLES) * 1.2 + 0.2 * self.noise(x, y, 0.6, 1.4, 20) + 0.1 * self.noise(x, y, 0.13, 1.0, 21);
+        (0.5 + (solid * 1.3 - 0.15 - lot) * 3.0).clamp(0.0, 1.0)
     }
 
     fn highway(&self, x: f32, y: f32, variant: usize) -> Vec3 {
         let off = x.abs();
         if off > Kind::Highway.carriage() {
-            return self.verge(x, y, Kind::Highway.carriage());
+            return self.gravel(x, y);
         }
         // Between the carriageways: concrete, grass, or gravel.
         if off < 1.0 {
@@ -179,7 +230,7 @@ impl Canvas {
     fn motorway(&self, x: f32, y: f32, variant: usize) -> Vec3 {
         let carriage = Kind::Motorway.carriage();
         if x.abs() > carriage {
-            return self.verge(x, y, carriage);
+            return self.gravel(x, y);
         }
         let road = self.asphalt(x, y, variant, &[-2.75, 0.85]);
         let marked = band(x, -4.6, 0.2) || band(x, 2.7, 0.2) || (band(x, -0.95, 0.15) && self.dash(y, 6.0, 12.0));
@@ -189,7 +240,7 @@ impl Canvas {
     fn country(&self, x: f32, y: f32, variant: usize) -> Vec3 {
         let edge = Kind::Country.carriage() + 0.08 * self.noise(x.signum(), y, 0.5, 1.0, 13);
         if x.abs() > edge {
-            return self.verge(x, y, edge);
+            return self.gravel(x, y);
         }
         let road = self.asphalt(x, y, variant, &[-1.6, 1.6]);
         // The oldest never had its edges marked.
@@ -200,6 +251,9 @@ impl Canvas {
     fn village(&self, x: f32, y: f32, variant: usize) -> Vec3 {
         let off = x.abs();
         let kerb = Kind::Village.carriage();
+        if off > Kind::Village.half() {
+            return self.gravel(x, y);
+        }
         if off > kerb + 0.15 {
             // The pavement: slabs, asphalt, or bricks.
             return match variant {
@@ -228,29 +282,20 @@ impl Canvas {
         let off = x.abs();
         let carriage = Kind::Lane.carriage();
         if off > carriage {
-            // Setts, gravel or just grass beside it.
-            return match variant {
-                0 => self.paving(off, y, [0.16, 0.125], Vec3::new(0.44, 0.42, 0.40)),
-                1 => GRAVEL * (0.9 + 0.12 * self.noise(x, y, 0.15, 1.0, 14)),
-                _ => self.verge(x, y, carriage),
-            };
+            // Setts or gravel beside it.
+            return if variant == 0 && off < Kind::Lane.half() { self.paving(off, y, [0.16, 0.125], Vec3::new(0.44, 0.42, 0.40)) } else { self.gravel(x, y) };
         }
         self.manhole(x + 0.6, y - self.period * 0.7, self.asphalt(x, y, variant, &[0.0]))
     }
 
     fn track(&self, x: f32, y: f32, variant: usize) -> Vec3 {
         let off = x.abs();
-        // How deep in a rut it is, whose edges wander.
-        let rut = 1.0 - ((off - 0.85).abs() / (0.42 + 0.1 * self.noise(x.signum(), y, 0.8, 1.0, 15))).powi(4).min(1.0);
-        let rough = 0.9 + 0.14 * self.noise(x, y, 0.18, 1.0, 16);
-        let grown = GRASS * (0.88 + 0.14 * self.noise(x, y, 0.25, 1.0, 17));
         match variant {
-            // Gravel all over, grown in from the sides.
-            0 => GRAVEL.lerp(GRASS, ((off - 1.4) / 0.5).clamp(0.0, 1.0)) * (rough - 0.06 * rut),
-            1 => grown.lerp(DIRT * rough, rut),
+            // Gravel all over.
+            0 => self.gravel(x, y) * (1.0 - 0.07 * self.rut(x, y)),
             // Two strips of concrete slabs.
-            _ if band(off, 0.85, 0.8) => self.paving(off - 0.45, y, [0.8, 2.0], CONCRETE),
-            _ => grown,
+            2 if band(off, 0.85, 0.8) => self.paving(off - 0.45, y, [0.8, 2.0], CONCRETE),
+            _ => self.dirt(x, y),
         }
     }
 

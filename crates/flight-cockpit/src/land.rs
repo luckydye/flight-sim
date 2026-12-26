@@ -13,7 +13,7 @@ use cheet_renderer::{AssetMesh, AssetVertex, Material, TextureData, TextureKind,
 use flight_core::scenery::{Scene, SPECIES};
 use flight_core::streets::{Lamp, Network};
 use flight_core::terrain::{hash, place};
-use flight_core::water::Water;
+use flight_core::water::{Water, UNDER};
 use glam::{Quat, Vec3};
 
 /// The ground's textures, pixels square: a tile's, which on those of size 2 is as
@@ -92,15 +92,15 @@ impl Land {
     /// The open place's, by its place.json and relief.bin.
     pub fn new(uploads: &Uploads, info: &serde_json::Value, relief: Vec<u8>) -> Result<Self, String> {
         let ground = &place().ground;
-        let (site, sharp) = (Site::new(info)?, areas(info)?.1);
+        let (site, (whole, sharp)) = (Site::new(info)?, areas(info)?);
         if sharp.iter().any(|edge| (edge + ground.half_extent) % Tile::side(SHAPED) != 0.0) {
             return Err(format!("place.json: detail_area {sharp:?} is not of whole tiles of {} m", Tile::side(SHAPED)));
         }
         let side = crate::detail::SIZE as u32;
         Ok(Self {
             water: &place().water,
-            imagery: Imagery { site, zoom: PLACE_ZOOM },
-            sharp: (Imagery { site, zoom: DETAIL_ZOOM }, sharp),
+            imagery: Imagery { site, zoom: PLACE_ZOOM, area: whole },
+            sharp: (Imagery { site, zoom: DETAIL_ZOOM, area: sharp }, sharp),
             relief: Relief::new(info, relief)?,
             detail: uploads.create_texture(&TextureData { width: side, height: side, pixels: &crate::detail::map() }, TextureKind::Color),
         })
@@ -113,7 +113,7 @@ impl Land {
 pub(crate) fn reflected(uploads: &Uploads, info: &serde_json::Value) -> Result<AssetMesh, String> {
     let (ground, water) = (&place().ground, &place().water);
     let patch = Patch { row: 0, column: 0, cells: [ground.size - 1; 2], stride: 1 };
-    let picture = Imagery { site: Site::new(info)?, zoom: PLACE_ZOOM }.picture(patch.area(ground), 256, 8)?;
+    let picture = Imagery { site: Site::new(info)?, zoom: PLACE_ZOOM, area: areas(info)?.0 }.picture(patch.area(ground), 256, 8, None)?;
     crate::ground::build(uploads, ground, water, None, patch, &Cover::Vertices(picture), None, 0.0, true)
 }
 
@@ -192,11 +192,12 @@ impl Source {
         // The tiles up to the size the sharp imagery is cut by lie all inside it
         // or all outside.
         let inside = area[0] >= *x0 && area[1] >= *z0 && area[2] <= *x1 && area[3] <= *z1;
+        let streets = streets::level(tile.size).map(|_| self.network);
         let picture = if tile.size <= SHAPED && inside {
-            sharp.picture(area, SHARP_TEXTURE, 1)?
+            sharp.picture(area, SHARP_TEXTURE, 1, streets)?
         } else {
             // As sharp as the imagery is, but no larger than TEXTURE.
-            imagery.picture(area, TEXTURE >> 2usize.saturating_sub(tile.size), 1 << tile.size.saturating_sub(2))?
+            imagery.picture(area, TEXTURE >> 2usize.saturating_sub(tile.size), 1 << tile.size.saturating_sub(2), streets)?
         };
         let grading = (tile.size <= SHAPED).then_some(&self.network.grading);
         let skirt = SKIRT_CELLS * ground.step * stride as f32;
@@ -256,7 +257,9 @@ impl Source {
     /// Where tree `i` stands.
     pub fn foot(&self, i: u32) -> Vec3 {
         let at = self.scene.scenery.trees[i as usize].at;
-        Vec3::new(at[0], self.network.grading.height(self.ground, at) - TREE_SUNK, at[1])
+        let grading = &self.network.grading;
+        let height = grading.shored(self.land.water, at, grading.height(self.ground, at));
+        Vec3::new(at[0], height - TREE_SUNK, at[1])
     }
 
     /// The middle of the crown of tree `i`, were it `larger` times its size, and
@@ -271,8 +274,8 @@ impl Source {
     fn water(&self, tile: Tile) -> Result<Option<AssetMesh>, String> {
         let mut mesh = Mesh::default();
         build_water(self.land.water, tile.area(self.ground), &mut mesh);
-        // Glacial meltwater: green-grey, not the blue of a lake.
-        mesh.build(&self.uploads, &[Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() }])
+        // Glacial meltwater: milky with silt, not the blue of a lake.
+        mesh.build(&self.uploads, &[Material { water: true, base_color: [0.13, 0.155, 0.12, 1.0], roughness: 0.05, ..Default::default() }])
     }
 }
 
@@ -337,12 +340,11 @@ fn simpler(building: &Building, error: f32) -> Option<Building> {
 }
 
 /// A place's rivers and lakes in `area`: a sheet at the water's level, over the
-/// bed the ground sinks to under it. Between the corners of the water's cells the
-/// sheet is cut where the shore crosses (marching triangles), so it runs
-/// smoothly instead of in steps.
+/// bed the ground sinks to under it. It is cut (marching triangles) a little way in
+/// under the bank, whose own surface draws the shore.
 fn build_water(water: &Water, area: [f32; 4], mesh: &mut Mesh) {
     let n = water.size;
-    let inside = |c: usize, r: usize| water.inside[r * (n + 1) + c];
+    let inside = |c: usize, r: usize| water.inside[r * (n + 1) + c] + UNDER;
     let corner = |i: usize| i as f32 * water.cell - water.half;
     let at = |x: f32, z: f32| Vec3::new(x, water.level(x, z), z);
     let mut part = |corners: [(f32, f32, f32); 3]| {

@@ -489,15 +489,21 @@ impl Network {
     /// How far `at` lies outside what is driven on of the streets that `of`
     /// takes by their index: negative on one, and infinite past `REACH`.
     pub fn clearance(&self, at: [f32; 2], of: impl Fn(usize) -> bool) -> f32 {
+        self.nearest(at, of).map_or(f32::INFINITY, |(away, _)| away)
+    }
+
+    /// The same, and the point nearest to `at` in the middle of that street.
+    pub fn nearest(&self, at: [f32; 2], of: impl Fn(usize) -> bool) -> Option<(f32, [f32; 2])> {
         self.near(at)
             .iter()
             .filter(|&&[street, _]| of(street))
             .map(|&[street, i]| {
                 let street = &self.streets[street];
                 let (a, b) = (street.points[i], street.points[i + 1]);
-                distance(at, mix(a, b, nearest(at, a, b))) - street.carriage
+                let middle = mix(a, b, nearest(at, a, b));
+                (distance(at, middle) - street.carriage, middle)
             })
-            .fold(f32::INFINITY, f32::min)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 
@@ -544,6 +550,9 @@ pub struct Grading {
     pub size: usize,
     /// The least and the most.
     pub bounds: Vec<[f32; 2]>,
+    /// How far off the edge of the nearest street is, metres, up to where its
+    /// bank ends.
+    pub beside: Vec<f32>,
 }
 
 impl Grading {
@@ -560,11 +569,16 @@ impl Grading {
     /// Ground this near to a street's height is left as it is, metres: the
     /// street lies about as far over that.
     const LEFT: f32 = 0.06;
+    /// Water takes no ground from this near to a street's edge, metres, and all
+    /// it would from this far on, which is over a cell's diagonal short of where
+    /// the street's bank ends: that has all corners of the cells up to there.
+    const HELD: [f32; 2] = [3.0, 6.0];
 
     fn new(ground: &Terrain, streets: &[Street]) -> Self {
         let half = ground.half_extent;
         let size = (2.0 * half / Self::CELL).round() as usize + 1;
         let mut bounds = vec![[f32::NEG_INFINITY, f32::INFINITY]; size * size];
+        let mut beside = vec![Self::LEVEL + Self::BANK; size * size];
         for street in streets.iter().filter(|street| !street.bridge) {
             let level = street.half() + Self::LEVEL;
             let reach = level + Self::BANK;
@@ -583,12 +597,14 @@ impl Grading {
                             let [least, most] = &mut bounds[row * size + column];
                             *least = least.max(height - out * Self::FALLS);
                             *most = most.min(height + out * Self::RISES);
+                            let edge = &mut beside[row * size + column];
+                            *edge = edge.min(away - street.half());
                         }
                     }
                 }
             }
         }
-        Self { half, size, bounds }
+        Self { half, size, bounds, beside }
     }
 
     /// Ground of `height` as it is shaped at a corner of the cells, if it is.
@@ -599,6 +615,30 @@ impl Grading {
         let filled = if height < least - Self::LEFT { least.min(height + Self::FILLED) } else { height };
         let shaped = if filled > most + Self::LEFT { most } else { filled };
         (shaped != height).then_some(shaped)
+    }
+
+    /// Ground of `height` at (`x`, `z`), shaped already, as `water` leaves it,
+    /// which takes none from under a street.
+    pub fn shored(&self, water: &Water, [x, z]: [f32; 2], height: f32) -> f32 {
+        if !water.shapes(x, z) {
+            return height;
+        }
+        let [(column, u), (row, v)] = [x, z].map(|v| {
+            let at = ((v + self.half) / Self::CELL).clamp(0.0, self.size as f32 - 1.001);
+            (at as usize, at.fract())
+        });
+        let between = |of: &dyn Fn(usize) -> f32| {
+            let [a, b, c, d] = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(c, r)| of((row + r) * self.size + column + c));
+            (a * (1.0 - u) + b * u) * (1.0 - v) + (c * (1.0 - u) + d * u) * v
+        };
+        let sunk = water.sunk(x, z, height);
+        let held = 1.0 - smoothstep(Self::HELD[0], Self::HELD[1], between(&|i| self.beside[i]));
+        if held == 0.0 {
+            return sunk;
+        }
+        let least = between(&|i| self.bounds[i][0]);
+        assert!(least.is_finite(), "a street at [{x}, {z}] shapes only some of the ground around it");
+        sunk + (height.min(least) - sunk).max(0.0) * held
     }
 
     /// The height of `ground` anywhere, as it is shaped.

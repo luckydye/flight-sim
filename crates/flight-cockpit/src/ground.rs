@@ -45,47 +45,63 @@ fn normal(ground: &Terrain, row: usize, column: usize) -> Vec3 {
     Vec3::new(-slope_x, 1.0, -slope_z).normalize()
 }
 
-/// A cell of a patch, cut as finely as the water's map where it meets water or
-/// is shaped for a street.
+/// How many parts a side the water's cells are cut into along its banks, on
+/// ground near enough to be shaped for streets.
+const FINE: usize = 4;
+
+/// A cell of a patch, cut as finely as the water's map where it is shaped for a
+/// street, and into `parts` of its cells where it is for the water.
 /// Its corners are at (0, 0), (1, 0), (0, 1) and (1, 1) of its width and depth.
 pub struct Shore<'a> {
     pub water: &'a Water,
     pub grading: Option<&'a Grading>,
     pub corners: [AssetVertex; 4],
-    /// How many of the water's cells it is across.
+    pub parts: usize,
+    /// How many of those parts it is across.
     pub across: usize,
-    /// Its first corner among the patch's of the water's cells.
+    /// Its first corner among the patch's of them.
     pub first: [usize; 2],
 }
 
 impl Shore<'_> {
-    /// Where the water's corner (`c`, `r`) of the cell lies, in x and z.
+    /// Where the parts' corner (`c`, `r`) of the cell lies, in x and z.
     pub fn place(&self, c: usize, r: usize) -> [f32; 2] {
         let [x, _, z] = self.corners[0].position;
-        [x + c as f32 * self.water.cell, z + r as f32 * self.water.cell]
+        let part = self.water.cell / self.parts as f32;
+        [x + c as f32 * part, z + r as f32 * part]
     }
 
     /// What the cell's corners have, `of` each, at (`c`, `r`) on its triangles.
     pub fn blend(&self, c: usize, r: usize, of: impl Fn(&AssetVertex) -> f32) -> f32 {
-        let (u, v) = (c as f32 / self.across as f32, r as f32 / self.across as f32);
-        // On (0, 0), (0, 1), (1, 1), or on (0, 0), (1, 1), (1, 0).
-        let weights = if v >= u { [1.0 - v, 0.0, v - u, u] } else { [1.0 - u, u - v, 0.0, v] };
-        self.corners.iter().zip(weights).map(|(corner, weight)| of(corner) * weight).sum()
+        weigh(self.corners.each_ref().map(of), c as f32 / self.across as f32, r as f32 / self.across as f32)
     }
 
-    /// How high streets have the ground at (`c`, `r`), if not as it was.
+    /// How high streets have the ground at (`c`, `r`), a corner of the water's
+    /// own cells, if not as it was.
     pub fn graded(&self, c: usize, r: usize) -> Option<f32> {
         self.grading?.shaped(self.place(c, r), self.blend(c, r, |corner| corner.position[1]))
     }
 
+    /// How high the ground is at (`c`, `r`) without the water: on the triangles
+    /// of the water's cell there, as the streets have its corners.
+    pub fn dry(&self, c: usize, r: usize) -> f32 {
+        let parts = self.parts;
+        let first = [c, r].map(|at| (at / parts * parts).min(self.across - parts));
+        let last = first.map(|at| at + parts);
+        let corner = |c: usize, r: usize| self.graded(c, r).unwrap_or_else(|| self.blend(c, r, |corner| corner.position[1]));
+        let corners = [corner(first[0], first[1]), corner(last[0], first[1]), corner(first[0], last[1]), corner(last[0], last[1])];
+        weigh(corners, (c - first[0]) as f32 / parts as f32, (r - first[1]) as f32 / parts as f32)
+    }
+
     /// The ground at (`c`, `r`): on the cell's triangles, as they are without
-    /// water and streets, then shaped for those, then sunk under water.
+    /// water and streets, then shaped for those, then as the water leaves it.
     pub fn vertex(&self, c: usize, r: usize) -> AssetVertex {
         let blend = |of: &dyn Fn(&AssetVertex) -> f32| self.blend(c, r, of);
         let [x, z] = self.place(c, r);
-        let height = self.graded(c, r).unwrap_or_else(|| blend(&|corner| corner.position[1]));
+        let dry = self.dry(c, r);
+        let height = self.grading.map_or_else(|| self.water.sunk(x, z, dry), |grading| grading.shored(self.water, [x, z], dry));
         AssetVertex {
-            position: [x, self.water.sunk(x, z, height), z],
+            position: [x, height, z],
             normal: std::array::from_fn(|i| blend(&|corner| corner.normal[i])),
             color: std::array::from_fn(|i| blend(&|corner| corner.color[i])),
             uv: std::array::from_fn(|i| blend(&|corner| corner.uv[i])),
@@ -93,13 +109,18 @@ impl Shore<'_> {
         }
     }
 
-    /// Whether any of the square of `cells` from (`c`, `r`) is water or graded,
-    /// its edges included, which a neighbour then cuts alike.
+    /// Whether any of the square of `cells` parts from (`c`, `r`) is shaped, by
+    /// the corners of the water's cells in it, its edges included, which a
+    /// neighbour then cuts alike. One such cell need only be cut for a bank.
     pub fn shaped(&self, c: usize, r: usize, cells: usize) -> bool {
-        (r..=r + cells).any(|r| {
-            (c..=c + cells).any(|c| {
+        if cells == self.parts {
+            let corners = [(c, r), (c + cells, r), (c, r + cells), (c + cells, r + cells)].map(|(c, r)| self.place(c, r));
+            return corners.iter().any(|&[x, z]| self.water.shapes(x, z)) && !corners.iter().all(|&[x, z]| self.water.bed(x, z));
+        }
+        (r..=r + cells).step_by(self.parts).any(|r| {
+            (c..=c + cells).step_by(self.parts).any(|c| {
                 let [x, z] = self.place(c, r);
-                self.water.inside(x, z) > 0.0 || self.graded(c, r).is_some()
+                self.water.shapes(x, z) || self.graded(c, r).is_some()
             })
         })
     }
@@ -107,8 +128,14 @@ impl Shore<'_> {
     /// Adds the square of `cells` from (`c`, `r`): whole where it is as it was, else
     /// in ever smaller ones. `shared` has the corners cut so far, by their place in the patch.
     pub fn cut(&self, c: usize, r: usize, cells: usize, vertices: &mut Vec<AssetVertex>, indices: &mut Vec<u32>, shared: &mut HashMap<[usize; 2], u32>) {
+        // From one of the water's cells on, at once to its parts.
+        let whole = cells / self.parts;
         if cells > 1 && self.shaped(c, r, cells) {
-            let parts = if cells % 2 == 0 { 2 } else { cells };
+            let parts = match whole {
+                1 => cells,
+                _ if whole % 2 == 0 => 2,
+                _ => whole,
+            };
             let part = cells / parts;
             for i in 0..parts * parts {
                 self.cut(c + i % parts * part, r + i / parts * part, part, vertices, indices, shared);
@@ -123,6 +150,13 @@ impl Shore<'_> {
         });
         indices.extend([0, 1, 2, 0, 2, 3].map(|i| corners[i]));
     }
+}
+
+/// Between a cell's `corners`, at (0, 0), (1, 0), (0, 1) and (1, 1), on its two
+/// triangles.
+fn weigh([a, b, c, d]: [f32; 4], u: f32, v: f32) -> f32 {
+    // On (0, 0), (0, 1), (1, 1), or on (0, 0), (1, 1), (1, 0).
+    if v >= u { a * (1.0 - v) + c * (v - u) + d * u } else { a * (1.0 - u) + b * (u - v) + d * v }
 }
 
 /// `patch`, sunk under `water` and shaped by `grading`, with its picture. A
@@ -155,8 +189,9 @@ pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option
         }
     }
     let width = stride as f32 * ground.step;
-    let fine = (width / water.cell).round() as usize;
-    assert_eq!(fine as f32 * water.cell, width, "the water's cells divide the ground's");
+    let parts = if grading.is_some() { FINE } else { 1 };
+    let fine = (width / water.cell).round() as usize * parts;
+    assert_eq!((fine / parts) as f32 * water.cell, width, "the water's cells divide the ground's");
     assert_eq!(water.cell, Grading::CELL, "streets shape the ground by the water's cells");
     let texture = match cover {
         Cover::Textures(picture, relief) => Some((picture, picture.rgba(), relief)),
@@ -170,10 +205,10 @@ pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option
     }
     let mut vertices = corners.clone();
     let mut indices = Vec::with_capacity(6 * columns * rows + 24 * (columns + rows));
-    // The cell at (`c`, `r`), if it meets water or is graded.
+    // The cell at (`c`, `r`), if the water or a street shapes it.
     let shore = |c: usize, r: usize| {
         let a = r * across + c;
-        let shore = Shore { water, grading, corners: [a, a + 1, a + across, a + across + 1].map(|i| corners[i]), across: fine, first: [c * fine, r * fine] };
+        let shore = Shore { water, grading, corners: [a, a + 1, a + across, a + across + 1].map(|i| corners[i]), parts, across: fine, first: [c * fine, r * fine] };
         shore.shaped(0, 0, fine).then_some(shore)
     };
     let mut shared = HashMap::new();

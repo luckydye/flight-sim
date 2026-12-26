@@ -8,7 +8,7 @@
 use crate::geometry::{push_box, push_cylinder, push_vertex, Pose};
 use crate::junctions;
 use crate::surfaces;
-use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE};
+use crate::surfaces::{period, picture, reach, square, SIZE};
 use crate::land::Plot;
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
@@ -27,12 +27,16 @@ const STACKED: f32 = 0.015;
 /// sides, for the rain to run off.
 pub(crate) const KERB: f32 = 0.12;
 pub(crate) const CROWN: f32 = 0.04;
-/// The sides reach this far out, and down into the ground. A raised street's
-/// reach out further by a share of how high it stands, and are walls from
-/// `WALLED` metres on.
-pub(crate) const BANK: [f32; 2] = [0.35, 0.6];
+/// How far over its street a verge's outer edge lies.
+pub(crate) const VERGE: f32 = -0.05;
+/// The sides reach this far out, down onto the ground. A raised street's reach
+/// out further by a share of how high it stands, and are walls from `WALLED`
+/// metres on, which stand so deep in it.
+pub(crate) const BANK: [f32; 2] = [0.6, 0.6];
 const SPREAD: f32 = 0.2;
 const WALLED: f32 = 1.0;
+/// How far over the ground a side ends, unseen but clear of it, metres.
+const HEM: f32 = 0.02;
 
 /// A level of detail of the streets.
 pub(crate) struct Level {
@@ -85,8 +89,10 @@ const AFAR: ([f32; 3], f32) = ([1.0, 0.80, 0.55], 0.014);
 /// The materials, after the pictures of every type of street.
 pub(crate) const PLAIN: usize = Kind::ALL.len() * VARIANTS;
 const STEEL: usize = PLAIN + 1;
-/// Junctions and banks: see `surfaces::square`.
+/// Junctions: see `surfaces::square`.
 pub(crate) const GROUNDS: usize = STEEL + 1;
+/// The pictures of every type of street again, cut out where they crumble.
+pub(crate) const EDGES: usize = GROUNDS + surfaces::SQUARES;
 
 pub(crate) const PAINT: Vec3 = Vec3::new(0.84, 0.84, 0.81);
 const CONCRETE: Vec3 = Vec3::new(0.62, 0.61, 0.58);
@@ -172,17 +178,19 @@ fn paved(picture: Option<&Vec<u8>>) -> Material<'_> {
     Material { double_sided: false, casts_shadow: false, textures: [picture, None, None, None, None], ..Default::default() }
 }
 
-/// Every type of street in each of its looks, then what stands beside them, and
-/// junctions and banks.
+/// Every type of street in each of its looks, then what stands beside them,
+/// junctions, and the streets' edges.
 fn materials(pictures: Option<&[Vec<u8>]>) -> Vec<Material<'_>> {
     // Fresh asphalt shines a little; gravel and grass do not.
     const ASPHALT: [f32; VARIANTS] = [0.78, 0.9, 0.86];
     let roughness = |i: usize| if i / VARIANTS == Kind::Track as usize { 0.97 } else { ASPHALT[i % VARIANTS] };
-    let mut materials: Vec<Material> = (0..PLAIN).map(|i| Material { roughness: roughness(i), ..paved(pictures.map(|p| &p[i])) }).collect();
+    let street = |i: usize, alpha_cutoff: f32| Material { roughness: roughness(i), alpha_cutoff, ..paved(pictures.map(|p| &p[i])) };
+    let mut materials: Vec<Material> = (0..PLAIN).map(|i| street(i, 0.0)).collect();
     // The greybox builders' winding is not to be trusted: both sides draw.
     materials.push(Material { roughness: 0.8, ..Default::default() });
     materials.push(Material { roughness: 0.45, metallic: 0.6, ..Default::default() });
     materials.extend((0..surfaces::SQUARES).map(|look| Material { roughness: ASPHALT.get(look).copied().unwrap_or(0.97), ..paved(pictures.map(|p| &p[PLAIN + look])) }));
+    materials.extend((0..PLAIN).map(|i| street(i, 0.5)));
     materials
 }
 
@@ -202,7 +210,7 @@ fn glowing(level: usize) -> Vec<Material<'static>> {
 
 /// A place across a street: how far right of its middle, how far over its
 /// surface, and whether it belongs to what is driven on, or is the foot of its
-/// bank, in the ground or at the bottom of a bridge's deck.
+/// bank, on the ground, or of its wall, in it or at the bottom of a bridge's deck.
 #[derive(Clone, Copy)]
 pub(crate) struct Rib {
     pub(crate) x: f32,
@@ -217,7 +225,7 @@ fn ribs(street: &Street, level: usize) -> Vec<Rib> {
     let rib = |x: f32, lift: f32| Rib { x, lift, driven: x.abs() <= carriage, foot: false };
     let side: Vec<Rib> = match (level, street.kind) {
         (0, Kind::Village) => vec![rib(carriage, 0.0), rib(carriage + 0.02, KERB), rib(half, KERB)],
-        (0, _) => vec![rib(carriage, 0.0), rib(half, -0.03)],
+        (0, _) => vec![rib(carriage, 0.0), rib(half, VERGE)],
         _ => vec![rib(half, 0.0)],
     };
     let side: Vec<Rib> = side.into_iter().chain([Rib { foot: true, ..rib(half + BANK[0], 0.0) }]).collect();
@@ -232,19 +240,10 @@ fn ribs(street: &Street, level: usize) -> Vec<Rib> {
 pub(crate) fn across(street: &Street, x: f32) -> f32 {
     let (kind, off) = (street.kind, x.abs());
     let usual = if off <= street.carriage { off / street.carriage * kind.carriage() } else { kind.carriage() + off - street.carriage };
-    // A bank goes on as the edge it falls from.
-    ((usual / kind.half()).min(0.995).copysign(x) + 1.0) * 0.5
+    ((usual / reach(kind)).min(0.995).copysign(x) + 1.0) * 0.5
 }
 
-/// A bank's corners as its grass lies on them, whichever way it faces.
-pub(crate) fn on_grass(corners: [AssetVertex; 6]) -> [AssetVertex; 6] {
-    corners.map(|corner| {
-        let [x, y, z] = corner.position;
-        AssetVertex { uv: [(x + y) / SQUARE, (z + y) / SQUARE], ..corner }
-    })
-}
-
-/// The same corners as those of a wall.
+/// A side's corners as those of a wall.
 pub(crate) fn in_concrete(corners: [AssetVertex; 6]) -> [AssetVertex; 6] {
     corners.map(|corner| AssetVertex { color: CONCRETE.to_array(), uv: [0.0; 2], ..corner })
 }
@@ -272,23 +271,25 @@ impl<'a> Stretch<'a> {
         Vec3::new(px, self.street.height(s) + LIFT + stacked + lift, pz)
     }
 
-    pub(crate) fn place(&self, s: f32, rib: Rib) -> Vec3 {
+    /// Where `rib` is, whose foot is that of a wall or a bank.
+    pub(crate) fn place(&self, s: f32, rib: Rib, walled: bool) -> Vec3 {
         if !rib.foot {
             return self.over(s, rib.x, rib.lift);
         }
         if self.street.bridge {
             return self.over(s, rib.x, -DECK);
         }
-        self.footing(s, rib)
+        self.footing(s, rib, walled)
     }
 
-    /// Where the bank of a street, or the wall a bridge ends at, stands.
-    pub(crate) fn footing(&self, s: f32, rib: Rib) -> Vec3 {
-        // Out by a share of how high it is, then into the ground.
+    /// Where the bank of a street ends, or its wall or the one a bridge ends at
+    /// stands.
+    pub(crate) fn footing(&self, s: f32, rib: Rib, walled: bool) -> Vec3 {
+        // Out by a share of how high it is, then onto or into the ground.
         let edge = self.over(s, rib.x, 0.0);
         let raised = (edge.y - self.shaped([edge.x, edge.z])).max(0.0);
         let [x, z] = self.street.beside(s, rib.x + (SPREAD * raised).copysign(rib.x));
-        Vec3::new(x, self.shaped([x, z]).min(edge.y) - BANK[1], z)
+        Vec3::new(x, self.shaped([x, z]).min(edge.y) + if walled { -BANK[1] } else { HEM }, z)
     }
 
     /// The ground's height as the streets have it.
@@ -360,14 +361,14 @@ impl<'a> Stretch<'a> {
         let detail = &LEVELS[level];
         let rank = 1.0 + detail.rank + detail.stacked * kind as usize as f32;
         let material = kind as usize * VARIANTS + self.street.variant;
-        let (mut paving, mut banks, mut walls) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut paving, mut edges, mut walls) = (Vec::new(), Vec::new(), Vec::new());
         let length = period(kind);
         // From the start of a picture, so the numbers stay small.
         let first = (self.from / length).floor() * length;
-        let vertex = |s: f32, rib: Rib, normal: Vec3| {
+        let vertex = |s: f32, rib: Rib, walled: bool, normal: Vec3| {
             let right = self.way(s, 0.0).cross(Vec3::Y).normalize();
             AssetVertex {
-                position: (self.place(s, rib) - Vec3::Y * detail.sunk).to_array(),
+                position: (self.place(s, rib, walled) - Vec3::Y * detail.sunk).to_array(),
                 normal: normal.to_array(),
                 color: [1.0; 3],
                 material: 0.0,
@@ -378,6 +379,7 @@ impl<'a> Stretch<'a> {
         for ends in self.stations(level).windows(2) {
             let [from, to] = [ends[0], ends[1]];
             let middle = (from + to) * 0.5;
+            let walled = self.walled(middle);
             // Pavements and verges leave the mouths of other streets open.
             let open = [-1.0, 1.0].map(|side| level == 0 && self.open(middle, side));
             // A bridge has an underside too, from its right to its left.
@@ -388,27 +390,29 @@ impl<'a> Stretch<'a> {
                     continue;
                 }
                 // Nor a bank lower than a wall.
-                if level == NEAR && a.foot != b.foot && !self.walled(middle) {
+                if level == NEAR && a.foot != b.foot && !walled {
                     continue;
                 }
+                let side = (a.foot || b.foot) && !(a.foot && b.foot);
                 let normal = |s: f32| {
-                    let across = self.place(s, b) - self.place(s, a);
+                    // A bank is lit as the ground it runs out into.
+                    let across = if side && !walled { self.over(s, b.x, 0.0) - self.over(s, a.x, 0.0) } else { self.place(s, b, walled) - self.place(s, a, walled) };
                     across.cross(self.way(s, (a.x + b.x) * 0.5)).normalize()
                 };
                 let (near, far) = (normal(from), normal(to));
-                let [a0, b0, a1, b1] = [vertex(from, a, near), vertex(from, b, near), vertex(to, a, far), vertex(to, b, far)];
+                let [a0, b0, a1, b1] = [vertex(from, a, walled, near), vertex(from, b, walled, near), vertex(to, a, walled, far), vertex(to, b, walled, far)];
                 let corners = [a0, b0, b1, a0, b1, a1];
-                if !(a.foot || b.foot) {
-                    paving.extend(corners);
-                } else if self.walled(middle) {
+                if (a.foot || b.foot) && walled {
                     walls.extend(in_concrete(corners));
+                } else if a.driven && b.driven && kind != Kind::Track || walled {
+                    paving.extend(corners);
                 } else {
-                    banks.extend(on_grass(corners));
+                    edges.extend(corners);
                 }
             }
         }
         mesh.part(material).extend(paving);
-        mesh.part(GROUNDS + GRASSED).extend(banks);
+        mesh.part(EDGES + material).extend(edges);
         mesh.part(PLAIN).extend(walls);
     }
 
@@ -424,7 +428,7 @@ impl<'a> Stretch<'a> {
             let half = street.half();
             let [left, right] = [-1.0, 1.0].map(|side| {
                 let foot = Rib { x: side * (half + BANK[0]), lift: 0.0, driven: false, foot: true };
-                [self.over(s, side * half, 0.0), self.footing(s, foot)]
+                [self.over(s, side * half, 0.0), self.footing(s, foot, true)]
             });
             mesh.quad(PLAIN, [left[1], right[1], right[0], left[0]], CONCRETE);
         }

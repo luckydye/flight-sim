@@ -7,10 +7,15 @@ use cheet_core::terrain::Terrain;
 /// How far the bed lies under the surface: deep enough that the water hides
 /// the imagery's river on it.
 const DEPTH: f32 = 2.0;
-/// The share of a cell that is water at the shore, and how much more of it
-/// the bank takes down to the bed.
+/// The share of a cell that is water at the shore, and how much less and more
+/// of it the bank takes, from the ground down to the surface and on to the bed.
 const SHORE: f32 = 0.5;
-const BANK: f32 = 0.2;
+const BANK: [f32; 2] = [0.25, 0.2];
+/// A bank stands at least this far over the surface, metres.
+const STANDS: f32 = 0.5;
+/// The surface reaches this much of a cell in under the bank, so that the shore
+/// is where that comes out of it.
+pub const UNDER: f32 = 0.1;
 /// The mapped outlines' notches, spikes and stray pools are blurred away over
 /// about this many metres. A straight shore stays where it is.
 const SOFTEN: f32 = 15.0;
@@ -68,21 +73,48 @@ impl Water {
         if x.abs() > self.half || z.abs() > self.half {
             return -SHORE;
         }
-        self.between(&self.inside, x, z)
+        // Smoothed over the cells around (a quadratic B-spline), or the shore
+        // would bend at each cell's edge.
+        let (gx, gz) = ((x + self.half) / self.cell, (z + self.half) / self.cell);
+        let (c, r) = (gx.round(), gz.round());
+        let weights = |off: f32| [0.5 * (0.5 - off) * (0.5 - off), 0.75 - off * off, 0.5 * (0.5 + off) * (0.5 + off)];
+        let (across, down) = (weights(gx - c), weights(gz - r));
+        let corner = |at: f32, step: usize| (at as usize + step).saturating_sub(1).min(self.size);
+        (0..9).map(|i| self.inside[corner(r, i / 3) * (self.size + 1) + corner(c, i % 3)] * across[i % 3] * down[i / 3]).sum()
+    }
+
+    /// Whether the water or its bank reaches (`x`, `z`).
+    pub fn shapes(&self, x: f32, z: f32) -> bool {
+        self.inside(x, z) > -BANK[0]
+    }
+
+    /// Whether (`x`, `z`) is past the bank, on the even bed.
+    pub fn bed(&self, x: f32, z: f32) -> bool {
+        self.inside(x, z) >= BANK[1]
     }
 
     pub fn level(&self, x: f32, z: f32) -> f32 {
         self.between(&self.level, x, z)
     }
 
-    /// Ground of `height` at (`x`, `z`) as the water leaves it: from the shore
-    /// down the bank to the bed.
+    /// Ground of `height` at (`x`, `z`) as the water leaves it: down the bank to
+    /// the surface, which it meets at the shore, and on to the bed.
     pub fn sunk(&self, x: f32, z: f32, height: f32) -> f32 {
         let inside = self.inside(x, z);
-        if inside <= 0.0 {
+        if inside <= -BANK[0] {
             return height;
         }
-        height + (self.level(x, z) - DEPTH - height) * smoothstep(0.0, BANK, inside)
+        let level = self.level(x, z);
+        let near = 1.0 + inside.min(0.0) / BANK[0];
+        let stands = height + ((level + STANDS).max(height) - height) * smoothstep(0.0, 0.3, near);
+        if inside < 0.0 {
+            return level + (stands - level) * (1.0 - near * near);
+        }
+        // On as steeply as it came, so that the shore lies between the ground's
+        // corners where it does on the bank, and evening out on the bed.
+        let falls = (2.0 * (stands - level) * BANK[1] / BANK[0]).min(3.0 * DEPTH);
+        let far = (inside / BANK[1]).min(1.0);
+        level - DEPTH * smoothstep(0.0, 1.0, far) - falls * far * (1.0 - far) * (1.0 - far)
     }
 }
 
