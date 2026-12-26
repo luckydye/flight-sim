@@ -44,11 +44,12 @@ mod telemetry;
 
 use cheet_renderer::{
     wgpu, Sun, Adaptation, AssetInstance, LocalExposure, Camera, Composite, Fog, Frame, Grade, LensDistortion,
-    Light, Options, Overlay, Renderer, Sky, Vertex, Vignette,
+    Light, Options, Overlay, Press, Renderer, Sky, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::{PLUNGER_TRAVEL, SEAT_EYES};
 use flight_cockpit::people::{People, View};
+use flight_cockpit::trample::Trample;
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, Propeller, DetentControl, Grab2Axis, Slide1D,
 };
@@ -197,6 +198,9 @@ struct App {
     /// Every other aircraft, as this frame draws it.
     others: Vec<Shown>,
     people: Vec<Person>,
+    /// What presses the grass this frame, none too high up to see any.
+    trample: Trample,
+    presses: Option<Vec<Press>>,
     /// The propellers: its own aircraft's, then each of the others'.
     propellers: Vec<Propeller>,
     /// Where the pilot looks and walks, for the ticks to come.
@@ -372,6 +376,8 @@ impl App {
             link: None,
             others: Vec::new(),
             people: Vec::new(),
+            trample: Trample::default(),
+            presses: None,
             propellers: vec![Propeller::default()],
             stride: Stride::default(),
             board: false,
@@ -1263,6 +1269,7 @@ impl App {
         if let Some(opened) = self.window.as_mut() {
             opened.world.stream(&mut opened.renderer, eye, dt)?;
         }
+        self.presses = Trample::grows(eye).then(|| self.trample.presses(&self.sim, self.accumulator / FIXED_DT, eye, self.sim.state.position));
         if let Some(opened) = self.window.as_ref() {
             opened.models.build_instances(
                 Vec3::ZERO,
@@ -1455,6 +1462,7 @@ impl App {
                     radar: &[],
                     panel: [[-1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, -1.0, 0.0]],
                 }),
+                grass: self.presses.as_deref(),
                 ..Default::default()
             },
         )?;

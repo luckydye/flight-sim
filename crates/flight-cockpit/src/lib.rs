@@ -4,6 +4,7 @@
 //! - [`assets`]: optional real `.cheetmesh` parts loaded from `assets/cessna-172`.
 //! - [`imagery`]: a real place's aerial imagery, downloaded once.
 //! - [`people`]: the pilots, in their seats and on foot.
+//! - [`trample`]: what presses the grass.
 //! - [`interactions`]: controller- and desktop-drivable physical controls
 //!   (yoke, throttle/mixture slides, trim wheel, flap detents, toggle switches).
 //! - [`instruments`]: pure mappings from [`flight_core::Instruments`] to gauge
@@ -24,6 +25,7 @@ pub mod people;
 mod streets;
 mod surfaces;
 mod tiles;
+pub mod trample;
 pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};

@@ -204,6 +204,7 @@ impl App {
             instances: &self.instances,
             options: self.options,
             dynamic: &self.dynamic_verts,
+            grass: self.presses.as_deref(),
             ..Default::default()
         };
         // Foveated only where the eyes are tracked, so the full-resolution
@@ -286,6 +287,7 @@ impl App {
                     instances: &self.instances,
                     options: self.options,
                     dynamic: &self.dynamic_verts,
+                    grass: self.presses.as_deref(),
                     ..Default::default()
                 };
                 if foveated {
@@ -445,6 +447,7 @@ impl App {
                     instances: &self.instances,
                     options: self.options,
                     dynamic: &self.dynamic_verts,
+                    grass: self.presses.as_deref(),
                     ..Default::default()
                 };
                 let camera = cheet_xr::eye_camera(to_world, fov, 0.1, XR_FAR);

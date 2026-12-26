@@ -418,6 +418,23 @@ impl FlightSim {
         self.game.state.players.values().map(person).collect()
     }
 
+    /// Every aircraft's wheels, `share` of the way from the last tick to this
+    /// one, aircraft by aircraft: where each stands lowest.
+    pub fn wheels(&self, share: f32) -> Vec<Vec3> {
+        let spec = level::cessna();
+        let props = self.game.state.props.iter().zip(&self.before);
+        props
+            .flat_map(|(prop, (from, turned))| {
+                let at = from.lerp(Vec3::from_array(prop.pos), share);
+                let rotation = turned.slerp(Quat::from_array(prop.rot), share);
+                let vehicle = prop.vehicle.as_ref().expect("every prop is an aircraft");
+                spec.wheels.iter().zip(&vehicle.wheels).map(move |(wheel, state)| {
+                    at + rotation * (Vec3::from_array(wheel.at) - Vec3::Y * (state.travel + wheel.radius))
+                })
+            })
+            .collect()
+    }
+
     fn shown(&self, index: usize, share: f32) -> Shown {
         shown(&self.game.state.props[index], Some((self.before[index], share)), &self.weather, self.game.state.tick)
     }
