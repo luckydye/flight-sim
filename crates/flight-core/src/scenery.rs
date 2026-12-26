@@ -261,7 +261,7 @@ pub fn tower() -> Vec<LevelBrush> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{level, terrain::ground, FlightSim, FIXED_DT};
+    use crate::{level, terrain::ground, ControlInput, FlightSim, MagnetoSwitch, FIXED_DT};
     use cheet_core::level::Level;
     use cheet_core::sway::Sway;
     use cheet_core::{wire, Game};
@@ -333,6 +333,23 @@ mod tests {
         }
         assert_eq!(lean(&sim), 0.0, "a minute later it stands still");
         assert!(sim.game.state.sways.is_empty());
+    }
+
+    #[test]
+    fn a_trunk_in_the_way_of_the_propeller_keeps_it_from_turning() {
+        // Parked with the trunk beside the hub, within the blades' reach.
+        let mut sim = among(vec![Tree { at: [1.15, -2.1], height: 18.0, kind: SPRUCE }], vec![], Vec3::new(0.0, crate::level::STANDS, 0.0), 0.0);
+        sim.controls = ControlInput { brakes: 1.0, mixture: 1.0, master_switch: true, ignition: true, ..ControlInput::default() };
+        sim.state.rpm = 700.0;
+        for _ in 0..30 {
+            sim.step(FIXED_DT);
+        }
+        assert_eq!(sim.state.rpm, 0.0, "the trunk stops a running engine");
+        sim.controls.magnetos = MagnetoSwitch::Start;
+        for _ in 0..300 {
+            sim.step(FIXED_DT);
+            assert!(sim.state.rpm < 20.0, "the starter turned the blades through the trunk, at {} rpm", sim.state.rpm);
+        }
     }
 
     #[test]

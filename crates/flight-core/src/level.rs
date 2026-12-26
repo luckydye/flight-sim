@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// All up, with fuel and a pilot, in kilograms.
 pub const MASS: f32 = 1050.0;
 /// How high the centre of gravity stands above the ground on the wheels.
-pub const STANDS: f32 = 1.264;
+pub const STANDS: f32 = 1.35;
 /// The generated world's level; a real place's goes by its folder's name.
 pub const GENERATED: &str = "valley";
 
@@ -127,7 +127,10 @@ fn document() -> Value {
             // McCauley, two blades of fixed pitch.
             "propeller": {
                 "at": [0.0, 0.0, -1.95], "right": 2.0_f32.to_radians(), "down": 1.5_f32.to_radians(),
-                "diameter": 1.88, "blades": 2.0, "chord": 0.08, "blade_span": 0.72, "works_at": 0.68,
+                "diameter": 1.88, "blades": 2.0,
+                // Where the model has them, clear of the ground on its wheels.
+                "hub": [0.23, -0.405, -2.042], "reach": 0.78, "inertia": 1.0,
+                "chord": 0.08, "blade_span": 0.72, "works_at": 0.68,
                 "pitch": 25.0_f32.to_radians(), "cl_alpha": 5.0, "stall": STALL, "stall_drop": 1.5,
                 "cd0": 0.018, "aspect_ratio": 6.0, "efficiency": 0.8, "reaction": 0.25,
             },
@@ -140,7 +143,7 @@ fn document() -> Value {
                     "pitch": 0.0, "roll": 0.0, "yaw": 0.0, "trim": 0.0, "throttle": 0.0, "mixture": 0.0,
                     "flaps": 0, "magnetos": 0, "master": false, "reset": false,
                 },
-                "rpm": 0.0, "flap_deg": 0.0, "fuel_kg": INITIAL_FUEL_KG,
+                "rpm": 0.0, "blade": 0.0, "flap_deg": 0.0, "fuel_kg": INITIAL_FUEL_KG,
             },
         },
     })

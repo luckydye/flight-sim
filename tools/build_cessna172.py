@@ -2632,7 +2632,9 @@ def build_propeller():
            0.128, 0.138, 0.0, 0.012, M("dark_metal"), sides=44, chamfer=0.002)
 
     blade_loop = naca4_loop(12, 0.0, 0.4, 0.12)
-    blade_r = [0.095, 0.150, 0.240, 0.380, 0.560, 0.740, 0.890, 0.975, 1.020]
+    # Short of a real one's 0.96 m, which the gear is too short to keep clear
+    # of the ground: as far as flight-core's level.rs has them reach.
+    blade_r = [0.095, 0.140, 0.210, 0.315, 0.450, 0.580, 0.690, 0.748, 0.780]
     blade_c = [0.080, 0.125, 0.155, 0.165, 0.155, 0.138, 0.118, 0.085, 0.022]
     for blade_index, phi_deg in enumerate((38.0, 218.0)):
         phi = math.radians(phi_deg)
@@ -2641,7 +2643,7 @@ def build_propeller():
         zaxis = Vector((0.0, 0.0, 1.0))
         rings = []
         for r, c in zip(blade_r, blade_c):
-            q = max(0.0, min(1.0, (r - 0.095) / (1.020 - 0.095)))
+            q = max(0.0, min(1.0, (r - 0.095) / (0.780 - 0.095)))
             pitch = math.radians(32.0 - 22.0 * q)
             chord_dir = tangent * math.cos(pitch) + zaxis * math.sin(pitch)
             thick_dir = -tangent * math.sin(pitch) + zaxis * math.cos(pitch)
@@ -2800,8 +2802,8 @@ def verify_bounds(part_name, bounds):
         # From the cowling's nose, the spinner being the propeller's, to the tail.
         assert minz < -1.95 and maxz > 5.25, (part_name, bounds)
     elif part_name == "propeller":
-        # Two blades about the hub, 1.9 m tip to tip, and the spinner ahead.
-        assert 1.5 < maxx - minx < 2.0 and minz > -0.3 and maxz <= 0.01, (part_name, bounds)
+        # Two blades about the hub, 1.56 m tip to tip, and the spinner ahead.
+        assert 1.15 < maxx - minx < 1.4 and minz > -0.3 and maxz <= 0.01, (part_name, bounds)
     elif part_name in ("yoke_l", "yoke_r"):
         assert minz < -0.21 and maxz > 0.03, (part_name, bounds)
         assert minx < -0.18 and maxx > 0.18, (part_name, bounds)

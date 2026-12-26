@@ -715,11 +715,8 @@ impl App {
         self.sim.observe(share);
         self.others = self.sim.others(share);
         self.people = self.sim.people(share);
-        self.propellers.resize(1 + self.others.len(), Propeller::default());
         let states = std::iter::once(&self.sim.state).chain(self.others.iter().map(|other| &other.state));
-        for (propeller, state) in self.propellers.iter_mut().zip(states) {
-            propeller.advance(state.rpm, dt);
-        }
+        self.propellers = states.map(|state| Propeller::new(state.blade, state.rpm, dt)).collect();
         self.change_seat();
         Ok(())
     }

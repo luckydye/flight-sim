@@ -125,6 +125,9 @@ pub struct AircraftState {
     pub orientation: Quat,
     pub angular_velocity: Vec3,
     pub rpm: f32,
+    /// How far the propeller's first blade stands past the top, clockwise from
+    /// the cockpit, radians.
+    pub blade: f32,
     pub on_ground: bool,
     pub aoa_rad: f32,
     pub flap_deg: f32,
@@ -427,7 +430,7 @@ impl FlightSim {
         prop.vel = state.velocity.to_array();
         prop.spin = (state.orientation * state.angular_velocity).to_array();
         let flight = prop.vehicle.as_mut().and_then(|v| v.flight.as_mut()).expect("an aircraft flies");
-        (flight.rpm, flight.flap_deg, flight.fuel_kg) = (state.rpm, state.flap_deg, state.fuel_kg);
+        (flight.rpm, flight.blade, flight.flap_deg, flight.fuel_kg) = (state.rpm, state.blade, state.flap_deg, state.fuel_kg);
         flight.controls = self.controls.flight();
         self.before = poses(&self.game.state.props);
         self.observed = state;
@@ -460,6 +463,7 @@ fn shown(prop: &Prop, from: Option<((Vec3, Quat), f32)>, weather: &Weather, tick
             orientation,
             angular_velocity: orientation.inverse() * Vec3::from_array(prop.spin),
             rpm: flight.rpm,
+            blade: flight.blade,
             on_ground: rolling || scraping(),
             aoa_rad: 0.0,
             flap_deg: flight.flap_deg,
@@ -476,6 +480,7 @@ fn shown(prop: &Prop, from: Option<((Vec3, Quat), f32)>, weather: &Weather, tick
     if let Some(((before, turned), share)) = from {
         airframe.state.position = before.lerp(position, share);
         airframe.state.orientation = turned.slerp(orientation, share);
+        airframe.state.blade -= flight.rpm / 60.0 * std::f32::consts::TAU * (1.0 - share) * FIXED_DT;
     }
     Shown { state: airframe.state, controls: airframe.controls, instruments }
 }
@@ -678,7 +683,7 @@ mod tests {
             spin: (state.orientation * state.angular_velocity).to_array(),
             on_ground: state.on_ground,
         };
-        let systems = FlightState { controls: sim.controls.flight(), rpm: state.rpm, flap_deg: state.flap_deg, fuel_kg: state.fuel_kg };
+        let systems = FlightState { controls: sim.controls.flight(), rpm: state.rpm, blade: state.blade, flap_deg: state.flap_deg, fuel_kg: state.fuel_kg };
         let height = state.position.y - terrain::ground_height(state.position.x, state.position.z) - level::STANDS;
         let forces = flies().forces(&systems, &body, &sim.weather, height, sim.time_s);
         (Vec3::from_array(forces.force), Vec3::from_array(forces.torque))

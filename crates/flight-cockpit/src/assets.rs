@@ -133,17 +133,17 @@ struct LoadedPart {
 /// A propeller as a frame draws it.
 #[derive(Clone, Copy, Default)]
 pub struct Propeller {
-    /// Where it stands, radians.
-    pub angle: f32,
+    /// How far its first blade stands past the top, clockwise from the cockpit,
+    /// radians.
+    pub blade: f32,
     /// How far it turned to get there since the frame before, which blurs it.
     pub turned: f32,
 }
 
 impl Propeller {
-    /// Turns it on by `dt` seconds at `rpm`.
-    pub fn advance(&mut self, rpm: f32, dt: f32) {
-        self.turned = rpm / 60.0 * std::f32::consts::TAU * dt;
-        self.angle = (self.angle + self.turned).rem_euclid(std::f32::consts::TAU);
+    /// With its first blade at `blade`, `dt` seconds of turning at `rpm` later.
+    pub fn new(blade: f32, rpm: f32, dt: f32) -> Self {
+        Self { blade, turned: rpm / 60.0 * std::f32::consts::TAU * dt }
     }
 }
 
@@ -301,7 +301,7 @@ impl AircraftModelSet {
                     Mat4::from_translation(part.pivot)
                 }
                 PartKind::Propeller | PartKind::Hub => {
-                    Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(propeller.angle))
+                    Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(BLADE_FROM_TOP - propeller.blade))
                 }
                 PartKind::YokeL | PartKind::YokeR => {
                     let placed = part.pivot + Vec3::new(0.0, 0.0, pitch * YOKE_PITCH_TRAVEL);
@@ -362,7 +362,7 @@ impl AircraftModelSet {
                 }
             };
             let transform = (orientation_matrix * local).to_cols_array();
-            let sweep = (part.kind == PartKind::Propeller).then_some(Sweep { axis: [0.0, 0.0, 1.0], angle: propeller.turned });
+            let sweep = (part.kind == PartKind::Propeller).then_some(Sweep { axis: [0.0, 0.0, 1.0], angle: -propeller.turned });
             out.push(AssetInstance { sweep, ..AssetInstance::new(part.mesh_id, transform) });
         }
     }
@@ -386,6 +386,10 @@ fn needle_transform(pivot: Vec3, angle: f32) -> Mat4 {
 /// The indirect light's voxels over the airframe, in metres: fine enough
 /// for the cabin's floor, seats and panel to each hold their own light.
 const BODY_VOXEL: f32 = 0.1;
+
+/// How far past the top the propeller's mesh has its first blade, clockwise
+/// from the cockpit: 38 degrees up from the right.
+const BLADE_FROM_TOP: f32 = 52.0 * std::f32::consts::PI / 180.0;
 
 /// Narrower than this, in metres, a triangle is one of the blade's edge faces.
 const PROPELLER_EDGE: f32 = 0.012;
