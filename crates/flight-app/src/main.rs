@@ -455,11 +455,11 @@ impl App {
         );
         #[cfg(xr)]
         if self.bench || self.shot.is_some() {
-            return Self::open_bench(window, self.flight.place.as_deref());
+            return Self::open_bench(window, self.flight.place.as_deref(), self.sim.state.position);
         }
         #[cfg(xr)]
         if self.xr {
-            return Self::open_headset(window, self.flight.place.as_deref());
+            return Self::open_headset(window, self.flight.place.as_deref(), self.sim.state.position);
         }
         if self.xr || self.bench || self.shot.is_some() {
             return Err("This build has no OpenXR (not on Apple platforms or the web)".into());
@@ -840,7 +840,7 @@ impl App {
         match &mut self.stage {
             Stage::Menu(_) if !self.grounded && !self.built => {
                 let opened = self.window.as_mut().ok_or("No window to build the valley in")?;
-                opened.world = flight_cockpit::world::World::build(&mut opened.renderer, None)?;
+                opened.world = flight_cockpit::world::World::build(&mut opened.renderer, None, self.sim.state.position)?;
                 self.built = true;
                 return Ok(());
             }
@@ -865,7 +865,7 @@ impl App {
                 if self.flight.headset {
                     return self.put_on_headset(event_loop);
                 }
-                self.stage = Stage::Build(flight_cockpit::world::WorldLoader::new(self.flight.place.as_deref()));
+                self.stage = Stage::Build(flight_cockpit::world::WorldLoader::new(self.flight.place.as_deref(), self.sim.state.position));
             }
             Stage::Build(loader) => {
                 let opened = self.window.as_mut().ok_or("No window to build the world in")?;
@@ -897,7 +897,7 @@ impl App {
     #[cfg(xr)]
     fn put_on_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let window = self.window.as_ref().ok_or("No window to leave")?.window.clone();
-        match Self::open_headset(window, self.flight.place.as_deref()) {
+        match Self::open_headset(window, self.flight.place.as_deref(), self.sim.state.position) {
             Ok(opened) => self.window = Some(opened),
             Err(error) => return self.open_menu(Some(error)),
         }
@@ -1261,7 +1261,7 @@ impl App {
         self.instances.clear();
         let eye = self.sim.state.position + self.view_offset();
         if let Some(opened) = self.window.as_mut() {
-            opened.world.stream(&mut opened.renderer, eye)?;
+            opened.world.stream(&mut opened.renderer, eye, dt)?;
         }
         if let Some(opened) = self.window.as_ref() {
             opened.models.build_instances(

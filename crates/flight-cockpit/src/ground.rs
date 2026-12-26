@@ -5,25 +5,25 @@ use cheet_core::terrain::Terrain;
 use flight_core::streets::Grading;
 use flight_core::water::Water;
 use cheet_renderer::wgpu::TextureView;
-use cheet_renderer::{AssetMesh, AssetVertex, Detail, DrawRange, Material, Renderer, TextureData};
+use cheet_renderer::{AssetMesh, AssetVertex, Detail, DrawRange, Material, TextureData, Uploads};
 use glam::Vec3;
 use std::collections::HashMap;
 
-/// A square of the height grid: its first row and column, how many cells it
-/// is across, and how many of the grid's own each of them spans.
+/// A piece of the height grid: its first row and column, how many cells it
+/// is across and down, and how many of the grid's own each of them spans.
 #[derive(Clone, Copy)]
 pub struct Patch {
     pub row: usize,
     pub column: usize,
-    pub cells: usize,
+    pub cells: [usize; 2],
     pub stride: usize,
 }
 
 impl Patch {
     pub fn area(&self, ground: &Terrain) -> Area {
         let at = |i: usize| i as f32 * ground.step - ground.half_extent;
-        let span = self.cells * self.stride;
-        [at(self.column), at(self.row), at(self.column + span), at(self.row + span)]
+        let [columns, rows] = self.cells.map(|cells| cells * self.stride);
+        [at(self.column), at(self.row), at(self.column + columns), at(self.row + rows)]
     }
 }
 
@@ -125,19 +125,18 @@ impl Shore<'_> {
     }
 }
 
-/// Uploads `patch`, sunk under `water`, a mesh shaped by each of `gradings`, all
-/// with one picture, without its cells inside `cut`. A skirt hangs `skirt`
-/// metres below its edge, covering the cracks where a coarser neighbour's
-/// edge cuts straight across samples. Close by it looks as `detail` does, the
-/// map of `detail::map`. Rays only find it where `traced`.
-pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, gradings: &[Option<&Grading>], patch: Patch, cover: &Cover, detail: Option<&TextureView>, skirt: f32, cut: Option<Area>, traced: bool) -> Result<Vec<u32>, String> {
-    let Patch { row, column, cells, stride } = patch;
+/// `patch`, sunk under `water` and shaped by `grading`, with its picture. A
+/// skirt hangs `skirt` metres below its edge, covering the cracks where a
+/// coarser neighbour's edge cuts straight across samples. Close by it looks as
+/// `detail` does, the map of `detail::map`. Rays only find it where `traced`.
+pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option<&Grading>, patch: Patch, cover: &Cover, detail: Option<&TextureView>, skirt: f32, traced: bool) -> Result<AssetMesh, String> {
+    let Patch { row, column, cells: [columns, rows], stride } = patch;
     let [x0, z0, x1, z1] = patch.area(ground);
-    let across = cells + 1;
-    let mut corners = Vec::with_capacity(across * across);
-    for r in 0..across {
+    let across = columns + 1;
+    let mut corners = Vec::with_capacity(across * (rows + 1));
+    for r in 0..=rows {
         for c in 0..across {
-            let (u, v) = (c as f32 / cells as f32, r as f32 / cells as f32);
+            let (u, v) = (c as f32 / columns as f32, r as f32 / rows as f32);
             let (grid_row, grid_column) = (row + r * stride, column + c * stride);
             let color = match cover {
                 Cover::Texture(_) => [1.0; 3],
@@ -167,79 +166,60 @@ pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, gradings
     material.detail = detail.map(|map| Detail { map: map.clone(), repeats: ((x1 - x0) / crate::detail::TILE).round() as u32 });
     material.textures[0] =
         texture.as_ref().map(|(picture, pixels)| TextureData { width: picture.width as u32, height: picture.height as u32, pixels });
-    let mut meshes: Vec<AssetMesh> = Vec::with_capacity(gradings.len());
-    for &grading in gradings {
-        let mut vertices = corners.clone();
-        let mut indices = Vec::with_capacity(6 * cells * cells + 48 * cells);
-        // The cell at (`c`, `r`), if it meets water or is graded.
-        let shore = |c: usize, r: usize| {
+    let mut vertices = corners.clone();
+    let mut indices = Vec::with_capacity(6 * columns * rows + 24 * (columns + rows));
+    // The cell at (`c`, `r`), if it meets water or is graded.
+    let shore = |c: usize, r: usize| {
+        let a = r * across + c;
+        let shore = Shore { water, grading, corners: [a, a + 1, a + across, a + across + 1].map(|i| corners[i]), across: fine, first: [c * fine, r * fine] };
+        shore.shaped(0, 0, fine).then_some(shore)
+    };
+    let mut shared = HashMap::new();
+    for r in 0..rows {
+        for c in 0..columns {
             let a = r * across + c;
-            let shore = Shore { water, grading, corners: [a, a + 1, a + across, a + across + 1].map(|i| corners[i]), across: fine, first: [c * fine, r * fine] };
-            shore.shaped(0, 0, fine).then_some(shore)
-        };
-        let mut shared = HashMap::new();
-        for r in 0..cells {
-            for c in 0..cells {
-                let a = r * across + c;
-                let [x, _, z] = corners[a].position;
-                let half = width / 2.0;
-                if cut.is_some_and(|[cx0, cz0, cx1, cz1]| x + half > cx0 && x + half < cx1 && z + half > cz0 && z + half < cz1) {
-                    continue;
-                }
-                if let Some(shore) = shore(c, r) {
-                    shore.cut(0, 0, fine, &mut vertices, &mut indices, &mut shared);
-                    continue;
-                }
-                // Counter-clockwise seen from above.
-                let (b, d) = (a + across, a + 1);
-                indices.extend([a, b, b + 1, a, b + 1, d].map(|i| i as u32));
+            if let Some(shore) = shore(c, r) {
+                shore.cut(0, 0, fine, &mut vertices, &mut indices, &mut shared);
+                continue;
             }
+            // Counter-clockwise seen from above.
+            let (b, d) = (a + across, a + 1);
+            indices.extend([a, b, b + 1, a, b + 1, d].map(|i| i as u32));
         }
-        if skirt > 0.0 {
-            // The edge, once round, and a copy of it dropped by `skirt`: a strip
-            // wound both ways, so it shows from either side. Each side by its
-            // cells, and the corners along each in turn, into the water too.
-            let last = cells - 1;
-            let sides = (0..cells)
-                .map(|c| ((c, 0), [(0, 0), (1, 0)]))
-                .chain((0..cells).map(|r| ((last, r), [(1, 0), (1, 1)])))
-                .chain((0..cells).rev().map(|c| ((c, last), [(1, 1), (0, 1)])))
-                .chain((0..cells).rev().map(|r| ((0, r), [(0, 1), (0, 0)])));
-            let mut ring: Vec<AssetVertex> = Vec::with_capacity(4 * cells);
-            for ((c, r), [from, to]) in sides {
-                match shore(c, r) {
-                    Some(shore) => ring.extend((0..fine).map(|i| {
-                        let along = |from: usize, to: usize| from * (fine - i) + to * i;
-                        shore.vertex(along(from.0, to.0), along(from.1, to.1))
-                    })),
-                    None => ring.push(corners[(r + from.1) * across + c + from.0]),
-                }
-            }
-            let (first, count) = (vertices.len() as u32, ring.len() as u32);
-            for vertex in ring {
-                let [x, y, z] = vertex.position;
-                vertices.extend([vertex, AssetVertex { position: [x, y - skirt, z], ..vertex }]);
-            }
-            for n in 0..count {
-                let (i, i2) = (first + 2 * n, first + 2 * ((n + 1) % count));
-                let (j, j2) = (i + 1, i2 + 1);
-                indices.extend([i, j, i2, i2, j, j2, i, i2, j, i2, j2, j]);
-            }
-        }
-        crate::world::gather(&vertices, &mut indices);
-        let range = DrawRange { first: 0, count: indices.len() as u32, material: 0 };
-        let mesh = match meshes.first() {
-            None => renderer.create_asset_mesh(&vertices, &indices, &[range], &[material.clone()])?,
-            Some(first) => renderer.create_asset_mesh(&vertices, &indices, &[range], &[Material { textures: Default::default(), ..material.clone() }])?.sharing_materials(first)?,
-        };
-        meshes.push(if traced { mesh } else { mesh.untraced() });
     }
-    meshes
-        .into_iter()
-        .map(|mesh| {
-            let id = crate::assets::next_mesh_id();
-            renderer.set_instance_mesh(id, mesh)?;
-            Ok(id)
-        })
-        .collect()
+    if skirt > 0.0 {
+        // The edge, once round, and a copy of it dropped by `skirt`: a strip
+        // wound both ways, so it shows from either side. Each side by its
+        // cells, and the corners along each in turn, into the water too.
+        let [right, far] = [columns - 1, rows - 1];
+        let sides = (0..columns)
+            .map(|c| ((c, 0), [(0, 0), (1, 0)]))
+            .chain((0..rows).map(|r| ((right, r), [(1, 0), (1, 1)])))
+            .chain((0..columns).rev().map(|c| ((c, far), [(1, 1), (0, 1)])))
+            .chain((0..rows).rev().map(|r| ((0, r), [(0, 1), (0, 0)])));
+        let mut ring: Vec<AssetVertex> = Vec::with_capacity(2 * (columns + rows));
+        for ((c, r), [from, to]) in sides {
+            match shore(c, r) {
+                Some(shore) => ring.extend((0..fine).map(|i| {
+                    let along = |from: usize, to: usize| from * (fine - i) + to * i;
+                    shore.vertex(along(from.0, to.0), along(from.1, to.1))
+                })),
+                None => ring.push(corners[(r + from.1) * across + c + from.0]),
+            }
+        }
+        let (first, count) = (vertices.len() as u32, ring.len() as u32);
+        for vertex in ring {
+            let [x, y, z] = vertex.position;
+            vertices.extend([vertex, AssetVertex { position: [x, y - skirt, z], ..vertex }]);
+        }
+        for n in 0..count {
+            let (i, i2) = (first + 2 * n, first + 2 * ((n + 1) % count));
+            let (j, j2) = (i + 1, i2 + 1);
+            indices.extend([i, j, i2, i2, j, j2, i, i2, j, i2, j2, j]);
+        }
+    }
+    crate::world::gather(&vertices, &mut indices);
+    let range = DrawRange { first: 0, count: indices.len() as u32, material: 0 };
+    let mesh = uploads.create_asset_mesh(&vertices, &indices, &[range], &[material])?;
+    Ok(if traced { mesh } else { mesh.drawn_only(uploads) })
 }

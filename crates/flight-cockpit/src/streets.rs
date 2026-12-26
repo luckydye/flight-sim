@@ -1,31 +1,24 @@
 //! The streets of `flight_core::streets` as meshes: ribbons over the ground and
 //! on bridges, kerbs, barriers and marker posts beside them, and the lamps.
 //!
-//! From afar all of them lie on the ground as plain ribbons, in large tiles
-//! that are always there. Over those, small tiles near the eye are drawn in two
-//! levels of detail that fade over one another, built on a thread of their own
-//! as the eye comes near and dropped behind it: a whole city's would not fit in
-//! memory. At night every lamp glows, and the near ones light what is under
-//! them.
+//! From afar they lie on the ground as plain ribbons; the nearer two levels of
+//! detail have what stands on and beside them. At night every lamp glows, and
+//! the near ones light what is under them. Which level a tile of the world
+//! has goes by its size: see `tiles`.
 use crate::geometry::{push_box, push_cylinder, push_vertex, Pose};
 use crate::junctions;
 use crate::surfaces;
 use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE};
+use crate::land::Plot;
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
-use cheet_renderer::{impostor_model_fade, AssetInstance, AssetMesh, AssetVertex, Light, Material, Renderer, TextureData, Vertex, IMPOSTOR_FADE};
-use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED, VARIANTS};
-use flight_core::terrain::ground;
+use cheet_renderer::{AssetMesh, AssetVertex, Light, Material, TextureData, Uploads, Vertex};
+use flight_core::streets::{Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED, VARIANTS};
 use glam::{Mat3, Quat, Vec2, Vec3};
-use std::collections::BTreeMap;
 use std::f32::consts::PI;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-/// The near tiles' side and the far ones', metres, and how long a piece of
-/// street goes to one of them.
-const TILE: f32 = 500.0;
-const FAR_TILE: f32 = 2_000.0;
-const PIECE: f32 = 96.0;
+/// How long a piece of street goes to one tile, metres.
+pub(crate) const PIECE: f32 = 96.0;
 /// How far over the ground they lie, and how much further each type does than
 /// the one before, which where they cross stays under it.
 const LIFT: f32 = 0.08;
@@ -43,15 +36,14 @@ const WALLED: f32 = 1.0;
 
 /// A level of detail of the streets.
 pub(crate) struct Level {
-    /// How far off, metres, it gives way to the next.
-    until: f32,
     /// The longest stretch it draws straight, and how far that may stray from
     /// the ground, metres.
     longest: f32,
     strays: f32,
     /// How far it is sunk, metres, and drawn before what lies as deep all the
-    /// same: see the renderer's depth ranks. Near by a further level lies out of
-    /// sight under a nearer one, and from afar it shows through the ground.
+    /// same: see the renderer's depth ranks. Where tiles of two levels meet the
+    /// further lies out of sight under the nearer, and from afar it shows
+    /// through the ground.
     pub(crate) sunk: f32,
     pub(crate) rank: f32,
     /// How much further before it each type of street is than the one before.
@@ -59,25 +51,24 @@ pub(crate) struct Level {
 }
 
 pub(crate) const LEVELS: [Level; 3] = [
-    Level { until: 350.0, longest: 10.0, strays: 0.02, sunk: 0.0, rank: 0.4, stacked: 0.1 },
-    Level { until: 1_500.0, longest: 32.0, strays: 0.05, sunk: 0.03, rank: 0.2, stacked: 0.1 },
+    Level { longest: 10.0, strays: 0.02, sunk: 0.0, rank: 0.4, stacked: 0.1 },
+    Level { longest: 32.0, strays: 0.05, sunk: 0.03, rank: 0.2, stacked: 0.1 },
     // Past here a street is a pixel wide or two, lost in the haze.
-    Level { until: 9_000.0, longest: PIECE, strays: 0.3, sunk: 0.35, rank: 0.6, stacked: 0.0 },
+    Level { longest: PIECE, strays: 0.3, sunk: 0.35, rank: 0.6, stacked: 0.0 },
 ];
-/// The levels built as the eye comes near; how much nearer than they are drawn
-/// from, metres, and how much further off they are dropped again.
+/// The levels with what stands on and beside the streets.
 const NEAR: usize = 2;
-const AHEAD: f32 = 150.0;
-const BEHIND: f32 = 400.0;
-/// How many are asked for at once.
-const ORDERS: usize = 2;
+/// The level on tiles of `size`: none past where a street shows.
+pub(crate) fn level(size: usize) -> Option<usize> {
+    [0, 1, 2, 2].get(size).copied()
+}
 const SHORTEST: f32 = 1.0;
 
-/// The lamps' glow by night: how far off each level gives way to the next, and
-/// the glow's radius there, so a lamp stays wider than a pixel. The nearest is
-/// the lens itself. The same light comes from each. Past the first two, which
-/// come with the near streets, all the lamps glow alike.
-const GLOWS: [(f32, f32); 4] = [(350.0, 0.0), (1_500.0, 0.25), (4_500.0, 1.2), (12_000.0, 3.6)];
+/// The lamps' glow by night on tiles of each size: its radius, so a lamp stays
+/// wider than a pixel. The nearest is the lens itself. The same light comes
+/// from each. Past the first two, which stand among near streets, all the lamps
+/// glow alike.
+pub(crate) const GLOWS: [f32; 5] = [0.0, 0.25, 1.2, 3.6, 7.2];
 
 /// Per lamp style its light's colour, linear, its intensity, against the
 /// sun's hundred thousand lux, and how far it reaches, metres.
@@ -91,11 +82,6 @@ const LIGHTS: [([f32; 3], f32, f32); LAMP_STYLES.len()] = [
 ];
 /// The light of a lamp from afar, whatever its style.
 const AFAR: ([f32; 3], f32) = ([1.0, 0.80, 0.55], 0.014);
-/// Lamps within this many metres of the eye light what is around them, the
-/// nearest so many.
-const LIGHT_REACH: f32 = 500.0;
-const MOST_LIGHTS: usize = 400;
-
 /// The materials, after the pictures of every type of street.
 pub(crate) const PLAIN: usize = Kind::ALL.len() * VARIANTS;
 const STEEL: usize = PLAIN + 1;
@@ -108,282 +94,76 @@ const GALVANISED: Vec3 = Vec3::new(0.62, 0.64, 0.66);
 const IRON: Vec3 = Vec3::new(0.10, 0.12, 0.11);
 const GRAPHITE: Vec3 = Vec3::new(0.24, 0.25, 0.27);
 
-/// What a near tile holds.
-struct Site {
-    /// Pieces of streets: which street, and from and to where along it.
-    pieces: Vec<(usize, f32, f32)>,
-    /// Their places among the network's.
-    junctions: Vec<usize>,
-    lamps: Vec<Lamp>,
+/// Holds the pictures all streets draw with, uploaded once.
+pub(crate) fn pictures(uploads: &Uploads) -> Result<AssetMesh, String> {
+    let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).chain((0..surfaces::SQUARES).map(square)).collect();
+    let mut sample = Mesh::default();
+    sample.flat(PLAIN, [Vec3::ZERO, Vec3::Z, Vec3::X], PAINT);
+    let (vertices, indices, ranges) = sample.flatten();
+    Ok(uploads.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(&pictures)))?.untraced())
 }
 
-/// A level of a near tile.
-#[derive(Clone, Copy, PartialEq)]
-enum Built {
-    Missing,
-    Ordered,
-    /// Its streets' mesh and its lamps' glow, if it has any.
-    Ready([Option<u32>; 2]),
-}
-
-struct Tile {
-    low: Vec3,
-    high: Vec3,
-    near: [Built; NEAR],
-    /// Per level past those, its lamps' glow.
-    glows: [Option<u32>; GLOWS.len() - NEAR],
-    lights: Vec<Light>,
-}
-
-impl Tile {
-    fn distance(&self, eye: Vec3) -> f32 {
-        eye.distance(eye.clamp(self.low, self.high))
-    }
-}
-
-/// A level of a tile, by its index, built.
-struct Delivery {
-    tile: usize,
-    level: usize,
-    streets: Mesh,
-    glow: Mesh,
-}
-
-/// The streets, registered with the renderer as far as they are built.
-pub(crate) struct Streets {
-    tiles: Vec<Tile>,
-    far: Vec<u32>,
-    /// To and from the thread that builds the near tiles, which ends once
-    /// nobody orders any more.
-    orders: Sender<(usize, usize)>,
-    deliveries: Receiver<Delivery>,
-    /// Holds the pictures everything draws with.
-    pictures: AssetMesh,
-}
-
-impl Streets {
-    /// All of the streets from afar; the near ones come with [`Streets::stream`].
-    pub fn build(renderer: &mut Renderer) -> Result<Self, String> {
-        let (network, ground) = (network(), ground());
-        // The pictures upload once, with a mesh that only holds them.
-        let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).chain((0..surfaces::SQUARES).map(square)).collect();
-        let mut sample = Mesh::default();
-        sample.flat(PLAIN, [Vec3::ZERO, Vec3::Z, Vec3::X], PAINT);
-        let (vertices, indices, ranges) = sample.flatten();
-        let pictures = renderer.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(&pictures)))?.untraced();
-
-        let cell = |at: [f32; 2], side: f32| at.map(|v| (v / side).floor() as i32);
-        let mut sites = BTreeMap::<[i32; 2], Site>::new();
-        let mut far = BTreeMap::<[i32; 2], Mesh>::new();
-        for (index, street) in network.streets.iter().enumerate() {
-            for piece in 0..(street.length() / PIECE).ceil() as usize {
-                let from = piece as f32 * PIECE;
-                let to = (from + PIECE).min(street.length());
-                let middle = street.at((from + to) * 0.5).0;
-                let site = sites.entry(cell(middle, TILE)).or_insert_with(Site::empty);
-                site.pieces.extend(street.paved(from, to).into_iter().map(|[from, to]| (index, from, to)));
-                // From afar they are whole: a junction is a few pixels.
-                Stretch::new(network, &ground, (index, from, to)).lay(NEAR, far.entry(cell(middle, FAR_TILE)).or_default());
-            }
+/// The streets and lamps of `plots` at `level`, drawn with `pictures`.
+pub(crate) fn build(uploads: &Uploads, pictures: &AssetMesh, network: &Network, ground: &Terrain, plots: &[&Plot], level: usize) -> Result<Option<AssetMesh>, String> {
+    let mut mesh = Mesh::default();
+    for &(index, from, to) in plots.iter().flat_map(|plot| &plot.pieces) {
+        if level >= NEAR {
+            // From afar they are whole: a junction is a few pixels.
+            Stretch::new(network, ground, (index, from, to)).lay(level, &mut mesh);
+            continue;
         }
-        for (index, junction) in network.junctions.iter().enumerate() {
-            sites.entry(cell(junction.at, TILE)).or_insert_with(Site::empty).junctions.push(index);
-        }
-        for &lamp in &network.lamps {
-            sites.entry(cell(lamp.at, TILE)).or_insert_with(Site::empty).lamps.push(lamp);
-        }
-        let far = far.into_values().map(|mesh| upload(renderer, mesh, &materials(None), Some(&pictures))).collect::<Result<Vec<_>, _>>()?;
-        let sites: Vec<Site> = sites.into_values().filter(|site| !site.pieces.is_empty() || !site.junctions.is_empty() || !site.lamps.is_empty()).collect();
-        let tiles = sites.iter().map(|site| Self::tile(renderer, network, &ground, site)).collect::<Result<_, _>>()?;
-
-        let (orders, ordered) = mpsc::channel::<(usize, usize)>();
-        let (deliver, deliveries) = mpsc::channel();
-        std::thread::spawn(move || {
-            for (tile, level) in ordered {
-                let (streets, glow) = sites[tile].build(network, &ground, level);
-                // Nobody waits for it once the world is gone.
-                if deliver.send(Delivery { tile, level, streets, glow }).is_err() {
-                    return;
-                }
-            }
-        });
-        Ok(Self { tiles, far: far.into_iter().flatten().collect(), orders, deliveries, pictures })
-    }
-
-    /// A near tile without its near levels.
-    fn tile(renderer: &mut Renderer, network: &Network, ground: &Terrain, site: &Site) -> Result<Tile, String> {
-        let feet = site.lamps.iter().map(|lamp| (lamp, foot(lamp)));
-        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        let edges = site.pieces.iter().flat_map(|&piece| {
-            let stretch = Stretch::new(network, ground, piece);
-            [piece.1, (piece.1 + piece.2) * 0.5, piece.2].into_iter().flat_map(move |s| [-1.0, 1.0].map(|side| stretch.over(s, side * stretch.street.half(), 0.0)))
-        });
-        let middles = site.junctions.iter().map(|&junction| junctions::middle(network, ground, &network.junctions[junction]));
-        for point in edges.chain(middles).chain(feet.clone().map(|(_, foot)| foot)) {
-            (low, high) = (low.min(point), high.max(point));
-        }
-        let mut glows = [None; GLOWS.len() - NEAR];
-        for (i, id) in glows.iter_mut().enumerate() {
-            let mut mesh = Mesh::default();
-            for (lamp, foot) in feet.clone() {
-                build_glow(lamp, foot, NEAR + i, &mut mesh);
-            }
-            *id = upload(renderer, mesh, &glowing(NEAR + i), None)?;
-        }
-        let lights = feet
-            .map(|(lamp, foot)| {
-                let (color, intensity, radius) = LIGHTS[lamp.style];
-                Light {
-                    // Under the housing, which would shade the street.
-                    position: (lens(lamp, foot) - Vec3::Y * 0.12).to_array(),
-                    color,
-                    intensity,
-                    radius,
-                    source_radius: 0.15,
-                    shadow_clearance: 0.3,
-                    bounce: false,
-                }
-            })
-            .collect();
-        Ok(Tile { low, high, near: [Built::Missing; NEAR], glows, lights })
-    }
-
-    /// Takes in what was built since, one level a frame, drops what `eye` has
-    /// left behind and orders the nearest of what it comes to.
-    pub fn stream(&mut self, renderer: &mut Renderer, eye: Vec3) -> Result<(), String> {
-        match self.deliveries.try_recv() {
-            Ok(Delivery { tile, level, streets, glow }) => {
-                let streets = upload(renderer, streets, &materials(None), Some(&self.pictures))?;
-                self.tiles[tile].near[level] = Built::Ready([streets, upload(renderer, glow, &glowing(level), None)?]);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err("the thread that builds the streets stopped".into()),
-        }
-        let mut wanted = Vec::new();
-        let mut ordered = 0;
-        for (index, tile) in self.tiles.iter_mut().enumerate() {
-            let distance = tile.distance(eye);
-            for (level, built) in tile.near.iter_mut().enumerate() {
-                let seen = LEVELS[level].until * (1.0 + IMPOSTOR_FADE);
-                match *built {
-                    Built::Missing if distance < seen + AHEAD => wanted.push((distance, index, level)),
-                    Built::Ready(meshes) if distance > seen + BEHIND => {
-                        meshes.into_iter().flatten().for_each(|mesh| renderer.remove_instance_mesh(mesh));
-                        *built = Built::Missing;
-                    }
-                    Built::Ordered => ordered += 1,
-                    _ => {}
-                }
-            }
-        }
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, tile, level) in wanted.into_iter().take(ORDERS.saturating_sub(ordered)) {
-            self.orders.send((tile, level)).map_err(|_| "the thread that builds the streets stopped")?;
-            self.tiles[tile].near[level] = Built::Ordered;
-        }
-        Ok(())
-    }
-
-    pub fn meshes(&self) -> Vec<u32> {
-        let near = self.tiles.iter().flat_map(|tile| {
-            let built = tile.near.iter().filter_map(|built| if let Built::Ready(meshes) = built { Some(meshes) } else { None });
-            built.flatten().chain(&tile.glows).flatten()
-        });
-        near.chain(&self.far).copied().collect()
-    }
-
-    /// The streets as `eye` sees them, the lamps glowing if `lit`.
-    pub fn instances(&self, eye: Vec3, lit: bool, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
-        out.extend(self.far.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
-        for tile in &self.tiles {
-            let distance = tile.distance(eye);
-            let near = |part: usize| tile.near.map(|built| if let Built::Ready(meshes) = built { Some(meshes[part]) } else { None });
-            pick(distance, near(0).into_iter().zip(LEVELS.iter().map(|level| level.until)), transform, out);
-            if lit {
-                let glows = near(1).into_iter().chain(tile.glows.map(Some));
-                pick(distance, glows.zip(GLOWS.iter().map(|glow| glow.0)), transform, out);
-            }
-        }
-    }
-
-    /// The lamps' lights nearest `eye`, around the aircraft as everything drawn
-    /// is, in an order that stays as the eye moves.
-    pub fn lights(&self, aircraft: Vec3, eye: Vec3) -> Vec<Light> {
-        let near = self.tiles.iter().filter(|tile| tile.distance(eye) < LIGHT_REACH).flat_map(|tile| &tile.lights);
-        let mut near: Vec<(f32, usize, &Light)> = near.enumerate().map(|(i, light)| (Vec3::from_array(light.position).distance(eye), i, light)).collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near.truncate(MOST_LIGHTS);
-        near.sort_by_key(|&(_, i, _)| i);
-        near.into_iter()
-            .map(|(away, _, light)| {
-                let position = (Vec3::from_array(light.position) - aircraft).to_array();
-                Light { position, intensity: light.intensity * lamp_share(away, LIGHT_REACH), ..*light }
-            })
-            .collect()
-    }
-}
-
-impl Site {
-    fn empty() -> Self {
-        Self { pieces: Vec::new(), junctions: Vec::new(), lamps: Vec::new() }
-    }
-
-    /// Its streets and lamps at `level`, one of the near ones, and their glow.
-    fn build(&self, network: &Network, ground: &Terrain, level: usize) -> (Mesh, Mesh) {
-        let (mut streets, mut glow) = (Mesh::default(), Mesh::default());
-        for &piece in &self.pieces {
-            let stretch = Stretch::new(network, ground, piece);
-            stretch.lay(level, &mut streets);
-            stretch.furnish(level, &mut streets);
-            stretch.abut(&mut streets);
+        for [from, to] in network.streets[index].paved(from, to) {
+            let stretch = Stretch::new(network, ground, (index, from, to));
+            stretch.lay(level, &mut mesh);
+            stretch.furnish(level, &mut mesh);
+            stretch.abut(&mut mesh);
             if level == 0 {
-                stretch.mark_ends(&mut streets);
+                stretch.mark_ends(&mut mesh);
             }
         }
-        for &junction in &self.junctions {
-            junctions::pave(network, ground, &network.junctions[junction], level, &mut streets);
+    }
+    if level < NEAR {
+        for &junction in plots.iter().flat_map(|plot| &plot.junctions) {
+            junctions::pave(network, ground, &network.junctions[junction], level, &mut mesh);
         }
-        for lamp in &self.lamps {
-            let foot = foot(lamp);
-            build_lamp(lamp, foot, level, &mut streets);
-            build_glow(lamp, foot, level, &mut glow);
+        for lamp in plots.iter().flat_map(|plot| &plot.lamps) {
+            build_lamp(lamp, foot(lamp), level, &mut mesh);
         }
-        (streets, glow)
+    }
+    let mesh = mesh.build(uploads, &materials(None))?;
+    mesh.map(|mesh| mesh.sharing_materials(pictures)).transpose()
+}
+
+/// How the lamps of `plots` glow on a tile of `size`.
+pub(crate) fn glow(uploads: &Uploads, plots: &[&Plot], size: usize) -> Result<Option<AssetMesh>, String> {
+    if size >= GLOWS.len() {
+        return Ok(None);
+    }
+    let mut mesh = Mesh::default();
+    for lamp in plots.iter().flat_map(|plot| &plot.lamps) {
+        build_glow(lamp, foot(lamp), size, &mut mesh);
+    }
+    mesh.build(uploads, &glowing(size))
+}
+
+/// The light `lamp` casts.
+pub(crate) fn light(lamp: &Lamp) -> Light {
+    let (color, intensity, radius) = LIGHTS[lamp.style];
+    Light {
+        // Under the housing, which would shade the street.
+        position: (lens(lamp, foot(lamp)) - Vec3::Y * 0.12).to_array(),
+        color,
+        intensity,
+        radius,
+        source_radius: 0.15,
+        shadow_clearance: 0.3,
+        bounce: false,
     }
 }
 
 fn foot(lamp: &Lamp) -> Vec3 {
     let [x, z] = lamp.at;
     Vec3::new(x, lamp.foot, z)
-}
-
-/// Draws the level that stands `distance` off, and past the edge of one, both
-/// it and the next, over which it fades out. One not built yet is stood in for
-/// by the next.
-fn pick(distance: f32, levels: impl Iterator<Item = (Option<Option<u32>>, f32)>, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
-    let mut from = 0.0;
-    for (built, until) in levels {
-        let Some(mesh) = built else { continue };
-        if distance >= from {
-            let fade = impostor_model_fade(until, distance);
-            out.extend(mesh.filter(|_| fade > 0.0).map(|mesh| AssetInstance { fade, ..AssetInstance::new(mesh, transform) }));
-        }
-        from = until;
-    }
-}
-
-fn upload(renderer: &mut Renderer, mesh: Mesh, materials: &[Material], pictures: Option<&AssetMesh>) -> Result<Option<u32>, String> {
-    let (vertices, indices, ranges) = mesh.flatten();
-    if vertices.is_empty() {
-        return Ok(None);
-    }
-    let mut mesh = renderer.create_asset_mesh(&vertices, &indices, &ranges, materials)?.untraced().glowing_alone();
-    if let Some(pictures) = pictures {
-        mesh = mesh.sharing_materials(pictures)?;
-    }
-    let id = crate::assets::next_mesh_id();
-    renderer.set_instance_mesh(id, mesh)?;
-    Ok(Some(id))
 }
 
 /// What is driven on, as `picture` has it.
@@ -413,7 +193,7 @@ fn glowing(level: usize) -> Vec<Material<'static>> {
     styles
         .into_iter()
         .map(|(color, intensity)| {
-            let radius = GLOWS[level].1;
+            let radius = GLOWS[level];
             let area = if level == 0 { 0.1 } else { 2.0 * radius * radius };
             Material { emissive: color.map(|v| v * intensity * PI / area), base_color: [0.0, 0.0, 0.0, 1.0], casts_shadow: false, ..Default::default() }
         })
@@ -867,7 +647,7 @@ fn build_glow(lamp: &Lamp, foot: Vec3, level: usize, mesh: &mut Mesh) {
     } else {
         // An octahedron, as round as a few pixels can tell. It is all glow: its
         // corners are shared, whichever way their faces look.
-        let (centre, radius) = (Pose::at(lens(lamp, foot)), GLOWS[level].1);
+        let (centre, radius) = (Pose::at(lens(lamp, foot)), GLOWS[level]);
         for sides in 0..8 {
             let sign = |bit: usize| if sides >> bit & 1 == 0 { radius } else { -radius };
             for corner in [Vec3::X * sign(0), Vec3::Y * sign(1), Vec3::Z * sign(2)] {

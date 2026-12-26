@@ -160,17 +160,19 @@ impl Picture {
         })
     }
 
-    /// Averaged down to one pixel for every `block` by `block`.
+    /// Averaged down to one pixel for every `block` by `block`, as light, as
+    /// the renderer's own smaller copies of a texture are.
     pub fn shrunk(&self, block: usize) -> Self {
+        let linear: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0).powf(2.2)).collect();
         let (width, height) = (self.width / block, self.height / block);
         let mut pixels = Vec::with_capacity(width * height * 3);
         for y in 0..height {
             for x in 0..width {
                 for c in 0..3 {
-                    let sum: usize = (0..block * block)
-                        .map(|i| usize::from(self.pixels[((y * block + i / block) * self.width + x * block + i % block) * 3 + c]))
+                    let sum: f32 = (0..block * block)
+                        .map(|i| linear[usize::from(self.pixels[((y * block + i / block) * self.width + x * block + i % block) * 3 + c])])
                         .sum();
-                    pixels.push((sum / (block * block)) as u8);
+                    pixels.push(((sum / (block * block) as f32).powf(1.0 / 2.2) * 255.0).round() as u8);
                 }
             }
         }
@@ -183,29 +185,23 @@ impl Picture {
     }
 }
 
-/// A site's imagery over an area. Each picture of it is made once, from the
-/// downloaded tiles, and read from disk from then on.
+/// A site's imagery at a zoom level of the map. Each picture of it is made
+/// once, from the downloaded tiles, and read from disk from then on.
 pub struct Imagery {
-    site: Site,
-    area: Area,
-    zoom: u32,
-    /// Only opened for a picture not made yet.
-    tiles: Option<Tiles>,
+    pub site: Site,
+    pub zoom: u32,
 }
 
 impl Imagery {
-    pub fn new(site: Site, area: Area, zoom: u32) -> Self {
-        Self { site, area, zoom, tiles: None }
-    }
-
-    /// `area` seen from above, `size` pixels square, its first row at z0.
-    pub fn picture(&mut self, area: Area, size: usize) -> Result<Picture, String> {
+    /// `area` seen from above, `size` pixels square, its first row at z0, each
+    /// pixel the mean of `block` by `block`.
+    pub fn picture(&self, area: Area, size: usize, block: usize) -> Result<Picture, String> {
         // Named by all it is made from, so a place moved or cut up otherwise
         // gets pictures of its own.
         let Site { lat, lon, heading } = self.site;
         let folder = Path::new(PICTURES).join(format!("{lat}_{lon}_{heading}"));
         let [x0, z0, x1, z1] = area;
-        let file = folder.join(format!("{}_{x0}_{z0}_{x1}_{z1}_{size}.rgb", self.zoom));
+        let file = folder.join(format!("{}_{x0}_{z0}_{x1}_{z1}_{size}x{block}.rgb", self.zoom));
         let fail = |e: std::io::Error| format!("{}: {e}", file.display());
         if file.exists() {
             let pixels = std::fs::read(&file).map_err(fail)?;
@@ -214,10 +210,7 @@ impl Imagery {
             }
             return Ok(Picture { width: size, height: size, pixels });
         }
-        if self.tiles.is_none() {
-            self.tiles = Some(Tiles::open(self.site, self.area, self.zoom)?);
-        }
-        let picture = self.tiles.as_ref().expect("the tiles were just opened").picture(area, size);
+        let picture = Tiles::open(self.site, area, self.zoom)?.picture(area, size * block).shrunk(block);
         std::fs::create_dir_all(&folder).map_err(fail)?;
         // Under this process's own name until it is whole.
         let part = file.with_extension(format!("{}.part", std::process::id()));
