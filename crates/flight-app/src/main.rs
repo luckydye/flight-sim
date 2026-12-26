@@ -53,7 +53,7 @@ use flight_cockpit::trample::Trample;
 use flight_cockpit::{
     build_cockpit_mesh, AircraftModelSet, Propeller, DetentControl, Grab2Axis, Slide1D,
 };
-use flight_core::{weather, ControlInput, FlightSim, MagnetoSwitch, Person, Shown, Stride, Weather, FIXED_DT};
+use flight_core::{terrain, weather, ControlInput, FlightSim, MagnetoSwitch, Person, Shown, Stride, Weather, FIXED_DT};
 use glam::{Mat4, Quat, Vec3};
 use launch::{argument, has_argument, Flight};
 use std::collections::HashSet;
@@ -149,11 +149,10 @@ enum Stage {
     Menu(menu::Menu),
     /// Fetches the place's imagery: how many tiles there are, of how many.
     Download { worker: JoinHandle<Result<(), String>>, progress: Receiver<[usize; 2]>, seen: [usize; 2] },
-    /// The place's files are there: stands on its ground, and puts the headset
-    /// on where one was asked for.
-    Open,
     /// Builds the world, a step a frame, while the window draws and answers.
     Build(flight_cockpit::world::WorldLoader),
+    /// Puts the headset on.
+    Headset,
     Join,
     Fly,
 }
@@ -179,12 +178,9 @@ struct App {
     stage: Stage,
     /// The flight chosen, or being chosen in the menu.
     flight: Flight,
-    /// Whether to start with the menu.
+    /// Whether the menu comes once the world is built, not the flight.
     ask: bool,
-    /// Whether a real place is the ground, which it stays for the run, and
-    /// whether the ground's world is built. Until a place is, the generated
-    /// valley is the ground, and stands behind the menu.
-    grounded: bool,
+    /// Whether the world is built, which it stays for the run.
     built: bool,
     /// The menu's elements and what they do, and the pointer in logical pixels.
     page: menu::Page,
@@ -306,7 +302,8 @@ impl App {
                 direction: Vec3::new(0.45, 0.36, 0.80).normalize().to_array(),
                 intensity: 1.0,
             },
-            ambient: [1.0, 0.92, 0.82],
+            // The sky's, which fills what the sun leaves in shade.
+            ambient: [0.80, 0.93, 1.12],
             background: [0.74, 0.79, 0.86],
             // Fair-weather cumulus over the Inn valley: bases about 2,400 m above
             // the sea, just over the Nordkette's ridges, tops near 3,600 m.
@@ -319,14 +316,14 @@ impl App {
                 ..Sky::default()
             }),
             fog: Fog {
-                density: 0.00003,
-                height_falloff: 0.0012,
+                density: 0.00005,
+                height_falloff: 0.0006,
                 base_height: 0.0,
                 scattering: 0.45,
                 anisotropy: 0.7,
                 // Its own colour; toward the sun it takes the sun's, which the
                 // renderer reddens through the air the light crosses.
-                color: [0.62, 0.60, 0.62],
+                color: [0.50, 0.60, 0.76],
             },
             composite,
             bloom_strength: 0.25,
@@ -364,9 +361,8 @@ impl App {
         let sim = parked(flight.running);
         let initial_mixture = sim.controls.mixture;
         Self {
-            stage: Stage::Open,
+            stage: Stage::Fly,
             ask,
-            grounded: false,
             built: false,
             page: menu::Page::default(),
             pointer: [0.0; 2],
@@ -461,11 +457,11 @@ impl App {
         );
         #[cfg(xr)]
         if self.bench || self.shot.is_some() {
-            return Self::open_bench(window, self.flight.place.as_deref(), self.sim.state.position);
+            return Self::open_bench(window, self.sim.state.position);
         }
         #[cfg(xr)]
         if self.xr {
-            return Self::open_headset(window, self.flight.place.as_deref(), self.sim.state.position);
+            return Self::open_headset(window, self.sim.state.position);
         }
         if self.xr || self.bench || self.shot.is_some() {
             return Err("This build has no OpenXR (not on Apple platforms or the web)".into());
@@ -797,7 +793,7 @@ impl App {
     fn open_menu(&mut self, error: Option<String>) -> Result<(), String> {
         self.capture(false)?;
         self.park();
-        self.stage = Stage::Menu(menu::Menu { places: launch::places()?, flight: self.flight.clone(), settled: self.grounded, error, focus: None, hovered: None });
+        self.stage = Stage::Menu(menu::Menu { places: launch::places()?, flight: self.flight.clone(), open: terrain::place().name.clone(), error, focus: None, hovered: None });
         self.fit()
     }
 
@@ -806,23 +802,27 @@ impl App {
         self.world_settings.hour = flight.hour;
         self.flight = flight;
         self.park();
-        self.stage = match &self.flight.place {
-            Some(place) if !self.grounded => {
-                let dir = place_dir(place);
-                let (send, progress) = mpsc::channel();
-                // Nobody listens once the window is closed, which is fine.
-                let worker = std::thread::spawn(move || flight_cockpit::imagery::download(&dir, |done, all| drop(send.send([done, all]))));
-                Stage::Download { worker, progress, seen: [0; 2] }
-            }
-            _ if self.built && !self.flight.headset => self.boarding(),
-            _ => Stage::Open,
+        self.stage = if self.built {
+            self.boarding()
+        } else {
+            let dir = place_dir(&self.flight.place);
+            let (send, progress) = mpsc::channel();
+            // Nobody listens once the window is closed, which is fine.
+            let worker = std::thread::spawn(move || flight_cockpit::imagery::download(&dir, |done, all| drop(send.send([done, all]))));
+            Stage::Download { worker, progress, seen: [0; 2] }
         };
         self.fit()
     }
 
     /// What follows once the world is there.
     fn boarding(&self) -> Stage {
-        if self.flight.together { Stage::Join } else { Stage::Fly }
+        if self.flight.headset {
+            Stage::Headset
+        } else if self.flight.together {
+            Stage::Join
+        } else {
+            Stage::Fly
+        }
     }
 
     /// Hands the window over to the flight.
@@ -844,42 +844,31 @@ impl App {
     /// Goes on with whatever stands between the menu and the flight.
     fn step(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         match &mut self.stage {
-            Stage::Menu(_) if !self.grounded && !self.built => {
-                let opened = self.window.as_mut().ok_or("No window to build the valley in")?;
-                opened.world = flight_cockpit::world::World::build(&mut opened.renderer, None, self.sim.state.position)?;
-                self.built = true;
-                return Ok(());
-            }
             Stage::Menu(_) | Stage::Fly => return Ok(()),
             Stage::Download { worker, progress, seen } => {
                 *seen = progress.try_iter().last().unwrap_or(*seen);
                 if !worker.is_finished() {
                     return Ok(());
                 }
-                let Stage::Download { worker, .. } = std::mem::replace(&mut self.stage, Stage::Open) else {
+                let build = Stage::Build(flight_cockpit::world::WorldLoader::new(self.sim.state.position));
+                let Stage::Download { worker, .. } = std::mem::replace(&mut self.stage, build) else {
                     unreachable!("a download was going on");
                 };
                 if let Err(error) = worker.join().expect("the download does not panic") {
                     return self.open_menu(Some(error));
                 }
-                let place = self.flight.place.as_deref().expect("only a place is downloaded");
-                flight_core::terrain::open_place(&place_dir(place))?;
-                (self.grounded, self.built) = (true, false);
             }
-            Stage::Open => {
-                self.park();
-                if self.flight.headset {
-                    return self.put_on_headset(event_loop);
-                }
-                self.stage = Stage::Build(flight_cockpit::world::WorldLoader::new(self.flight.place.as_deref(), self.sim.state.position));
-            }
+            Stage::Headset => return self.put_on_headset(event_loop),
             Stage::Build(loader) => {
                 let opened = self.window.as_mut().ok_or("No window to build the world in")?;
                 let start = Instant::now();
                 while start.elapsed() < LOAD_BUDGET {
                     if let Some(world) = loader.step(&mut opened.renderer)? {
-                        std::mem::replace(&mut opened.world, world).remove(&mut opened.renderer);
+                        opened.world = world;
                         self.built = true;
+                        if self.ask {
+                            return self.open_menu(None);
+                        }
                         self.stage = self.boarding();
                         break;
                     }
@@ -903,7 +892,7 @@ impl App {
     #[cfg(xr)]
     fn put_on_headset(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let window = self.window.as_ref().ok_or("No window to leave")?.window.clone();
-        match Self::open_headset(window, self.flight.place.as_deref(), self.sim.state.position) {
+        match Self::open_headset(window, self.sim.state.position) {
             Ok(opened) => self.window = Some(opened),
             Err(error) => return self.open_menu(Some(error)),
         }
@@ -941,14 +930,13 @@ impl App {
 
     /// The page over the scene; none in flight.
     fn lay_out(&self, size: [f64; 2]) -> Option<menu::Page> {
-        let place = self.flight.place.as_deref().unwrap_or("The valley");
+        let place = &self.flight.place;
         let status = match &self.stage {
             Stage::Menu(menu) => return Some(menu.page(size)),
             Stage::Fly => return None,
             Stage::Download { seen: [_, 0], .. } => "Looking for aerial imagery".into(),
             Stage::Download { seen: [done, all], .. } => format!("Aerial imagery from basemap.at: {done} of {all}. This is only needed once."),
-            Stage::Open if self.flight.headset => "Opening the headset".into(),
-            Stage::Open => "Preparing the ground".into(),
+            Stage::Headset => "Opening the headset".into(),
             Stage::Build(loader) => loader.status(),
             Stage::Join => format!("Joining the room {}", self.flight.room),
         };
@@ -975,6 +963,11 @@ impl App {
                     self.flight = flight;
                     return self.open_menu(Some(error));
                 }
+                if flight.place != menu.open {
+                    self.flight = flight;
+                    return self.open_menu(Some("Restart the game to fly there.".into()));
+                }
+                self.ask = false;
                 self.begin(flight)
             }
             Some(menu::Action::Quit) => {
@@ -1668,9 +1661,6 @@ impl ApplicationHandler for App {
                 self.stage = Stage::Fly;
                 return if self.flight.together { self.join_online() } else { Ok(()) };
             }
-            if self.ask {
-                return self.open_menu(None);
-            }
             self.begin(self.flight.clone())
         });
         if self.xr {
@@ -1735,11 +1725,11 @@ fn main() -> Result<(), String> {
     let flight = if ask { Flight::load(&launch::places()?)? } else { Flight::from_args()? };
     // These open straight into their world.
     let at_once = !ask && (flight.headset || has_argument("--bench-xr") || has_argument("--shot"));
-    if let Some(place) = flight.place.as_deref().filter(|_| at_once) {
-        let dir = place_dir(place);
+    let dir = place_dir(&flight.place);
+    if at_once {
         flight_cockpit::imagery::download(&dir, |done, all| eprintln!("Downloading aerial imagery from basemap.at: {done}/{all}"))?;
-        flight_core::terrain::open_place(&dir)?;
     }
+    terrain::open_place(&dir)?;
     let mut app = App::new(flight, ask);
     EventLoop::new()
         .map_err(|e| e.to_string())?

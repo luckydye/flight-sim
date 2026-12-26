@@ -12,8 +12,8 @@ const SERVER: &str = "wss://flight-sim.tim-h4vlicek.workers.dev";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Flight {
-    /// A folder of assets/terrain; `None` for the generated world.
-    pub place: Option<String>,
+    /// A folder of assets/terrain.
+    pub place: String,
     /// In a room of `server`'s rather than alone.
     pub together: bool,
     pub name: String,
@@ -29,7 +29,7 @@ pub struct Flight {
 /// Somewhere to fly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
-    pub folder: Option<String>,
+    pub folder: String,
     pub name: String,
 }
 
@@ -42,7 +42,7 @@ pub fn has_argument(flag: &str) -> bool {
     std::env::args().any(|a| a == flag)
 }
 
-/// The real places there is terrain for, then the generated world.
+/// The places there is terrain for.
 pub fn places() -> Result<Vec<Place>, String> {
     let mut places = Vec::new();
     for entry in std::fs::read_dir(PLACES).map_err(|e| format!("{PLACES}: {e}"))? {
@@ -54,10 +54,12 @@ pub fn places() -> Result<Vec<Place>, String> {
         let info: Value = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         let name = info["name"].as_str().ok_or(format!("{}: no name", file.display()))?.to_owned();
         let folder = file.parent().and_then(|dir| dir.file_name()).and_then(|dir| dir.to_str()).ok_or("a place's folder has no name")?;
-        places.push(Place { folder: Some(folder.to_owned()), name });
+        places.push(Place { folder: folder.to_owned(), name });
     }
     places.sort_by(|a, b| a.name.cmp(&b.name));
-    places.push(Place { folder: None, name: "The valley".into() });
+    if places.is_empty() {
+        return Err(format!("{PLACES}: there is no place to fly (run tools/fetch_terrain.py)"));
+    }
     Ok(places)
 }
 
@@ -65,7 +67,7 @@ impl Flight {
     pub fn from_args() -> Result<Self, String> {
         let server = argument("--join");
         Ok(Self {
-            place: argument("--place"),
+            place: argument("--place").ok_or(format!("--place takes a folder of {PLACES} to fly over"))?,
             together: server.is_some(),
             name: argument("--name").unwrap_or("Pilot".into()),
             room: argument("--room").unwrap_or("flight".into()),
@@ -100,9 +102,9 @@ impl Flight {
         let saved: Value = serde_json::from_slice(&text).map_err(|e| format!("{SETTINGS}: {e}"))?;
         let text = |key: &str| saved[key].as_str().map(str::to_owned).ok_or(format!("{SETTINGS}: no {key}"));
         let flag = |key: &str| saved[key].as_bool().ok_or(format!("{SETTINGS}: no {key}"));
-        let place = if saved["place"].is_null() { None } else { Some(text("place")?) };
+        let place = text("place")?;
         if !places.iter().any(|known| known.folder == place) {
-            return Err(format!("{SETTINGS}: there is no terrain for {}", saved["place"]));
+            return Err(format!("{SETTINGS}: there is no terrain for {place}"));
         }
         Ok(Self {
             place,

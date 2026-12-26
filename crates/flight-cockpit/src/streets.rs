@@ -269,7 +269,7 @@ impl<'a> Stretch<'a> {
         let [px, pz] = self.street.beside(s, x);
         // Two streets of a type lie a little apart as well.
         let stacked = self.street.kind as usize as f32 * STACKED + (self.index % 3) as f32 * 0.004;
-        Vec3::new(px, self.street.over(self.ground, s, x) + LIFT + stacked + lift, pz)
+        Vec3::new(px, self.street.height(s) + LIFT + stacked + lift, pz)
     }
 
     pub(crate) fn place(&self, s: f32, rib: Rib) -> Vec3 {

@@ -83,13 +83,8 @@ pub(crate) fn pave(network: &Network, ground: &Terrain, junction: &Junction, lev
         uv,
         tangent: right.extend(rank).to_array(),
     };
-    // Between places on it, it goes straight where streets are graded, else by
-    // the ground.
-    let base = |at: Vec2| if main.stretch.street.graded { 0.0 } else { ground.height(at.x, at.y) };
-    let between = |at: Vec2, a: Vec3, b: Vec3, share: f32| {
-        let over = |p: Vec3| p.y - base(p.xz());
-        Vec3::new(at.x, base(at) + over(a) + (over(b) - over(a)) * share, at.y)
-    };
+    // Between places on it, it goes straight.
+    let between = |at: Vec2, a: Vec3, b: Vec3, share: f32| Vec3::new(at.x, a.y + (b.y - a.y) * share, at.y);
     let middle = middle(network, ground, junction);
     let steps = [6, 2][level];
 

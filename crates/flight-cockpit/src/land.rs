@@ -2,16 +2,17 @@
 //! finely as its size calls for: see `tiles`.
 use crate::ground::{Cover, Patch};
 use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
+use crate::relief::Relief;
 use crate::streets::{self, PIECE};
 use crate::tiles::{Built, Kind, Tile, SMALLEST};
-use crate::world::{build_terrain, Mesh, TREE_NEAR, TREE_SUNK, TREE_HEIGHT, WALLS};
+use crate::world::{Mesh, TREE_NEAR, TREE_SUNK, TREE_HEIGHT, WALLS};
 use cheet_core::scenery::{normal_of, Building};
 use cheet_core::terrain::Terrain;
 use cheet_renderer::wgpu::TextureView;
 use cheet_renderer::{AssetMesh, AssetVertex, Material, TextureData, TextureKind, Uploads};
-use flight_core::scenery::{scene, Scene, SPECIES};
-use flight_core::streets::{network, Lamp, Network};
-use flight_core::terrain::{ground, hash, place_water};
+use flight_core::scenery::{Scene, SPECIES};
+use flight_core::streets::{Lamp, Network};
+use flight_core::terrain::{hash, place};
 use flight_core::water::Water;
 use glam::{Quat, Vec3};
 
@@ -49,19 +50,15 @@ pub(crate) struct Plot {
     pub lamps: Vec<Lamp>,
 }
 
-/// What the ground looks like.
-pub(crate) enum Land {
-    /// The generated valley's.
-    Valley,
-    /// A real place's, under its imagery: all of it, and sharp over the square
-    /// around the airport.
-    Place {
-        water: &'static Water,
-        imagery: Imagery,
-        sharp: (Imagery, [f32; 4]),
-        /// What it looks like close by: see `detail`.
-        detail: TextureView,
-    },
+/// What the ground looks like: its imagery, sharp over the square around the
+/// airport.
+pub(crate) struct Land {
+    water: &'static Water,
+    imagery: Imagery,
+    sharp: (Imagery, [f32; 4]),
+    relief: Relief,
+    /// What it looks like close by: see `detail`.
+    detail: TextureView,
 }
 
 /// The species of trees as impostors.
@@ -73,10 +70,9 @@ pub(crate) struct Woods {
     pub materials: Vec<Material<'static>>,
 }
 
-/// All that tiles are built from. It keeps what was open when it was made: the
-/// menu's valley still draws once a place is.
+/// All that tiles are built from.
 pub(crate) struct Source {
-    pub ground: std::sync::Arc<Terrain>,
+    pub ground: &'static Terrain,
     pub scene: &'static Scene,
     pub network: &'static Network,
     pub land: Land,
@@ -90,17 +86,19 @@ pub(crate) struct Source {
 }
 
 impl Land {
-    /// The open place's, by its place.json.
-    pub fn place(uploads: &Uploads, info: &serde_json::Value, ground: &Terrain) -> Result<Self, String> {
+    /// The open place's, by its place.json and relief.bin.
+    pub fn new(uploads: &Uploads, info: &serde_json::Value, relief: Vec<u8>) -> Result<Self, String> {
+        let ground = &place().ground;
         let (site, sharp) = (Site::new(info)?, areas(info)?.1);
         if sharp.iter().any(|edge| (edge + ground.half_extent) % Tile::side(SHAPED) != 0.0) {
             return Err(format!("place.json: detail_area {sharp:?} is not of whole tiles of {} m", Tile::side(SHAPED)));
         }
         let side = crate::detail::SIZE as u32;
-        Ok(Self::Place {
-            water: place_water().ok_or("No place is open to build")?,
+        Ok(Self {
+            water: &place().water,
             imagery: Imagery { site, zoom: PLACE_ZOOM },
             sharp: (Imagery { site, zoom: DETAIL_ZOOM }, sharp),
+            relief: Relief::new(info, relief)?,
             detail: uploads.create_texture(&TextureData { width: side, height: side, pixels: &crate::detail::map() }, TextureKind::Color),
         })
     }
@@ -110,17 +108,16 @@ impl Land {
 /// ground, as it is drawn close by, so a river's banks meet its surface in a
 /// mirror.
 pub(crate) fn reflected(uploads: &Uploads, info: &serde_json::Value) -> Result<AssetMesh, String> {
-    let ground = ground();
-    let water = place_water().ok_or("No place is open to reflect")?;
+    let (ground, water) = (&place().ground, &place().water);
     let patch = Patch { row: 0, column: 0, cells: [ground.size - 1; 2], stride: 1 };
-    let picture = Imagery { site: Site::new(info)?, zoom: PLACE_ZOOM }.picture(patch.area(&ground), 256, 8)?;
-    crate::ground::build(uploads, &ground, water, None, patch, &Cover::Vertices(picture), None, 0.0, true)
+    let picture = Imagery { site: Site::new(info)?, zoom: PLACE_ZOOM }.picture(patch.area(ground), 256, 8)?;
+    crate::ground::build(uploads, ground, water, None, patch, &Cover::Vertices(picture), None, 0.0, true)
 }
 
 impl Source {
     /// Of the ground that is open.
     pub fn new(uploads: Uploads, land: Land, woods: Woods) -> Result<Self, String> {
-        let (ground, scene, network) = (ground(), scene(), network());
+        let (ground, scene, network) = (&place().ground, &place().scene, &place().streets);
         let across = (2.0 * ground.half_extent / SMALLEST).ceil() as usize;
         let mut plots: Vec<Plot> = std::iter::repeat_with(Plot::default).take(across * across).collect();
         // What lies on the world's very edge goes to the last plot before it.
@@ -167,7 +164,7 @@ impl Source {
                 Kind::Trees => self.trees(tile, &plots)?,
                 Kind::Water => self.water(tile)?,
                 Kind::Streets => match streets::level(tile.size) {
-                    Some(level) => streets::build(&self.uploads, &self.pictures, self.network, &self.ground, &plots, level)?,
+                    Some(level) => streets::build(&self.uploads, &self.pictures, self.network, self.ground, &plots, level)?,
                     None => None,
                 },
                 Kind::Glow => streets::glow(&self.uploads, &plots, tile.size)?,
@@ -175,20 +172,16 @@ impl Source {
         }
         Ok(Built {
             meshes,
-            parts: tile.parts(&self.ground),
+            parts: tile.parts(self.ground),
             // The size drawn, or about to be, wherever they reach.
             lights: if tile.size == SHAPED { plots.iter().flat_map(|plot| &plot.lamps).map(streets::light).collect() } else { Vec::new() },
         })
     }
 
     fn ground(&self, tile: Tile) -> Result<Option<AssetMesh>, String> {
-        let ground = &self.ground;
+        let ground = self.ground;
+        let Land { water, imagery, sharp: (sharp, [x0, z0, x1, z1]), relief, detail } = &self.land;
         let area = tile.area(ground);
-        let Land::Place { water, imagery, sharp: (sharp, [x0, z0, x1, z1]), detail } = &self.land else {
-            let mut mesh = Mesh::default();
-            build_terrain(area, &mut mesh);
-            return mesh.build(&self.uploads, &[Material { roughness: 0.95, double_sided: false, ..Default::default() }]);
-        };
         let [left, near, right, far] = area.map(|at| ((at + ground.half_extent) / ground.step).round() as usize);
         let stride = ((Tile::side(tile.size) / ground.step) as usize / CELLS).max(1);
         assert!((right - left) % stride == 0 && (far - near) % stride == 0, "the ground has whole cells for every size of tile");
@@ -205,7 +198,7 @@ impl Source {
         let grading = (tile.size <= SHAPED).then_some(&self.network.grading);
         let skirt = SKIRT_CELLS * ground.step * stride as f32;
         let detail = (tile.size <= DETAILED).then_some(detail);
-        crate::ground::build(&self.uploads, ground, water, grading, patch, &Cover::Texture(picture), detail, skirt, false).map(Some)
+        crate::ground::build(&self.uploads, ground, water, grading, patch, &Cover::Textures(picture, relief.picture(area, TEXTURE)), detail, skirt, false).map(Some)
     }
 
     /// The walls and roofs, without what is less than half a pixel from as near
@@ -216,7 +209,7 @@ impl Source {
         for &i in plots.iter().flat_map(|plot| &plot.buildings) {
             let Some(building) = simpler(&self.scene.scenery.buildings[i as usize], error) else { continue };
             let paint = &self.scene.paints[i as usize];
-            let raised = building.raise(&self.ground);
+            let raised = building.raise(self.ground);
             let roof = Vec3::from_array(ROOF_PALETTE[paint.roof].map(f32::from)) / 255.0;
             for (material, triangles, color) in [(0, raised.walls, WALLS[paint.wall % WALLS.len()]), (1, raised.roof, roof)] {
                 for corners in triangles {
@@ -260,7 +253,7 @@ impl Source {
     /// Where tree `i` stands.
     pub fn foot(&self, i: u32) -> Vec3 {
         let at = self.scene.scenery.trees[i as usize].at;
-        Vec3::new(at[0], self.network.grading.height(&self.ground, at) - TREE_SUNK, at[1])
+        Vec3::new(at[0], self.network.grading.height(self.ground, at) - TREE_SUNK, at[1])
     }
 
     /// The middle of the crown of tree `i`, were it `larger` times its size, and
@@ -273,9 +266,8 @@ impl Source {
     }
 
     fn water(&self, tile: Tile) -> Result<Option<AssetMesh>, String> {
-        let Land::Place { water, .. } = &self.land else { return Ok(None) };
         let mut mesh = Mesh::default();
-        build_water(water, tile.area(&self.ground), &mut mesh);
+        build_water(self.land.water, tile.area(self.ground), &mut mesh);
         // Glacial meltwater: green-grey, not the blue of a lake.
         mesh.build(&self.uploads, &[Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() }])
     }

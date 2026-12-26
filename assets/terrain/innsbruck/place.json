@@ -24,5 +24,8 @@
   "water": {
     "half_extent": 8000.0,
     "cell": 10.0
+  },
+  "relief": {
+    "cell": 10.0
   }
 }

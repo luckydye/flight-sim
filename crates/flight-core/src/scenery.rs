@@ -1,15 +1,13 @@
 //! What stands on the ground: the woods and the buildings, planted once for
 //! the engine to collide with and the world to be drawn from, so what you see
 //! is what you hit.
-use crate::streets::{network, Lamp, Network, Village, LAMP_STYLES, POST};
-use crate::terrain::{fbm, field_distance, ground_height, hash, lake_distance, place_scene};
+use crate::streets::{Lamp, Network, LAMP_STYLES, POST};
+use crate::terrain::hash;
 use crate::water::Water;
-use cheet_core::level::LevelBrush;
 use cheet_core::scenery::{Building, Scenery, Tree, TreeKind};
 use cheet_core::terrain::Terrain;
-use serde_json::json;
-use std::f32::consts::{FRAC_PI_2, TAU};
-use std::sync::{Arc, OnceLock};
+use std::f32::consts::TAU;
+use std::sync::Arc;
 
 /// The species tools/build_trees.py makes, as assets/trees names them, and
 /// their shapes there.
@@ -27,37 +25,6 @@ const BEECH: usize = 3;
 
 /// A place's trees are sown by squares this wide, metres, each as dense all over.
 const PLOT: f32 = 1_000.0;
-/// The generated world's stand this far from the airfield at most, a grid this fine.
-const TREE_RADIUS: f32 = 5_500.0;
-const TREE_SPACING: f32 = 34.0;
-/// Its villages: centre, and how many houses.
-pub const VILLAGES: [((f32, f32), u32); 5] = [
-    ((1_600.0, -2_900.0), 46),
-    ((-2_400.0, 1_900.0), 38),
-    ((3_600.0, -300.0), 30),
-    ((-1_500.0, -4_600.0), 34),
-    ((-4_200.0, -1_200.0), 24),
-];
-/// Its airfield's hangars: x, z, width, depth, the walls' and the roof's
-/// height, and the turn of the door, which is on +Z, about the vertical.
-pub const HANGARS: [(f32, f32, f32, f32, f32, f32, f32); 10] = [
-    (86.0, 30.0, 26.0, 34.0, 8.0, 3.2, -FRAC_PI_2),
-    (92.0, -210.0, 32.0, 40.0, 9.5, 3.5, -FRAC_PI_2),
-    (84.0, -520.0, 24.0, 30.0, 7.5, 3.0, -FRAC_PI_2),
-    (96.0, -900.0, 36.0, 44.0, 10.5, 4.0, -FRAC_PI_2),
-    (88.0, -1230.0, 26.0, 32.0, 8.0, 3.0, -FRAC_PI_2),
-    (-92.0, -80.0, 30.0, 38.0, 9.0, 3.4, FRAC_PI_2),
-    (-86.0, -380.0, 24.0, 30.0, 7.5, 3.0, FRAC_PI_2),
-    (-96.0, -720.0, 34.0, 42.0, 10.0, 3.8, FRAC_PI_2),
-    (-88.0, -1080.0, 28.0, 34.0, 8.5, 3.2, FRAC_PI_2),
-    (-90.0, -1320.0, 22.0, 28.0, 7.0, 2.8, FRAC_PI_2),
-];
-/// Its control tower's shaft, cab and roof: centre and half extents.
-pub const TOWER: [([f32; 3], [f32; 3]); 3] = [
-    ([135.0, 17.361, -300.0], [2.2, 16.639, 2.2]),
-    ([135.0, 36.75, -300.0], [4.4, 2.75, 4.4]),
-    ([135.0, 40.0, -300.0], [5.2, 0.5, 5.2]),
-];
 
 /// How a tree looks: its turn about the vertical, and its shade of its
 /// species' colour, sRGB.
@@ -75,9 +42,8 @@ pub struct Paint {
 }
 
 /// The scenery, and how to draw it: a look for each tree, and a paint for each
-/// building that is drawn as one. The street lamps and the generated airfield's
-/// own buildings come after those, drawn in more detail than they
-/// collide.
+/// building that is drawn as one. The street lamps' posts come after those,
+/// drawn in more detail than they collide.
 pub struct Scene {
     pub scenery: Arc<Scenery>,
     pub looks: Vec<Look>,
@@ -114,13 +80,7 @@ impl ShareMap {
     }
 }
 
-/// What stands on the ground this program has open.
-pub fn scene() -> &'static Scene {
-    static GENERATED: OnceLock<Scene> = OnceLock::new();
-    place_scene().unwrap_or_else(|| GENERATED.get_or_init(generated))
-}
-
-/// A real place's woods and buildings: the trees where its forest map has
+/// A place's woods and buildings: the trees where its forest map has
 /// them, but for those whose crowns it saw over water, their species by height
 /// above the valley: broadleaf and pine low down, spruce on the slopes, larch
 /// up to the tree line. Dense near the airfield, sparser and taller further
@@ -204,58 +164,9 @@ fn read_buildings(bytes: &[u8]) -> Result<(Vec<Building>, Vec<Paint>), String> {
     Ok((buildings, paints))
 }
 
-/// Trees stand at least this far off what is driven on, metres: in the open,
-/// and in a real place, whose woods are mapped around its streets.
-const VERGE: f32 = 5.0;
+/// Trees stand at least this far off what is driven on, metres: the woods are
+/// mapped around the streets.
 const KERB: f32 = 1.0;
-
-/// The generated world's woods, villages, street lamps and hangars.
-fn generated() -> Scene {
-    let network = network();
-    let (mut trees, mut looks) = (Vec::new(), Vec::new());
-    let steps = (TREE_RADIUS / TREE_SPACING) as i32;
-    for (iz, ix) in (-steps..=steps).flat_map(|iz| (-steps..=steps).map(move |ix| (iz, ix))) {
-        let jitter = |seed| (hash(ix, iz, seed) - 0.5) * TREE_SPACING * 0.9;
-        let (x, z) = (ix as f32 * TREE_SPACING + jitter(11), iz as f32 * TREE_SPACING + jitter(13));
-        let within = x * x + (z + 600.0) * (z + 600.0) <= TREE_RADIUS * TREE_RADIUS;
-        // Some are missing, for clearings.
-        if !within || !is_forest(x, z) || hash(ix, iz, 19) < 0.18 || network.clearance([x, z], |_| true) < VERGE {
-            continue;
-        }
-        let roll = hash(ix, iz, 29);
-        let kind = if roll < 0.35 { SPRUCE } else if roll < 0.45 { LARCH } else if roll < 0.6 { PINE } else { BEECH };
-        trees.push(Tree { at: [x, z], height: 9.0 + 9.0 * hash(ix, iz, 23), kind });
-        looks.push(Look { turn: hash(ix, iz, 37) * TAU, tint: 0.85 + 0.15 * hash(ix, iz, 31) });
-    }
-    let (mut buildings, mut paints) = (Vec::new(), Vec::new());
-    for (v, (village, &(_, houses))) in network.villages.iter().zip(&VILLAGES).enumerate() {
-        let (v, street) = (v as i32, village.turn);
-        // Houses along the main street and its lanes, facing them.
-        for h in 0..houses as i32 {
-            let lane = (h % 4) - 2;
-            let along = Village::plot(h, houses) + (hash(v, h, 43) - 0.5) * 8.0;
-            let across = lane as f32 * 34.0 + 17.0 + (hash(v, h, 47) - 0.5) * 6.0;
-            let [x, z] = village.place(along, across);
-            if lake_distance(x, z) < 1.3 || field_distance(x, z) < 120.0 {
-                continue;
-            }
-            let (length, width) = (9.0 + 5.0 * hash(v, h, 53), 7.0 + 3.0 * hash(v, h, 61));
-            let eave = 3.0 + 3.0 * hash(v, h, 59);
-            buildings.push(house([x, z], street, [length, width], eave, eave + width * 0.45));
-            paints.push(Paint { wall: (hash(v, h, 67) * 4.0) as usize, roof: (hash(v, h, 71) * 3.0) as usize });
-        }
-        // A church at the main street's head, its tower toward it.
-        buildings.push(house(village.place(village.from - 24.0, 0.0), street, [22.0, 11.0], 9.0, 14.0));
-        buildings.push(house(village.place(village.from - 11.0, 0.0), street, [6.0, 6.0], 24.0, 30.0));
-        paints.extend([Paint { wall: 2, roof: 2 }; 2]);
-    }
-    buildings.extend(network.lamps.iter().map(post));
-    for (x, z, width, depth, wall, roof, turn) in HANGARS {
-        // The ridge runs from the door to the back, along the hangar's own Z.
-        buildings.push(house([x, z], FRAC_PI_2 - turn, [depth, width], wall, wall + roof));
-    }
-    Scene { scenery: Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings)), looks, paints }
-}
 
 /// A house `length` along its ridge, which runs `along`, and `width` across.
 fn house([x, z]: [f32; 2], along: f32, [length, width]: [f32; 2], eave: f32, ridge: f32) -> Building {
@@ -266,29 +177,10 @@ fn house([x, z]: [f32; 2], along: f32, [length, width]: [f32; 2], eave: f32, rid
     Building { ring: ring.to_vec(), eave, ridge, along }
 }
 
-/// The generated world's woods: on the hills, and in patches across the lowland.
-pub fn is_forest(x: f32, z: f32) -> bool {
-    if field_distance(x, z) < 250.0 || lake_distance(x, z) < 1.2 {
-        return false;
-    }
-    let patches = fbm(x / 1_700.0 + 40.0, z / 1_700.0 - 13.0, 3);
-    let height = ground_height(x, z);
-    patches > 0.22 - (height / 400.0).clamp(0.0, 0.5) && height < 480.0
-}
-
-/// The control tower, whose cab juts out over its shaft as no building raised
-/// from its footprint does.
-pub fn tower() -> Vec<LevelBrush> {
-    let brush = |(index, (center, half)): (usize, &([f32; 3], [f32; 3]))| {
-        json!({ "id": format!("tower-{index}"), "center": center, "half": half, "color": [0.5, 0.5, 0.5], "material": 0 })
-    };
-    TOWER.iter().enumerate().map(|part| serde_json::from_value(brush(part)).expect("the tower is made of brushes")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{level, terrain::ground, ControlInput, FlightSim, MagnetoSwitch, FIXED_DT};
+    use crate::{level, terrain::place, ControlInput, FlightSim, MagnetoSwitch, FIXED_DT};
     use cheet_core::level::Level;
     use cheet_core::sway::Sway;
     use cheet_core::{wire, Game};
@@ -297,7 +189,7 @@ mod tests {
     /// Alone over the flat airfield, among `trees` and `buildings` only, flying
     /// north at `speed` with the engine off.
     fn among(trees: Vec<Tree>, buildings: Vec<Building>, position: Vec3, speed: f32) -> FlightSim {
-        let level = Level { scenery: Some(Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings))), brushes: vec![], ..level::solo() };
+        let level = Level { scenery: Some(Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings))), ..level::solo() };
         let mut game = Game::new(Arc::new(level)).expect("the level is valid");
         game.join(1, "Pilot".into(), false);
         let mut sim = FlightSim::joined(game, 1);
@@ -410,9 +302,9 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/terrain/innsbruck");
         let (buildings, paints) = read_buildings(&std::fs::read(dir.join("buildings.bin")).unwrap()).unwrap();
         assert_eq!(buildings.len(), paints.len());
-        let ground = ground();
+        let ground = &place().ground;
         for building in &buildings {
-            let raised = building.raise(&ground);
+            let raised = building.raise(ground);
             assert!(!raised.walls.is_empty() && !raised.roof.is_empty(), "nothing stands on {:?}", building.ring);
         }
     }

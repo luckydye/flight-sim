@@ -48,8 +48,13 @@ FRAMES = 12            # Impostor views along each side of the atlas.
 CELL = 256             # Texels along each view.
 SUPERSAMPLE = 2        # Each view is rendered this much finer, then averaged.
 OCCLUSION_SAMPLES = 16 # Cycles samples a texel of the occlusion bake.
-CROWN_SHADOW = 0.6     # How much of the occlusion darkens the impostor's colour,
+CROWN_LIGHT = 0.8      # The share of its light a crown keeps from its own shadows:
+CROWN_SHADOW = 0.6     # how much of the occlusion darkens the impostor's colour,
 SKY_SHADOW = 0.4       # and how much its sky light: the real crown's keeps most.
+GAP_SHADOW = 0.75      # How dark the gaps between its branches are at most,
+GAP_DEPTH = 1.2        # which lie this much behind what is around them, metres,
+GAP_REACH = 0.8        # around being this far to each side.
+SPRAY_LEAN = 0.9       # How much a spray is turned its own way, not the crown's.
 LEAF_ROUGHNESS = 0.9   # The impostor's too: glossier, the near trees turn sky blue.
 
 # ---------------------------------------------------------------------------
@@ -287,14 +292,16 @@ def card(parts, base, along, across, length, width, normal_of):
     """A spray card from base along `along` for `length`, `width` wide
     across `across`, both faces, its tip at v = 0 where the wind moves it
     most. normal_of(point) gives the shading normal: round over the crown,
-    not the card's own, so the crown shades as a volume."""
+    so the crown shades as a volume, and turned toward the card's own by
+    SPRAY_LEAN, so its branches show."""
     along, across = unit(along), unit(across)
     h = across * width * 0.5
     tip = base + along * length
     corners = [base - h, base + h, tip + h, tip - h]
     uvs = [(0, 1), (1, 1), (1, 0), (0, 0)]
-    normals = [normal_of(c) for c in corners]
     face = np.cross(corners[1] - corners[0], corners[3] - corners[0])
+    lean = unit(face) * SPRAY_LEAN * (1 if np.dot(face, normal_of(base)) > 0 else -1)
+    normals = [unit(normal_of(c) + lean) for c in corners]
     # Front face counter-clockwise toward the shading normal, then the back.
     if np.dot(face, normals[0]) < 0:
         corners, uvs, normals = corners[::-1], uvs[::-1], normals[::-1]
@@ -302,7 +309,7 @@ def card(parts, base, along, across, length, width, normal_of):
     parts.quad(corners[::-1], uvs[::-1], normals[::-1])
 
 
-def crown_normal(centre_z, lift=0.35):
+def crown_normal(centre_z, lift):
     """Out from the trunk at the point's height, raised a little."""
     def normal(p):
         out = np.array([p[0], p[1], 0.0])
@@ -317,7 +324,7 @@ def conifer(rng, bark, foliage, first, spacing, branches, reach, droop, cards, t
     reach * (share of the crown above it), drooping `droop` radians,
     carrying `cards` spray cards."""
     limb(bark, [0, 0, -0.3], [0, 0, HEIGHT * 0.97], HEIGHT * 0.018, HEIGHT * 0.002)
-    normal = crown_normal(HEIGHT * 0.45)
+    normal = crown_normal(HEIGHT * 0.45, lift=0.7)
     h = first
     while h < HEIGHT - 0.4:
         share = (HEIGHT - h) / (HEIGHT - first)
@@ -347,8 +354,8 @@ def pine(rng, bark, foliage):
     ending in tufts."""
     limb(bark, [0, 0, -0.3], [0, 0, HEIGHT * 0.9], HEIGHT * 0.02, HEIGHT * 0.006)
     normal = crown_normal(HEIGHT * 0.8, lift=0.5)
-    for k in range(16):
-        h = HEIGHT * rng.uniform(0.58, 0.9)
+    for k in range(20):
+        h = HEIGHT * rng.uniform(0.55, 0.92)
         azimuth = rng.uniform(0, math.tau)
         share = 1 - (h - HEIGHT * 0.58) / (HEIGHT * 0.32)
         length = HEIGHT * (0.1 + 0.12 * share) * rng.uniform(0.8, 1.15)
@@ -357,13 +364,13 @@ def pine(rng, bark, foliage):
         start = np.array([0, 0, h])
         end = start + along * length
         limb(bark, start, end, HEIGHT * 0.006, HEIGHT * 0.002, sides=5)
-        for t in range(4):
+        for t in range(5):
             twist = rng.uniform(0, math.tau)
             out = unit(along + np.array([math.cos(twist), math.sin(twist), rng.uniform(0.2, 0.6)]) * 0.6)
             flat = unit(np.cross(out, [0, 0, 1]))
             for c in range(2):
                 across = flat * math.cos(c * 1.4) + np.cross(out, flat) * math.sin(c * 1.4)
-                card(foliage, end - along * 0.4 * t, out, across, 2.0, 1.6, normal)
+                card(foliage, end - along * 0.4 * t, out, across, 2.6, 2.3, normal)
 
 
 def beech(rng, bark, foliage):
@@ -402,18 +409,18 @@ SPECIES = {
     # Norway spruce: dark, dense, drooping tiers to the ground's reach.
     "spruce": dict(
         build=lambda rng, b, f: conifer(rng, b, f, first=2.2, spacing=0.5, branches=6, reach=HEIGHT * 0.2, droop=0.35, cards=3, tuft=False),
-        needles=[srgb((38, 62, 34)), srgb((48, 74, 38)), srgb((30, 52, 30))], twig=srgb((70, 50, 32)),
+        needles=[srgb((30, 82, 44)), srgb((42, 98, 50)), srgb((24, 68, 40))], twig=srgb((40, 62, 34)),
         spray=dict(needle_length=26, density=0.9, angle=55), bark=srgb((92, 70, 58)), ridges=9),
     # European larch: soft light green tufts on sparser, drooping tiers.
     "larch": dict(
-        build=lambda rng, b, f: conifer(rng, b, f, first=3.0, spacing=0.75, branches=5, reach=HEIGHT * 0.17, droop=0.5, cards=2, tuft=False),
-        needles=[srgb((96, 128, 58)), srgb((110, 140, 66)), srgb((84, 116, 52))], twig=srgb((96, 74, 54)),
-        spray=dict(needle_length=18, density=0.55, angle=70, tufts=True), bark=srgb((110, 84, 70)), ridges=12),
+        build=lambda rng, b, f: conifer(rng, b, f, first=3.0, spacing=0.6, branches=6, reach=HEIGHT * 0.17, droop=0.5, cards=3, tuft=False),
+        needles=[srgb((68, 124, 54)), srgb((82, 138, 60)), srgb((56, 108, 48))], twig=srgb((62, 88, 48)),
+        spray=dict(needle_length=24, density=0.8, angle=65), bark=srgb((110, 84, 70)), ridges=12),
     # Scots pine: blue-green tufts high on an orange-brown trunk.
     "pine": dict(
         build=pine,
-        needles=[srgb((52, 78, 58)), srgb((60, 88, 64)), srgb((44, 70, 52))], twig=srgb((120, 84, 56)),
-        spray=dict(needle_length=48, density=0.5, angle=35, tufts=True), bark=srgb((150, 96, 64)), ridges=7),
+        needles=[srgb((40, 92, 56)), srgb((50, 106, 62)), srgb((32, 80, 50))], twig=srgb((52, 80, 46)),
+        spray=dict(needle_length=44, density=0.7, angle=40), bark=srgb((150, 96, 64)), ridges=7),
     # Beech: the valley floor's broadleaf.
     "beech": dict(
         build=beech, leaves=[srgb((70, 110, 44)), srgb((84, 124, 50)), srgb((60, 96, 40))], twig=srgb((90, 80, 70)),
@@ -537,6 +544,31 @@ def single_sided(obj):
     return copy
 
 
+def filled(cell):
+    """`cell` with what no surface covers taking on the values nearest it, so
+    that its smaller copies keep the crown's edge as it is."""
+    levels = [np.concatenate([cell[..., :3] * cell[..., 3:], cell[..., 3:]], -1)]
+    while levels[-1].shape[0] > 1:
+        n = levels[-1].shape[0] // 2
+        levels.append(levels[-1].reshape(n, 2, n, 2, 4).mean((1, 3)))
+    values = levels[-1][..., :3] / np.maximum(levels[-1][..., 3:], 1e-6)
+    for level in reversed(levels[:-1]):
+        wide = values.repeat(2, 0).repeat(2, 1)
+        own = level[..., :3] / np.maximum(level[..., 3:], 1e-6)
+        values = np.where(level[..., 3:] > 0.01, own, wide)
+    return np.concatenate([values, cell[..., 3:]], -1)
+
+
+def gaps(cell, radius):
+    """How far each texel of a view's depths lies in a gap, 0 to 1."""
+    reach = round(GAP_REACH / (2 * radius) * CELL)
+    total = np.pad(np.stack([cell[..., 0] * cell[..., 3], cell[..., 3]], -1), ((reach + 1, reach), (reach + 1, reach), (0, 0))).cumsum(0).cumsum(1)
+    side = 2 * reach + 1
+    sums = total[side:, side:] - total[:-side, side:] - total[side:, :-side] + total[:-side, :-side]
+    around = sums[..., 0] / np.maximum(sums[..., 1], 1e-6)
+    return np.clip((around - cell[..., 0]) * 2 * radius / GAP_DEPTH, 0, 1)
+
+
 def bake(objects, centre, radius, name):
     scene = bpy.context.scene
     for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
@@ -586,7 +618,7 @@ def bake(objects, centre, radius, name):
     # normal: a sky ray from the face turned away from that normal goes
     # straight into its twin. The occlusion pass sees one face per card.
     twins = {o.name: single_sided(o) for o in objects if o.name.endswith("-foliage")}
-    for mode in ("color", "normal", "occlusion"):
+    for mode in ("color", "normal", "depth", "occlusion"):
         scene.render.engine = "CYCLES" if mode == "occlusion" else eevee
         # Occlusion has no fine detail: it renders at the atlas's own size.
         k = 1 if mode == "occlusion" else SUPERSAMPLE
@@ -637,9 +669,9 @@ def bake(objects, centre, radius, name):
                     n = np.stack([n @ right, n @ up, n @ f], -1)
                     n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
                     cell[..., :3] = n * 0.5 + 0.5
-                covered = cell[..., 3] > 0.01
-                if covered.any():
-                    cell[~covered, :3] = cell[covered, :3].mean(0)
+                if mode == "depth":
+                    cell[..., :3] = gaps(cell, radius)[..., None]
+                cell = filled(cell)
                 # Rows from the top: v runs down the atlas as j does.
                 atlas[j * CELL:(j + 1) * CELL, i * CELL:(i + 1) * CELL] = cell
         atlases[mode] = atlas
@@ -664,14 +696,16 @@ def bake(objects, centre, radius, name):
     # The sun's light inside the crown, which the real tree's own shadows
     # dim and the impostor's flat quad cannot: baked into the colour.
     color = atlases["color"].copy()
-    shade = (1 - CROWN_SHADOW) + CROWN_SHADOW * occlusion[..., None]
+    shade = ((1 - CROWN_SHADOW) + CROWN_SHADOW * occlusion[..., None]) * (1 - GAP_SHADOW * atlases["depth"][..., :1])
+    shade *= CROWN_LIGHT * color[..., 3:].sum() / (shade * color[..., 3:]).sum()
     color[..., :3] = linear_to_srgb(srgb_to_linear(color[..., :3]) * shade)
     return color, second, packed
 
 
 def write_impostor(path, color, second, packed):
     """One quad whose material carries the atlases: base colour, the normals
-    in the normal slot, and the sky occlusion in the metal-rough slot's red."""
+    in the normal slot, and the sky occlusion in the metal-rough slot's red.
+    Little light comes through: a leaf's is not what a whole crown lets by."""
     to8 = lambda a: (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8)
     positions = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32)
     uv = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32)
@@ -693,7 +727,7 @@ def write_impostor(path, color, second, packed):
     material = dict(
         baseColor=[1, 1, 1, 1], roughness=LEAF_ROUGHNESS, metallic=0, normalScale=1, emissive=[0, 0, 0],
         alphaCutoff=0.5, baseColorTexture=0, normalTexture=1, metallicRoughnessTexture=2,
-        emissiveTexture=-1, transmissionTexture=-1, transmission=[0.55, 0.75, 0.25], transmissionStrength=0.45,
+        emissiveTexture=-1, transmissionTexture=-1, transmission=[0.15, 0.6, 0.12], transmissionStrength=0.06,
         windAmplitude=0, cuticle=0, cuticleRoughness=0.35, water=False, overlay=False, doubleSided=True,
         impostor=FRAMES)
     meta = json.dumps(dict(materials=[material], textures=textures), separators=(",", ":")).encode()

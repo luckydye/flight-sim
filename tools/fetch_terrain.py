@@ -12,6 +12,8 @@ Writes assets/terrain/<place>/:
   - heights.bin + place.json: the ground as a height grid, for the flight
     model and for the game to build the meshes from, under the aerial imagery
     it downloads itself (crates/flight-cockpit/src/imagery.rs);
+  - relief.bin: how that ground is turned and how open to the sky, in finer
+    cells, for its light. `-- innsbruck --relief` remakes only this;
   - forest.bin, water.bin, buildings.bin, streets.bin: what stands and lies
     on it. `-- innsbruck --streets` remakes only the last, and heights.bin,
     whose ground is graded for the streets.
@@ -161,12 +163,11 @@ def bilinear(image, x, y):
     return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
 
 
-def heights(place):
+def elevations(place, x, z):
+    """The ground at engine (x, z) by the elevation tiles, metres above the
+    sea, and the runway's."""
     dem, ox, oy = mosaic(place, DEM_ZOOM, DEM_URL, "dem", raw=True)
     metres = (dem[..., 0].astype(np.float32) * 256 + dem[..., 1] + dem[..., 2] / 256.0 - 32768.0)[..., None]
-    n = int(round(2 * place.half / STEP)) + 1
-    axis = np.linspace(-place.half, place.half, n)
-    x, z = np.meshgrid(axis, axis)
     lat, lon = place.lat_lon(x, z)
     px, py = mercator(lat, lon, DEM_ZOOM)
     y = bilinear(metres, px - ox, py - oy)[..., 0]
@@ -174,13 +175,24 @@ def heights(place):
     line = np.linspace(RUNWAY_CENTER_Z - place.length / 2, RUNWAY_CENTER_Z + place.length / 2, 41)
     rlat, rlon = place.lat_lon(np.zeros_like(line), line)
     rpx, rpy = mercator(rlat, rlon, DEM_ZOOM)
-    elevation = float(np.median(bilinear(metres, rpx - ox, rpy - oy)))
-    y -= elevation
-    # Flat at the runway, the relief returning over FLATTEN_BLEND.
+    return y, float(np.median(bilinear(metres, rpx - ox, rpy - oy)))
+
+
+def relief_share(place, x, z):
+    """How much of its relief the ground keeps: none at the runway, all of it
+    FLATTEN_BLEND further out."""
     dx = np.maximum(np.abs(x) - (place.width / 2 + 60), 0)
     dz = np.maximum(np.abs(z - RUNWAY_CENTER_Z) - (place.length / 2 + 150), 0)
     t = np.clip(np.hypot(dx, dz) / FLATTEN_BLEND, 0, 1)
-    y *= t * t * (3 - 2 * t)
+    return t * t * (3 - 2 * t)
+
+
+def heights(place):
+    n = int(round(2 * place.half / STEP)) + 1
+    axis = np.linspace(-place.half, place.half, n)
+    x, z = np.meshgrid(axis, axis)
+    y, elevation = elevations(place, x, z)
+    y = (y - elevation) * relief_share(place, x, z)
     print(f"[dem] runway at {elevation:.0f} m; relief {y.min():.0f} to {y.max():.0f} m", flush=True)
     return y.astype(np.float32), elevation
 
@@ -226,27 +238,93 @@ def building_rings(data):
     return rings
 
 
+def canopy_scan(kind, ti, tj):
+    """One tile of the laser scan's ground (7) or surface (8), top-down."""
+    lat, lon = ti * CANOPY_TILE[0], tj * CANOPY_TILE[1]
+    return als_scan(CACHE / "als" / f"canopy-{kind}-{ti}-{tj}.tif", kind, lat, lon, CANOPY_TILE, CANOPY_PIXELS)
+
+
 def canopy_tile(ti, tj):
     """Where one tile of the laser scan finds crowns, top-down, bool."""
-    lat, lon = ti * CANOPY_TILE[0], tj * CANOPY_TILE[1]
-    ground, surface = (als_scan(CACHE / "als" / f"canopy-{kind}-{ti}-{tj}.tif", kind, lat, lon, CANOPY_TILE, CANOPY_PIXELS)
-                       for kind in (7, 8))
-    above = surface - ground
+    above = canopy_scan(8, ti, tj) - canopy_scan(7, ti, tj)
     return (above > CROWN_HEIGHTS[0]) & (above < CROWN_HEIGHTS[1])
+
+
+def scanned(place, tile):
+    """What `tile` makes of each of the scan's tiles over the square within
+    FOREST_HALF, stitched, and the latitude of its top and longitude of its
+    left edge."""
+    h = FOREST_HALF
+    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
+    rows = range(math.floor(lat.min() / CANOPY_TILE[0]), math.floor(lat.max() / CANOPY_TILE[0]) + 1)
+    cols = range(math.floor(lon.min() / CANOPY_TILE[1]), math.floor(lon.max() / CANOPY_TILE[1]) + 1)
+    print(f"[scan] {len(rows) * len(cols)} tiles", flush=True)
+    with ThreadPoolExecutor(4) as pool:
+        strips = [[pool.submit(tile, ti, tj) for tj in cols] for ti in reversed(rows)]
+        scan = np.block([[part.result() for part in strip] for strip in strips])
+    return scan, (rows[-1] + 1) * CANOPY_TILE[0], cols[0] * CANOPY_TILE[1]
+
+
+# The relief map: how the ground is turned and how much of the sky it sees,
+# far finer than the height grid, for its light. Cells this big, all over it.
+RELIEF_CELL = 10.0
+# The scan gives way to the elevation tiles over this much inside its edge.
+RELIEF_BLEND = 600.0
+# How far off, in cells, what stands above the ground is looked for.
+RELIEF_STEPS = (1, 2, 4, 8, 16, 32, 64)
+# How much of the sky closed crowns hide from the ground under them.
+CANOPY_SHADE = 0.65
+
+
+def relief(place, forest):
+    """(n, n, 3) bytes: the ground's normal along x and z, -1 to 1 as 0 to 254,
+    and the share of the sky that what rises around it and the crowns of
+    `forest`, forest_map's, leave open."""
+    n = int(round(2 * place.half / RELIEF_CELL))
+    axis = -place.half + (np.arange(n) + 0.5) * RELIEF_CELL
+    x, z = np.meshgrid(axis, axis)
+    y, elevation = elevations(place, x, z)
+    scan, top, left = scanned(place, lambda ti, tj: canopy_scan(7, ti, tj))
+    # Within the square the scan covers, the mean of four of its samples a cell.
+    inside = np.abs(axis) < FOREST_HALF
+    square = np.ix_(inside, inside)
+    fine = np.zeros((inside.sum(), inside.sum()), np.float32)
+    for dz in (-0.25, 0.25):
+        for dx in (-0.25, 0.25):
+            lat, lon = place.lat_lon(x[square] + dx * RELIEF_CELL, z[square] + dz * RELIEF_CELL)
+            fine += bilinear(scan[..., None], (lon - left) / CANOPY_TILE[1] * CANOPY_PIXELS[1],
+                             (top - lat) / CANOPY_TILE[0] * CANOPY_PIXELS[0])[..., 0] / 4
+    apart = np.abs(fine - y[square])
+    print(f"[relief] scan and elevation tiles differ by {np.median(apart):.1f} m, at most {apart.max():.0f} m", flush=True)
+    assert np.median(apart) < 10, "the scan is not of the same ground"
+    edge = FOREST_HALF - np.maximum(np.abs(x[square]), np.abs(z[square]))
+    y[square] += (fine - y[square]) * np.clip(edge / RELIEF_BLEND, 0, 1)
+    y = (y - elevation) * relief_share(place, x, z)
+    slope_z, slope_x = np.gradient(y, RELIEF_CELL)
+    sky = np.zeros_like(y)
+    reach = RELIEF_STEPS[-1]
+    wide = np.pad(y, reach, mode="edge")
+    around = [(dx, dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1) if dx or dz]
+    for dx, dz in around:
+        length = math.hypot(dx, dz)
+        # Over the ground's own slope: that already turns it from the sky.
+        own = np.arctan((slope_x * dx + slope_z * dz) / length)
+        rise = np.full_like(y, -np.inf)
+        for step in RELIEF_STEPS:
+            r, c = reach + dz * step, reach + dx * step
+            rise = np.maximum(rise, (wide[r:r + n, c:c + n] - y) / (step * length * RELIEF_CELL))
+        sky += (1 - np.sin(np.clip(np.arctan(rise) - own, 0, math.pi / 2))) / len(around)
+    assert FOREST_CELL == RELIEF_CELL, "the forest's cells are the relief's"
+    sky[square] *= 1 - CANOPY_SHADE * forest.astype(np.float32) / 255
+    upward = 1 / np.sqrt(1 + slope_x ** 2 + slope_z ** 2)
+    print(f"[relief] open sky {np.percentile(sky, 1):.2f} to {sky.max():.2f}, steepest {math.degrees(math.acos(upward.min())):.0f} degrees", flush=True)
+    return np.round(np.stack([127 - 127 * slope_x * upward, 127 - 127 * slope_z * upward, 255 * sky], -1)).astype(np.uint8)
 
 
 def forest_map(place, buildings_data):
     n = int(round(2 * FOREST_HALF / FOREST_CELL))
     fine, step = n * FOREST_SUPERSAMPLE, FOREST_CELL / FOREST_SUPERSAMPLE
-    h = FOREST_HALF
-    lat, lon = place.lat_lon(np.array([-h, h, -h, h]), np.array([-h, -h, h, h]))
-    rows = range(math.floor(lat.min() / CANOPY_TILE[0]), math.floor(lat.max() / CANOPY_TILE[0]) + 1)
-    cols = range(math.floor(lon.min() / CANOPY_TILE[1]), math.floor(lon.max() / CANOPY_TILE[1]) + 1)
-    print(f"[forest] {len(rows) * len(cols)} scan tiles", flush=True)
-    with ThreadPoolExecutor(4) as pool:
-        strips = [[pool.submit(canopy_tile, ti, tj) for tj in cols] for ti in reversed(rows)]
-        scan = np.block([[tile.result() for tile in strip] for strip in strips])
-    top, left = (rows[-1] + 1) * CANOPY_TILE[0], cols[0] * CANOPY_TILE[1]
+    scan, top, left = scanned(place, canopy_tile)
     # Roofs, and the eaves around them.
     roofs = fill_rings(building_rings(buildings_data), fine, FOREST_HALF, step)
     eaves = roofs.copy()
@@ -947,12 +1025,27 @@ def forest_only(key):
     print(f"[done] {out / 'forest.bin'}", flush=True)
 
 
+def relief_only(key):
+    """Remake only relief.bin, around forest.bin."""
+    places = json.loads((ROOT / "tools" / "places.json").read_text(encoding="utf-8-sig"))
+    out = ROOT / "assets" / "terrain" / key
+    n = int(round(2 * FOREST_HALF / FOREST_CELL))
+    forest = np.frombuffer((out / "forest.bin").read_bytes(), np.uint8).reshape(n, n)
+    (out / "relief.bin").write_bytes(relief(Place(key, places[key]), forest).tobytes())
+    info = json.loads((out / "place.json").read_text())
+    info["relief"] = dict(cell=RELIEF_CELL)
+    (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
+    print(f"[done] {out / 'relief.bin'}", flush=True)
+
+
 def main():
     key = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "innsbruck"
     if "--water" in sys.argv:
         return water_only(key)
     if "--forest" in sys.argv:
         return forest_only(key)
+    if "--relief" in sys.argv:
+        return relief_only(key)
     if "--streets" in sys.argv:
         return streets_only(key)
     if "--buildings" in sys.argv:
@@ -981,10 +1074,13 @@ def main():
     info["detail_area"] = [dx0, dz0, dx1, dz1]
     info["forest"] = dict(half_extent=FOREST_HALF, cell=FOREST_CELL)
     info["water"] = dict(half_extent=FOREST_HALF, cell=WATER_CELL)
+    info["relief"] = dict(cell=RELIEF_CELL)
     (out / "place.json").write_text(json.dumps(info, indent=2) + "\n")
     # Late, as the slowest: Overpass takes minutes a query.
     (out / "buildings.bin").write_bytes(buildings(place, imagery, ox, oy))
-    (out / "forest.bin").write_bytes(forest_map(place, (out / "buildings.bin").read_bytes()).tobytes())
+    forest = forest_map(place, (out / "buildings.bin").read_bytes())
+    (out / "forest.bin").write_bytes(forest.tobytes())
+    (out / "relief.bin").write_bytes(relief(place, forest).tobytes())
     print(f"[done] {out}", flush=True)
 
 

@@ -41,8 +41,8 @@ pub enum Action {
 pub struct Menu {
     pub places: Vec<Place>,
     pub flight: Flight,
-    /// A real place is the ground already, and only one fits in a run.
-    pub settled: bool,
+    /// The place that is the ground already: only one fits in a run.
+    pub open: String,
     /// Why there is no flight.
     pub error: Option<String>,
     pub focus: Option<Action>,
@@ -133,11 +133,10 @@ impl Menu {
         let card = page.card(size);
         page.heading(card, "Cessna 172", TITLE);
 
-        let places = self.places.iter().enumerate().filter(|(_, place)| !self.settled || place.folder == flight.place);
-        let places: Vec<_> = places.map(|(i, place)| (place.name.as_str(), Action::Place(i), place.folder == flight.place)).collect();
+        let places: Vec<_> = self.places.iter().enumerate().map(|(i, place)| (place.name.as_str(), Action::Place(i), place.folder == flight.place)).collect();
         page.choice(self, card, "Place", &places);
-        if self.settled {
-            page.note(card, "settled", "Restart the game to fly somewhere else.", HAZE);
+        if flight.place != self.open {
+            page.note(card, "elsewhere", "Fly keeps this for the next start of the game.", HAZE);
         }
         page.choice(self, card, "Pilots", &[("Alone", Action::Together(false), !flight.together), ("Together", Action::Together(true), flight.together)]);
         if flight.together {

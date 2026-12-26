@@ -559,7 +559,7 @@ mod tests {
     /// between the ground's cells, and on a hillside a tenth steep.
     #[test]
     fn a_parked_aircraft_stands_still() {
-        for (x, z) in [(0.0, 0.0), (-1019.0, -671.0)] {
+        for (x, z) in [(0.0, 0.0), (-575.0, 75.0)] {
             for mut sim in [FlightSim::new_cold_and_dark(), FlightSim::new_on_runway()] {
                 sim.controls.brakes = 1.0;
                 sim.state.position = Vec3::new(x, terrain::ground_height(x, z) + 1.5, z);

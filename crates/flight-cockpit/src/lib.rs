@@ -9,8 +9,8 @@
 //!   (yoke, throttle/mixture slides, trim wheel, flap detents, toggle switches).
 //! - [`instruments`]: pure mappings from [`flight_core::Instruments`] to gauge
 //!   needle angles, horizon motion, and slip-ball position.
-//! - [`geometry`]: 1:1 greybox Cessna 172 cockpit mesh and floating-origin
-//!   world mesh built from [`cheet_renderer::Vertex`] with `material: 0.0`.
+//! - [`geometry`]: 1:1 greybox Cessna 172 cockpit mesh and the runway's
+//!   paint, built from [`cheet_renderer::Vertex`] with `material: 0.0`.
 
 pub mod assets;
 pub mod geometry;
@@ -22,6 +22,7 @@ pub mod interactions;
 mod junctions;
 mod land;
 pub mod people;
+mod relief;
 mod streets;
 mod surfaces;
 mod tiles;
@@ -30,7 +31,7 @@ pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};
 pub use geometry::{
-    build_cockpit_mesh, build_model_cockpit_overlay, build_world_mesh, Pose, GAUGE_RADIUS, MATERIAL_MATTE, PANEL_FRONT_Z,
+    build_cockpit_mesh, build_model_cockpit_overlay, Pose, GAUGE_RADIUS, MATERIAL_MATTE, PANEL_FRONT_Z,
     PILOT_EYE, RUNWAY_FAR_Z, RUNWAY_HALF_WIDTH, RUNWAY_LENGTH, RUNWAY_NEAR_Z, RUNWAY_TOP_Y,
 };
 pub use instruments::{

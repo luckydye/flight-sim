@@ -29,8 +29,8 @@ impl Patch {
 
 /// What colours a patch.
 pub enum Cover {
-    /// Its picture, as a texture.
-    Texture(Picture),
+    /// Its picture, and its `Relief::picture`, as textures.
+    Textures(Picture, ([usize; 2], Vec<u8>)),
     /// The picture's colour at each vertex.
     Vertices(Picture),
 }
@@ -139,7 +139,7 @@ pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option
             let (u, v) = (c as f32 / columns as f32, r as f32 / rows as f32);
             let (grid_row, grid_column) = (row + r * stride, column + c * stride);
             let color = match cover {
-                Cover::Texture(_) => [1.0; 3],
+                Cover::Textures(..) => [1.0; 3],
                 Cover::Vertices(picture) => picture
                     .sample(f64::from(u) * picture.width as f64, f64::from(v) * picture.height as f64)
                     .map(|c| c / 255.0),
@@ -159,13 +159,15 @@ pub fn build(uploads: &Uploads, ground: &Terrain, water: &Water, grading: Option
     assert_eq!(fine as f32 * water.cell, width, "the water's cells divide the ground's");
     assert_eq!(water.cell, Grading::CELL, "streets shape the ground by the water's cells");
     let texture = match cover {
-        Cover::Texture(picture) => Some((picture, picture.rgba())),
+        Cover::Textures(picture, relief) => Some((picture, picture.rgba(), relief)),
         Cover::Vertices(_) => None,
     };
-    let mut material = Material { roughness: 0.95, alpha_cutoff: 0.0, double_sided: false, ..Default::default() };
+    let mut material = Material { roughness: 0.95, alpha_cutoff: 0.0, double_sided: false, ground: if texture.is_some() { [x1 - x0, z1 - z0] } else { [0.0; 2] }, ..Default::default() };
     material.detail = detail.map(|map| Detail { map: map.clone(), repeats: ((x1 - x0) / crate::detail::TILE).round() as u32, width: crate::detail::TILE });
-    material.textures[0] =
-        texture.as_ref().map(|(picture, pixels)| TextureData { width: picture.width as u32, height: picture.height as u32, pixels });
+    if let Some((picture, pixels, ([width, height], relief))) = &texture {
+        material.textures[0] = Some(TextureData { width: picture.width as u32, height: picture.height as u32, pixels });
+        material.textures[1] = Some(TextureData { width: *width as u32, height: *height as u32, pixels: relief });
+    }
     let mut vertices = corners.clone();
     let mut indices = Vec::with_capacity(6 * columns * rows + 24 * (columns + rows));
     // The cell at (`c`, `r`), if it meets water or is graded.

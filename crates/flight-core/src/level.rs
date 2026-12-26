@@ -1,7 +1,7 @@
 //! The levels aircraft fly in: the ground, what stands on it, and Cessnas
 //! parked on it. Built the
 //! same by the server and every client, which compare them by their hash.
-use crate::{scenery, terrain, IDLE_RPM, INITIAL_FUEL_KG};
+use crate::{terrain, IDLE_RPM, INITIAL_FUEL_KG};
 use cheet_core::level::Level;
 use cheet_core::vehicle::VehicleSpec;
 use serde_json::{json, Value};
@@ -11,8 +11,6 @@ use std::sync::OnceLock;
 pub const MASS: f32 = 1050.0;
 /// How high the centre of gravity stands above the ground on the wheels.
 pub const STANDS: f32 = 1.35;
-/// The generated world's level; a real place's goes by its folder's name.
-pub const GENERATED: &str = "valley";
 
 /// Online, the stands along the runway's east side: clear of its edge by more
 /// than a wing, and of each other.
@@ -158,7 +156,7 @@ pub fn solo() -> Level {
 /// as many aircraft as a room holds players.
 pub fn online() -> Level {
     let stands: Vec<[f32; 2]> = (0..cheet_core::room::MAX_PLAYERS).map(|i| [STAND_X, 0.0 - i as f32 * STAND_SPACING]).collect();
-    build(terrain::place(), &stands)
+    build(&terrain::place().name, &stands)
 }
 
 /// The level's document, as the Cloudflare worker serves it to its rooms. The
@@ -192,10 +190,7 @@ fn build(id: &str, stands: &[[f32; 2]]) -> Level {
         "entities": aircraft.chain(spawns).collect::<Vec<_>>(),
     }))
     .expect("the level document is one");
-    level.terrain = Some(terrain::ground());
-    level.scenery = Some(scenery::scene().scenery.clone());
-    if terrain::place() == GENERATED {
-        level.brushes = scenery::tower();
-    }
+    level.terrain = Some(terrain::place().ground.clone());
+    level.scenery = Some(terrain::place().scene.scenery.clone());
     level
 }

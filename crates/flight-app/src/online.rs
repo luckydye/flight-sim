@@ -113,8 +113,9 @@ fn waited<T>(result: Result<T, Error>) -> Result<Option<T>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flight_core::{MagnetoSwitch, Stride, FIXED_DT};
+    use flight_core::{terrain, MagnetoSwitch, Stride, FIXED_DT};
     use glam::Vec3;
+    use std::path::Path;
 
     const ADDRESS: &str = "127.0.0.1:39172";
 
@@ -154,6 +155,7 @@ mod tests {
 
     #[test]
     fn a_full_room_flies_together() {
+        terrain::open_place(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/terrain/innsbruck"))).unwrap();
         std::env::set_var("CHEET_ADDR", ADDRESS);
         let recordings = std::env::temp_dir().join(format!("flight-online-{}", std::process::id()));
         std::env::set_var("CHEET_RECORDINGS_DIR", &recordings);

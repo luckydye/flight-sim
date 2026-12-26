@@ -8,7 +8,7 @@
 //! stands until all its quarters are there, so nothing is ever missing, only
 //! coarser. Then the quarters take over its pixels, a few more each frame; what
 //! they draw alike just changes hands.
-use crate::land::{Land, Source};
+use crate::land::Source;
 use cheet_core::terrain::Terrain;
 use cheet_renderer::{AssetInstance, AssetMesh, Light, Renderer};
 use glam::Vec3;
@@ -165,8 +165,8 @@ pub(crate) struct Tiles {
 impl Tiles {
     pub fn new(source: Source) -> Self {
         let source = Arc::new(source);
-        let root = Tile::root(&source.ground);
-        let bounds = root.bounds(&source.ground).expect("the root holds the ground");
+        let root = Tile::root(source.ground);
+        let bounds = root.bounds(source.ground).expect("the root holds the ground");
         let (orders, ordered) = mpsc::channel::<Tile>();
         let (deliver, deliveries) = mpsc::channel();
         let ordered = Arc::new(Mutex::new(ordered));
@@ -313,10 +313,6 @@ impl Tiles {
         self.nodes.len()
     }
 
-    pub fn meshes(&self) -> impl Iterator<Item = u32> + '_ {
-        self.nodes.values().flat_map(|node| node.meshes).flatten()
-    }
-
     /// The tiles as they stand, the lamps glowing if `lit`.
     pub fn instances(&self, lit: bool, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
         if self.nodes.contains_key(&self.root) {
@@ -347,7 +343,7 @@ impl Tiles {
     /// The street lamps of the tiles nearest `eye`, `reach` metres around, in an
     /// order that stays as the eye moves.
     pub fn lights(&self, eye: Vec3, reach: f32) -> Vec<&Light> {
-        let ground = &self.source.ground;
+        let ground = self.source.ground;
         let near = |tile: Tile| {
             let [x0, z0, x1, z1] = tile.area(ground);
             Vec3::new(eye.x.clamp(x0, x1) - eye.x, 0.0, eye.z.clamp(z0, z1) - eye.z).length() < reach
@@ -370,14 +366,13 @@ impl Source {
 
     /// Which of its looks `kind` has on tiles of `size`.
     pub fn look(&self, kind: Kind, size: usize) -> usize {
-        match (kind, &self.land) {
-            // The generated ground is the same from everywhere.
-            (Kind::Ground, Land::Valley) | (Kind::Water, _) => 0,
-            (Kind::Ground, Land::Place { .. }) => size,
-            (Kind::Buildings, _) => size.max(1),
-            (Kind::Trees, _) => size.max(crate::land::COMMON),
-            (Kind::Streets, _) => crate::streets::level(size).unwrap_or(usize::MAX),
-            (Kind::Glow, _) => size.min(crate::streets::GLOWS.len()),
+        match kind {
+            Kind::Water => 0,
+            Kind::Ground => size,
+            Kind::Buildings => size.max(1),
+            Kind::Trees => size.max(crate::land::COMMON),
+            Kind::Streets => crate::streets::level(size).unwrap_or(usize::MAX),
+            Kind::Glow => size.min(crate::streets::GLOWS.len()),
         }
     }
 }

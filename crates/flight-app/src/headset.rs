@@ -21,7 +21,7 @@ pub struct Headset {
 impl App {
     /// The headset session, and a renderer on the GPU OpenXR chose. The
     /// window is kept for keyboard input only.
-    pub(super) fn open_headset(window: Arc<Window>, place: Option<&str>, eye: Vec3) -> Result<Opened, String> {
+    pub(super) fn open_headset(window: Arc<Window>, eye: Vec3) -> Result<Opened, String> {
         let xr = cheet_xr::Session::new(cheet_xr::Gpu::new("flight-sim")?)?;
         let controllers = cheet_xr::Controllers::new(xr.instance(), &xr.session)?;
         let [width, height] = xr.size();
@@ -39,7 +39,7 @@ impl App {
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer, place, eye)?;
+        let world = flight_cockpit::world::World::build(&mut renderer, eye)?;
         Ok(Opened {
             window,
             renderer,
@@ -53,7 +53,7 @@ impl App {
     }
 
     /// `--bench-xr`'s renderer, on two offscreen eye layers.
-    pub(super) fn open_bench(window: Arc<Window>, place: Option<&str>, eye: Vec3) -> Result<Opened, String> {
+    pub(super) fn open_bench(window: Arc<Window>, eye: Vec3) -> Result<Opened, String> {
         let (device, queue) = bench::device()?;
         let (eyes, format) = bench::targets(&device);
         let [width, height] = bench::SIZE;
@@ -61,7 +61,7 @@ impl App {
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
         let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
-        let world = flight_cockpit::world::World::build(&mut renderer, place, eye)?;
+        let world = flight_cockpit::world::World::build(&mut renderer, eye)?;
         Ok(Opened {
             window,
             renderer,
