@@ -80,6 +80,11 @@ const FOV_X: f32 = 100.0 * std::f32::consts::PI / 180.0;
 const MENU_FOV_X: f32 = 55.0 * std::f32::consts::PI / 180.0;
 /// The smallest window, which the menu still fits in.
 const MIN_SIZE: LogicalSize<u32> = LogicalSize::new(900, 700);
+/// The window as it opens, smaller in the same shape on a screen of which it
+/// would take more than `ROOM` either way: its title and the system's bars
+/// need some too.
+const SIZE: LogicalSize<f64> = LogicalSize::new(1920.0, 1080.0);
+const ROOM: f64 = 0.9;
 /// The longest frame the simulation catches up on at once.
 const MAX_FRAME_DT: f32 = 0.05;
 /// Radians the head turns per mouse count.
@@ -448,9 +453,12 @@ impl App {
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
         let size = if self.xr {
-            LogicalSize::new(960, 120)
+            LogicalSize::new(960.0, 120.0)
         } else {
-            LogicalSize::new(1440, 810)
+            let monitor = event_loop.primary_monitor().ok_or("There is no screen to open a window on")?;
+            let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
+            let share = (ROOM * screen.width / SIZE.width).min(ROOM * screen.height / SIZE.height).min(1.0);
+            LogicalSize::new(SIZE.width * share, SIZE.height * share)
         };
         let attributes = Window::default_attributes()
             .with_title(TITLE)
@@ -508,7 +516,7 @@ impl App {
                 )
             })
             .ok_or("The window's surface has no non-sRGB 8-bit format")?;
-        let size = window.inner_size().to_logical::<u32>(window.scale_factor());
+        let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -524,15 +532,12 @@ impl App {
         };
         // Supersampled, the downsample smooths edges as well as the extra
         // MSAA samples did, for much less of the world pass: two will do.
-        let scale = render_scale(window.scale_factor(), config.width, config.height);
+        let scale = render_scale(window.scale_factor());
         let two = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
         let samples = if scale > 1.0 && two { 2 } else { 4 };
         let mut renderer = Renderer::with_samples(device, queue, format, config.width, config.height, samples)?;
         surface.configure(renderer.device(), &config);
-        // A low-DPI screen's pixels are large enough to see each step of an
-        // edge, which four samples a pixel only soften: the scene is drawn at
-        // twice the size and each pixel averages four. A high-DPI screen's
-        // pixels are small enough already. The headset sets its own size.
+        // The headset sets its own size.
         renderer.set_render_scale(scale)?;
         let models =
             AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
@@ -801,7 +806,7 @@ impl App {
         self.capture(false)?;
         self.park();
         self.stage = Stage::Menu(menu::Menu { places: launch::places()?, flight: self.flight.clone(), open: terrain::place().name.clone(), error, focus: None, hovered: None });
-        self.fit()
+        Ok(())
     }
 
     /// Makes `flight` ready.
@@ -818,7 +823,7 @@ impl App {
             let worker = std::thread::spawn(move || flight_cockpit::imagery::download(&dir, |done, all| drop(send.send([done, all]))));
             Stage::Download { worker, progress, seen: [0; 2] }
         };
-        self.fit()
+        Ok(())
     }
 
     /// What follows once the world is there.
@@ -837,7 +842,6 @@ impl App {
         self.stage = Stage::Fly;
         self.last = Instant::now();
         self.window.as_ref().ok_or("No window to fly in")?.window.set_cursor(CursorIcon::Default);
-        self.fit()?;
         self.refresh_hud();
         // --photo <metres>: photo mode from the start, that high over the
         // aircraft, looking as --look turns it.
@@ -917,21 +921,16 @@ impl App {
         Err("This build has no OpenXR (not on Apple platforms or the web)".into())
     }
 
-    /// Sizes the surface to the window. The menu's type is drawn at a high-DPI
-    /// screen's own pixels, and the scene behind it as large as in flight.
+    /// Sizes the surface to the window, in the screen's own pixels.
     fn fit(&mut self) -> Result<(), String> {
-        let sharp = !matches!(self.stage, Stage::Fly);
         let opened = self.window.as_mut().ok_or("No window to fit")?;
         let Display::Desktop { surface, config } = &mut opened.display else {
             return Ok(());
         };
-        let (physical, factor) = (opened.window.inner_size(), opened.window.scale_factor());
-        let logical = physical.to_logical::<u32>(factor);
-        let [width, height] = if sharp { [physical.width, physical.height] } else { [logical.width, logical.height] };
-        (config.width, config.height) = (width.max(1), height.max(1));
+        let size = opened.window.inner_size();
+        (config.width, config.height) = (size.width.max(1), size.height.max(1));
         surface.configure(opened.renderer.device(), config);
-        let scale = render_scale(factor, logical.width, logical.height);
-        opened.renderer.set_render_scale(if sharp { (scale / factor as f32).max(0.25) } else { scale })?;
+        opened.renderer.set_render_scale(render_scale(opened.window.scale_factor()))?;
         opened.renderer.resize(config.width, config.height)
     }
 
@@ -1089,8 +1088,9 @@ impl App {
             let names: Vec<&str> = self.sim.game.state.players.values().map(|p| p.name.as_str()).collect();
             format!("ONLINE {} · {}", names.len(), names.join(", "))
         });
+        let [width, height] = opened.renderer.scene_size();
         let model = cheet_hud::Model {
-            metrics: Some(format!("{:.0} fps · {:.1} ms", self.fps, 1000.0 / self.fps.max(0.001))),
+            metrics: Some(format!("{width}×{height} · {:.0} fps · {:.1} ms", self.fps, 1000.0 / self.fps.max(0.001))),
             mode: String::new(),
             timer: String::new(),
             feed: Vec::new(),
@@ -1124,8 +1124,7 @@ impl App {
             meter: None,
             dot,
         };
-        // The surface is sized in logical pixels: the HUD's are the same.
-        hud.update(&model, config.width, config.height, 1.0);
+        hud.update(&model, config.width, config.height, opened.window.scale_factor() as f32);
         if let Err(error) = opened.renderer.upload_hud(&hud.drawing()) {
             eprintln!("HUD: {error}");
         }
@@ -1755,22 +1754,15 @@ fn parked(running: bool) -> FlightSim {
     if running { FlightSim::new_on_runway() } else { FlightSim::new_cold_and_dark() }
 }
 
-/// How much larger than the window the scene is drawn. On a low-DPI screen
-/// each step of an edge is large enough to see, so the scene is supersampled,
-/// up to one and a half times the window's size but no more
-/// than SUPERSAMPLE_PIXELS in all: a large or maximised window gets less,
-/// as its pixels are drawn at a lower frame rate already. A high-DPI screen's
-/// pixels are small enough as they are. --render-scale picks one (0.25 to 2).
-fn render_scale(scale_factor: f64, width: u32, height: u32) -> f32 {
-    const SUPERSAMPLE_PIXELS: f32 = 6.0e6;
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(chosen) = args.iter().position(|a| a == "--render-scale").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok()) {
-        return chosen.clamp(0.25, 2.0);
+/// The scene's size as a share of the window's: a pixel for each logical one,
+/// whatever the screen's density, stretched over the window. The menu and the
+/// HUD are drawn at the screen's own pixels. --render-scale picks another
+/// (0.25 to 2).
+fn render_scale(scale_factor: f64) -> f32 {
+    match argument("--render-scale") {
+        Some(chosen) => chosen.parse().expect("--render-scale takes a number"),
+        None => (1.0 / scale_factor) as f32,
     }
-    if scale_factor >= 1.5 {
-        return 1.0;
-    }
-    (SUPERSAMPLE_PIXELS / (width.max(1) * height.max(1)) as f32).sqrt().clamp(1.0, 1.5)
 }
 
 /// The HUD's typefaces: Barlow (SIL Open Font License, assets/fonts/OFL.txt).
