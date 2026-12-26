@@ -10,7 +10,8 @@ use crate::geometry::{
 use crate::ground::{Cover, Patch};
 use crate::streets::Streets;
 use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
-use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Light, Material, Renderer, SkinVertex, Vertex};
+use cheet_renderer::wgpu::TextureView;
+use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Light, Material, Renderer, SkinVertex, TextureData, TextureKind, Vertex};
 use cheet_core::scenery::normal_of;
 use cheet_core::sway::{Sway, STIFFNESS};
 use flight_core::scenery::{is_forest, scene, Scene, SPECIES};
@@ -190,6 +191,8 @@ pub struct WorldLoader {
     info: serde_json::Value,
     /// What the ground is being covered with.
     imagery: Option<Imagery>,
+    /// And what it looks like close by, shared by all of it.
+    detail: Option<TextureView>,
     stage: Stage,
     levels: Vec<Vec<u32>>,
     meshes: Vec<u32>,
@@ -223,6 +226,7 @@ impl WorldLoader {
             dir: std::path::Path::new("assets/terrain").join(place.unwrap_or("")),
             info: serde_json::Value::Null,
             imagery: None,
+            detail: None,
             stage: Stage::Start,
             levels: Vec::new(),
             meshes: Vec::new(),
@@ -258,6 +262,8 @@ impl WorldLoader {
                 let levels = info["tiles"]["levels"].as_u64().ok_or("place.json: no tiles (run tools/fetch_terrain.py again)")? as usize;
                 self.levels = vec![Vec::new(); levels];
                 self.imagery = Some(Imagery::new(Site::new(&info)?, areas(&info)?.0, PLACE_ZOOM));
+                let side = crate::detail::SIZE as u32;
+                self.detail = Some(renderer.create_texture(&TextureData { width: side, height: side, pixels: &crate::detail::map() }, TextureKind::Color));
                 self.info = info;
                 self.stage = Stage::Tiles(0, 0);
             }
@@ -274,7 +280,9 @@ impl WorldLoader {
                 // Cells under the sharp patches are theirs: they always draw
                 // with the leaves around them.
                 let cut = leaf.then_some(areas(&self.info)?.1);
-                let id = crate::ground::upload(renderer, &ground, water(), leaf.then(grading), patch, &cover, skirt, cut, false)?;
+                // Only the leaves are ever close enough to show any.
+                let detail = leaf.then(|| self.detail.as_ref().expect("the first stage paints the detail"));
+                let id = crate::ground::upload(renderer, &ground, water(), leaf.then(grading), patch, &cover, detail, skirt, cut, false)?;
                 self.levels[level].push(id);
                 self.stage = if i + 1 < across * across {
                     Stage::Tiles(level, i + 1)
@@ -292,7 +300,7 @@ impl WorldLoader {
                 let patch = Patch { row: 0, column: 0, cells: ground.size - 1, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
                 let cover = Cover::Vertices(imagery.picture(patch.area(&ground), 2048)?.shrunk(8));
-                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), None, patch, &cover, 0.0, None, true)?);
+                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), None, patch, &cover, None, 0.0, None, true)?);
                 self.imagery = Some(Imagery::new(Site::new(&self.info)?, areas(&self.info)?.1, DETAIL_ZOOM));
                 self.stage = Stage::Detail(0);
             }
@@ -306,11 +314,12 @@ impl WorldLoader {
                 let patch = Patch { row: cell(z0) + i / columns * cells, column: cell(x0) + i % columns * cells, cells, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the last stage opened the imagery");
                 let cover = Cover::Texture(imagery.picture(patch.area(&ground), DETAIL_TEXTURE)?);
-                self.meshes.push(crate::ground::upload(renderer, &ground, water(), Some(grading()), patch, &cover, 0.0, None, false)?);
+                self.meshes.push(crate::ground::upload(renderer, &ground, water(), Some(grading()), patch, &cover, self.detail.as_ref(), 0.0, None, false)?);
                 self.stage = if i + 1 < columns * rows { Stage::Detail(i + 1) } else { Stage::Airfield };
             }
             Stage::Airfield => {
                 self.imagery = None;
+                self.detail = None;
                 // Only the runway's paint: the imagery has the paving, taxiways,
                 // aprons and buildings.
                 let mut out = Vec::new();

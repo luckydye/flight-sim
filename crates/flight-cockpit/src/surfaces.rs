@@ -2,12 +2,10 @@
 //! `VARIANTS` pictures, each as wide as the street and `period` metres long,
 //! over and over along it. Markings, wheel tracks, cracks and paving are all in
 //! them, so further off they blur as the renderer's mip levels do.
-use flight_core::streets::Kind;
+use flight_core::streets::{Kind, VARIANTS};
 use flight_core::terrain::hash;
 use glam::Vec3;
 
-/// How many ways each type of street looks.
-pub const VARIANTS: usize = 3;
 /// A picture's size, texels: across the street and along it.
 pub const SIZE: [usize; 2] = [512, 1024];
 

@@ -54,11 +54,18 @@ impl Kind {
     }
 }
 
+/// How many ways each type of street looks. Those of all types that share a
+/// number go together.
+pub const VARIANTS: usize = 3;
+
 /// A street along `points`, x and z.
 pub struct Street {
     pub kind: Kind,
-    /// What its looks are drawn by lot from: a village's streets share one.
+    /// What its lamps are drawn by lot from: a village's or a district's
+    /// streets share one.
     pub look: i32,
+    /// Which of its type's looks it has.
+    pub variant: usize,
     /// Whether lamps stand along it.
     pub lit: bool,
     pub bridge: bool,
@@ -118,7 +125,8 @@ impl Street {
             .collect();
         let lit = matches!(kind, Kind::Lane | Kind::Village);
         let heights = vec![0.0; points.len()];
-        Self { kind, look, lit, bridge: false, lands: [false; 2], graded: false, carriage: kind.carriage(), points, along, ways, heights, gaps: Vec::new(), goes_on: Vec::new() }
+        let variant = (hash(look, 0, 89) * VARIANTS as f32) as usize;
+        Self { kind, look, variant, lit, bridge: false, lands: [false; 2], graded: false, carriage: kind.carriage(), points, along, ways, heights, gaps: Vec::new(), goes_on: Vec::new() }
     }
 
     /// What of it between `from` and `to` no junction takes the place of.
@@ -681,6 +689,9 @@ impl Network {
 
 /// The streets of a streets.bin (tools/fetch_terrain.py).
 fn read(bytes: &[u8]) -> Result<Vec<Street>, String> {
+    // A district's side, metres: its streets have lamps alike. All of a place's
+    // are paved alike, as they run on into each other.
+    const DISTRICT: f32 = 4_000.0;
     const LIT: u8 = 1;
     const BRIDGE: u8 = 2;
     let field = |at: usize| bytes.get(at..at + 4).map(|b| [b[0], b[1], b[2], b[3]]).ok_or_else(|| "streets.bin: truncated".to_string());
@@ -688,7 +699,7 @@ fn read(bytes: &[u8]) -> Result<Vec<Street>, String> {
     if bytes.get(..4) != Some(b"STRT".as_slice()) {
         return Err("streets.bin: not a streets file".into());
     }
-    if field(4)? != 2_u32.to_le_bytes() {
+    if field(4)? != 3_u32.to_le_bytes() {
         return Err("streets.bin: of another version (run tools/fetch_terrain.py again)".into());
     }
     let mut streets = Vec::new();
@@ -696,13 +707,15 @@ fn read(bytes: &[u8]) -> Result<Vec<Street>, String> {
     for _ in 0..u32::from_le_bytes(field(8)?) {
         let [low, high, kind, flags] = field(at)?;
         let kind = *Kind::ALL.get(kind as usize).ok_or(format!("streets.bin: no type {kind}"))?;
-        let (carriage, look) = (number(at + 4)?, i32::from_le_bytes(field(at + 8)?));
-        at += 12;
+        let carriage = number(at + 4)?;
+        at += 8;
         let count = u16::from_le_bytes([low, high]) as usize;
         let points = (0..count).map(|i| Ok([number(at + 12 * i)?, number(at + 12 * i + 4)?])).collect::<Result<Vec<[f32; 2]>, String>>()?;
         let heights = (0..count).map(|i| number(at + 12 * i + 8)).collect::<Result<Vec<f32>, String>>()?;
         at += 12 * count;
-        let street = Street { carriage, lit: flags & LIT != 0, bridge: flags & BRIDGE != 0, graded: true, heights, ..Street::new(kind, look, points) };
+        let [x, z] = points.first().ok_or("streets.bin: a street without points")?.map(|v| (v / DISTRICT).round() as i32);
+        let look = x * 1_000 + z;
+        let street = Street { variant: 0, carriage, lit: flags & LIT != 0, bridge: flags & BRIDGE != 0, graded: true, heights, ..Street::new(kind, look, points) };
         assert_eq!(street.points.len(), count, "a street's points lie apart");
         streets.push(street);
     }

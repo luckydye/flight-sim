@@ -10,12 +10,12 @@
 use crate::geometry::{push_box, push_cylinder, push_vertex, Pose};
 use crate::junctions;
 use crate::surfaces;
-use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE, VARIANTS};
+use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE};
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
 use cheet_renderer::{impostor_model_fade, AssetInstance, AssetMesh, AssetVertex, DrawRange, Light, Material, Renderer, TextureData, Vertex, IMPOSTOR_FADE};
-use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED};
-use flight_core::terrain::{ground, hash};
+use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED, VARIANTS};
+use flight_core::terrain::ground;
 use glam::{Mat3, Quat, Vec2, Vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
@@ -26,8 +26,6 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 const TILE: f32 = 500.0;
 const FAR_TILE: f32 = 2_000.0;
 const PIECE: f32 = 96.0;
-/// A street is resurfaced every so many metres, in another of its looks.
-const RESURFACED: f32 = 576.0;
 /// How far over the ground they lie, and how much further each type does than
 /// the one before, which where they cross stays under it.
 const LIFT: f32 = 0.08;
@@ -415,13 +413,14 @@ fn paved(picture: Option<&Vec<u8>>) -> Material<'_> {
 /// Every type of street in each of its looks, then what stands beside them, and
 /// junctions and banks.
 fn materials(pictures: Option<&[Vec<u8>]>) -> Vec<Material<'_>> {
-    // Fresh asphalt shines a little; gravel does not.
-    let roughness = |i: usize| if i / VARIANTS == Kind::Track as usize { 0.97 } else { [0.78, 0.9, 0.86][i % VARIANTS] };
+    // Fresh asphalt shines a little; gravel and grass do not.
+    const ASPHALT: [f32; VARIANTS] = [0.78, 0.9, 0.86];
+    let roughness = |i: usize| if i / VARIANTS == Kind::Track as usize { 0.97 } else { ASPHALT[i % VARIANTS] };
     let mut materials: Vec<Material> = (0..PLAIN).map(|i| Material { roughness: roughness(i), ..paved(pictures.map(|p| &p[i])) }).collect();
     // The greybox builders' winding is not to be trusted: both sides draw.
     materials.push(Material { roughness: 0.8, ..Default::default() });
     materials.push(Material { roughness: 0.45, metallic: 0.6, ..Default::default() });
-    materials.extend((0..surfaces::SQUARES).map(|look| Material { roughness: 0.88, ..paved(pictures.map(|p| &p[PLAIN + look])) }));
+    materials.extend((0..surfaces::SQUARES).map(|look| Material { roughness: ASPHALT.get(look).copied().unwrap_or(0.97), ..paved(pictures.map(|p| &p[PLAIN + look])) }));
     materials
 }
 
@@ -559,16 +558,11 @@ impl<'a> Stretch<'a> {
         self.network.clearance(self.street.beside(s, x), |other| other != self.index && !self.street.goes_on.contains(&other) && streets[other].bridge == self.street.bridge && of(&streets[other]))
     }
 
-    /// Whether the edge on that side (-1 left, 1 right) lies in the mouth of
-    /// another street, where nothing may stand in the way.
+    /// Whether its pavement or verge on that side (-1 left, 1 right) reaches
+    /// onto what is driven on of another street, where nothing may stand in the
+    /// way.
     fn open(&self, s: f32, side: f32) -> bool {
-        self.clearance(s, side * (self.street.carriage + 0.1)) < 0.0
-    }
-
-    /// Which of its looks this piece of it has.
-    pub(crate) fn variant(&self) -> usize {
-        let laid = (self.from / RESURFACED).floor() as i32;
-        (hash(self.street.look, laid, 89 + self.street.kind as u32) * VARIANTS as f32) as usize
+        self.clearance(s, side * (self.street.half() - 0.2)) < 0.0
     }
 
     /// Where along it the ribbon needs a rib, so it keeps to the ground and
@@ -601,7 +595,7 @@ impl<'a> Stretch<'a> {
         let ribs = ribs(self.street, level);
         let detail = &LEVELS[level];
         let rank = 1.0 + detail.rank + detail.stacked * kind as usize as f32;
-        let material = kind as usize * VARIANTS + self.variant();
+        let material = kind as usize * VARIANTS + self.street.variant;
         let (mut paving, mut banks, mut walls) = (Vec::new(), Vec::new(), Vec::new());
         let length = period(kind);
         // From the start of a picture, so the numbers stay small.
@@ -706,7 +700,7 @@ impl<'a> Stretch<'a> {
         const SPAN: f32 = 8.0;
         let (mut plain, mut steel) = (Vec::new(), Vec::new());
         // Along the highways, now and then of concrete instead.
-        let solid = fast && self.variant() == 2;
+        let solid = fast && self.street.variant == 2;
         // On a bridge at its edge, else just off what is driven on.
         let out = if street.bridge { street.half() - 0.15 } else { street.carriage + 0.45 };
         let kerb = if kind == Kind::Village && (street.bridge || raised) { KERB } else { 0.0 };

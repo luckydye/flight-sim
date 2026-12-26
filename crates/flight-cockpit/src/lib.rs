@@ -13,6 +13,7 @@
 
 pub mod assets;
 pub mod geometry;
+mod detail;
 mod ground;
 pub mod imagery;
 pub mod instruments;

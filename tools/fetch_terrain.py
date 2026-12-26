@@ -31,7 +31,6 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -679,11 +678,10 @@ def buildings(place, imagery, ox, oy):
 
 # Streets: OpenStreetMap's ways (ODbL) as centre lines, which the game paves
 # (flight_core::streets). Written as streets.bin: per street its points, type,
-# flags, half the width of what is driven on, and a number its looks are drawn
-# by, the same for all of a street's ways; the points follow, in engine (x, z)
-# and how high the street lies there, which on bridges is the game's to say.
+# flags and half the width of what is driven on; the points follow, in engine
+# (x, z) and how high the street lies there, which on bridges is the game's to say.
 STREET_HALF = FOREST_HALF
-STREET_RECORD = "<HBBfi"
+STREET_RECORD = "<HBBf"
 TRACK, LANE, COUNTRY, VILLAGE, _, MOTORWAY = range(6)  # flight_core::streets::Kind
 LIT, BRIDGE = 1, 2
 # Per class, how wide one without a width or lanes is, metres.
@@ -892,7 +890,6 @@ def streets(place, grid):
         kind, flags, half, one_way = paved
         x, z = engine_xz(place, np.array([p["lat"] for p in way["geometry"]]), np.array([p["lon"] for p in way["geometry"]]))
         at.update(zip(way["nodes"], zip(x, z)))
-        look = zlib.crc32(way["tags"].get("name", way["tags"].get("ref", str(way["id"]))).encode()) & 0xffff
         # Only its runs inside the square.
         run = []
         for node, inside in zip(way["nodes"] + [None], [*((np.abs(x) < h) & (np.abs(z) < h)), False]):
@@ -901,23 +898,23 @@ def streets(place, grid):
                 run.append(node)
                 continue
             if len(run) > 1:
-                ways.append(((kind, flags, half, look), one_way, run))
+                ways.append(((kind, flags, half), one_way, run))
             run = [run[-1], node] if inside and run[-1] != node else []
     ways = chained(ways)
     met = {}
     for node in (node for _, _, nodes in ways for node in nodes):
         met[node] = met.get(node, 0) + 1
     lines = []
-    for (kind, flags, half, look), _, nodes in ways:
+    for (kind, flags, half), _, nodes in ways:
         points = np.array([at[node] for node in nodes])
         # One this short is lost in what it joins.
         if np.hypot(*np.diff(points, axis=0).T).sum() >= 1.0:
-            lines.append((kind, flags, half, look, rounded(points, [met[node] > 1 for node in nodes])))
-    heights, grid = graded(place, grid, [(kind, flags & BRIDGE, points) for kind, flags, _, _, points in lines])
-    records = [struct.pack(STREET_RECORD, len(points), kind, flags, half, look) + np.column_stack([points, height]).astype("<f4").tobytes()
-               for (kind, flags, half, look, points), height in zip(lines, heights)]
+            lines.append((kind, flags, half, rounded(points, [met[node] > 1 for node in nodes])))
+    heights, grid = graded(place, grid, [(kind, flags & BRIDGE, points) for kind, flags, _, points in lines])
+    records = [struct.pack(STREET_RECORD, len(points), kind, flags, half) + np.column_stack([points, height]).astype("<f4").tobytes()
+               for (kind, flags, half, points), height in zip(lines, heights)]
     print(f"[streets] {len(found)} ways, {len(records)} streets", flush=True)
-    return b"STRT" + struct.pack("<II", 2, len(records)) + b"".join(records), grid
+    return b"STRT" + struct.pack("<II", 3, len(records)) + b"".join(records), grid
 
 
 def streets_only(key):

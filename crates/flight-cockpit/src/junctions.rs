@@ -2,11 +2,11 @@
 //! and around it, from each street to the next, a kerb or verge that rounds the
 //! corner.
 use crate::streets::{across, in_concrete, on_grass, Rib, Stretch, BANK, CROWN, GROUNDS, KERB, LEVELS, PAINT, PLAIN};
-use crate::surfaces::{period, GRASSED, GRAVELLED, SQUARE, VARIANTS};
+use crate::surfaces::{period, GRASSED, GRAVELLED, SQUARE};
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
 use cheet_renderer::AssetVertex;
-use flight_core::streets::{Arm, Junction, Kind, Network};
+use flight_core::streets::{Arm, Junction, Kind, Network, VARIANTS};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 use std::f32::consts::{PI, TAU};
 
@@ -142,13 +142,13 @@ pub(crate) fn pave(network: &Network, ground: &Terrain, junction: &Junction, lev
             }
             along = on;
         }
-        mesh.part(end.kind() as usize * VARIANTS + end.stretch.variant()).extend(paving);
+        mesh.part(end.kind() as usize * VARIANTS + street.variant).extend(paving);
         mesh.part(GROUNDS + GRASSED).extend(banks);
         mesh.part(PLAIN).extend(walls);
     }
 
     // The surface, in rings around the middle.
-    let look = if main.kind() == Kind::Track { GRAVELLED } else { main.stretch.variant() };
+    let look = if main.kind() == Kind::Track { GRAVELLED } else { main.stretch.street.variant };
     let furthest = rim.iter().map(|at| at.distance(middle)).fold(0.0, f32::max);
     let rings = (furthest / LONGEST).ceil().max(1.0) as usize;
     let sides: Vec<[Vec3; 2]> = (0..rim.len()).map(|i| [rim[i], rim[(i + 1) % rim.len()]]).filter(|[a, b]| turn(a.xz() - middle.xz(), b.xz() - middle.xz()) > 0.0).collect();

@@ -4,7 +4,8 @@ use crate::imagery::{Area, Picture};
 use cheet_core::terrain::Terrain;
 use flight_core::streets::Grading;
 use flight_core::water::Water;
-use cheet_renderer::{AssetVertex, DrawRange, Material, Renderer, TextureData};
+use cheet_renderer::wgpu::TextureView;
+use cheet_renderer::{AssetVertex, Detail, DrawRange, Material, Renderer, TextureData};
 use glam::Vec3;
 
 /// A square of the height grid: its first row and column, how many cells it
@@ -119,8 +120,9 @@ impl Shore<'_> {
 
 /// Uploads `patch`, sunk under `water` and shaped by `grading`, without its cells inside `cut`. A skirt hangs `skirt`
 /// metres below its edge, covering the cracks where a coarser neighbour's
-/// edge cuts straight across samples. Rays only find it where `traced`.
-pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, grading: Option<&Grading>, patch: Patch, cover: &Cover, skirt: f32, cut: Option<Area>, traced: bool) -> Result<u32, String> {
+/// edge cuts straight across samples. Close by it looks as `detail` does, the
+/// map of `detail::map`. Rays only find it where `traced`.
+pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, grading: Option<&Grading>, patch: Patch, cover: &Cover, detail: Option<&TextureView>, skirt: f32, cut: Option<Area>, traced: bool) -> Result<u32, String> {
     let Patch { row, column, cells, stride } = patch;
     let [x0, z0, x1, z1] = patch.area(ground);
     let across = cells + 1;
@@ -210,6 +212,7 @@ pub fn upload(renderer: &mut Renderer, ground: &Terrain, water: &Water, grading:
         Cover::Vertices(_) => None,
     };
     let mut material = Material { roughness: 0.95, alpha_cutoff: 0.0, double_sided: false, ..Default::default() };
+    material.detail = detail.map(|map| Detail { map: map.clone(), repeats: ((x1 - x0) / crate::detail::TILE).round() as u32 });
     material.textures[0] =
         texture.as_ref().map(|(picture, pixels)| TextureData { width: picture.width as u32, height: picture.height as u32, pixels });
     let range = DrawRange { first: 0, count: indices.len() as u32, material: 0 };
