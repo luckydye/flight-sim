@@ -13,11 +13,11 @@ use crate::surfaces;
 use crate::surfaces::{period, picture, square, GRASSED, SIZE, SQUARE};
 use crate::world::Mesh;
 use cheet_core::terrain::Terrain;
-use cheet_renderer::{impostor_model_fade, AssetInstance, AssetMesh, AssetVertex, DrawRange, Light, Material, Renderer, TextureData, Vertex, IMPOSTOR_FADE};
+use cheet_renderer::{impostor_model_fade, AssetInstance, AssetMesh, AssetVertex, Light, Material, Renderer, TextureData, Vertex, IMPOSTOR_FADE};
 use flight_core::streets::{lamp_share, network, Kind, Lamp, Network, Street, DECK, LAMP_STYLES, POST, RAISED, VARIANTS};
 use flight_core::terrain::ground;
 use glam::{Mat3, Quat, Vec2, Vec3};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -169,7 +169,7 @@ impl Streets {
         let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).chain((0..surfaces::SQUARES).map(square)).collect();
         let mut sample = Mesh::default();
         sample.flat(PLAIN, [Vec3::ZERO, Vec3::Z, Vec3::X], PAINT);
-        let (vertices, indices, ranges) = indexed(sample);
+        let (vertices, indices, ranges) = sample.flatten();
         let pictures = renderer.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(&pictures)))?.untraced();
 
         let cell = |at: [f32; 2], side: f32| at.map(|v| (v / side).floor() as i32);
@@ -372,26 +372,8 @@ fn pick(distance: f32, levels: impl Iterator<Item = (Option<Option<u32>>, f32)>,
     }
 }
 
-/// A mesh with each corner its triangles share once.
-fn indexed(mesh: Mesh) -> (Vec<AssetVertex>, Vec<u32>, Vec<DrawRange>) {
-    let (corners, _, ranges) = mesh.flatten();
-    let mut vertices = Vec::new();
-    let mut seen = HashMap::<[u32; 15], u32>::with_capacity(corners.len() / 3);
-    let indices = corners
-        .into_iter()
-        .map(|corner| {
-            let AssetVertex { position: [x, y, z], normal: [nx, ny, nz], color: [r, g, b], uv: [u, v], tangent: [tx, ty, tz, tw], .. } = corner;
-            *seen.entry([x, y, z, nx, ny, nz, r, g, b, u, v, tx, ty, tz, tw].map(f32::to_bits)).or_insert_with(|| {
-                vertices.push(corner);
-                vertices.len() as u32 - 1
-            })
-        })
-        .collect();
-    (vertices, indices, ranges)
-}
-
 fn upload(renderer: &mut Renderer, mesh: Mesh, materials: &[Material], pictures: Option<&AssetMesh>) -> Result<Option<u32>, String> {
-    let (vertices, indices, ranges) = indexed(mesh);
+    let (vertices, indices, ranges) = mesh.flatten();
     if vertices.is_empty() {
         return Ok(None);
     }
@@ -460,7 +442,9 @@ fn ribs(street: &Street, level: usize) -> Vec<Rib> {
     };
     let side: Vec<Rib> = side.into_iter().chain([Rib { foot: true, ..rib(half + BANK[0], 0.0) }]).collect();
     let left = side.iter().rev().map(|r| Rib { x: -r.x, ..*r });
-    left.chain([rib(0.0, CROWN)]).chain(side.iter().copied()).collect()
+    // From afar nobody sees that its middle is higher.
+    let middle = (level < NEAR).then(|| rib(0.0, CROWN));
+    left.chain(middle).chain(side.iter().copied()).collect()
 }
 
 /// Where a street's pictures hold what is `x` right of its middle, 0 to 1: they
@@ -621,6 +605,10 @@ impl<'a> Stretch<'a> {
             for [a, b] in ribs.windows(2).map(|pair| [pair[0], pair[1]]).chain(under) {
                 let side = usize::from(a.x + b.x > 0.0);
                 if !(a.driven && b.driven || a.foot && b.foot) && open[side] {
+                    continue;
+                }
+                // Nor a bank lower than a wall.
+                if level == NEAR && a.foot != b.foot && !self.walled(middle) {
                     continue;
                 }
                 let normal = |s: f32| {

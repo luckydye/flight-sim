@@ -22,6 +22,7 @@ use flight_core::terrain::{
 };
 use flight_core::water::Water;
 use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 /// Terrain cell size: fields are whole numbers of cells.
@@ -62,12 +63,18 @@ pub struct World {
 /// children: at 2, every tile spans at most half its distance, so its
 /// samples lie at most 1/120 of the way to it apart.
 const SPLIT: f32 = 2.0;
+/// The ground nearer than this, metres, is shaped for the streets, as long as the
+/// nearer of them draw on it. Shaping takes many small cells, and the far streets
+/// show through the ground, or its picture shows them.
+const SHAPED: f32 = 1_500.0 * (1.0 + cheet_renderer::IMPOSTOR_FADE);
 
 /// A real place's ground: a quadtree of tiles, the place at level 0, each
 /// level's tiles row by row.
 struct Terrain {
     half: f32,
     levels: Vec<Vec<u32>>,
+    /// The leaves again, shaped for the streets: those within `SHAPED`.
+    shaped: Vec<u32>,
     /// The sharp patches' rectangle (x0, z0, x1, z1), cut out of the leaves:
     /// tiles over it always give way down to them, as the patches always draw.
     detail: [f32; 4],
@@ -94,9 +101,23 @@ impl Terrain {
                 self.pick(aircraft, level + 1, 2 * tx + (child & 1), 2 * tz + (child >> 1), out);
             }
         } else {
-            out.push(self.levels[level][tz * across + tx]);
+            let near = level + 1 == self.levels.len() && away.length() < SHAPED;
+            out.push(if near { &self.shaped } else { &self.levels[level] }[tz * across + tx]);
         }
     }
+}
+
+/// Orders triangles so that those near each other follow each other, on a curve
+/// through squares of the ground (Morton's): the renderer leaves out runs of
+/// them that a view or a shadow does not reach.
+pub(crate) fn gather(vertices: &[AssetVertex], indices: &mut [u32]) {
+    const SQUARE: f32 = 32.0;
+    let spread = |v: f32| (0..16).fold(0u32, |bits, i| bits | ((v / SQUARE + 32_768.0) as u32 >> i & 1) << (2 * i));
+    let (triangles, _) = indices.as_chunks_mut::<3>();
+    triangles.sort_by_cached_key(|corners| {
+        let [x, _, z] = vertices[corners[0] as usize].position;
+        spread(x) | spread(z) << 1
+    });
 }
 
 /// Triangles by material, as one asset mesh draws them.
@@ -149,18 +170,28 @@ impl Mesh {
         }
     }
 
-    /// Its vertices, indices and ranges, as an asset mesh takes them.
+    /// Its vertices, each corner that triangles share once, its triangles and
+    /// each material's range of them.
     pub(crate) fn flatten(self) -> (Vec<AssetVertex>, Vec<u32>, Vec<DrawRange>) {
         let mut vertices = Vec::new();
+        let mut indices = Vec::new();
         let mut ranges = Vec::new();
+        let mut seen = HashMap::<[u32; 15], u32>::new();
         for (material, part) in self.parts.into_iter().enumerate() {
             if part.is_empty() {
                 continue;
             }
-            ranges.push(DrawRange { first: vertices.len() as u32, count: part.len() as u32, material });
-            vertices.extend(part);
+            let first = indices.len();
+            ranges.push(DrawRange { first: first as u32, count: part.len() as u32, material });
+            indices.extend(part.into_iter().map(|corner| {
+                let AssetVertex { position: [x, y, z], normal: [nx, ny, nz], color: [r, g, b], uv: [u, v], tangent: [tx, ty, tz, tw], .. } = corner;
+                *seen.entry([x, y, z, nx, ny, nz, r, g, b, u, v, tx, ty, tz, tw].map(f32::to_bits)).or_insert_with(|| {
+                    vertices.push(corner);
+                    vertices.len() as u32 - 1
+                })
+            }));
+            gather(&vertices, &mut indices[first..]);
         }
-        let indices: Vec<u32> = (0..vertices.len() as u32).collect();
         (vertices, indices, ranges)
     }
 
@@ -195,6 +226,8 @@ pub struct WorldLoader {
     detail: Option<TextureView>,
     stage: Stage,
     levels: Vec<Vec<u32>>,
+    /// The leaves near by.
+    shaped: Vec<u32>,
     meshes: Vec<u32>,
     reflected: Option<u32>,
     forest: Option<Forest>,
@@ -229,6 +262,7 @@ impl WorldLoader {
             detail: None,
             stage: Stage::Start,
             levels: Vec::new(),
+            shaped: Vec::new(),
             meshes: Vec::new(),
             reflected: None,
             forest: None,
@@ -282,8 +316,10 @@ impl WorldLoader {
                 let cut = leaf.then_some(areas(&self.info)?.1);
                 // Only the leaves are ever close enough to show any.
                 let detail = leaf.then(|| self.detail.as_ref().expect("the first stage paints the detail"));
-                let id = crate::ground::upload(renderer, &ground, water(), leaf.then(grading), patch, &cover, detail, skirt, cut, false)?;
-                self.levels[level].push(id);
+                let gradings = if leaf { &[None, Some(grading())][..] } else { &[None] };
+                let ids = crate::ground::upload(renderer, &ground, water(), gradings, patch, &cover, detail, skirt, cut, false)?;
+                self.levels[level].push(ids[0]);
+                self.shaped.extend(&ids[1..]);
                 self.stage = if i + 1 < across * across {
                     Stage::Tiles(level, i + 1)
                 } else if level + 1 < self.levels.len() {
@@ -300,7 +336,7 @@ impl WorldLoader {
                 let patch = Patch { row: 0, column: 0, cells: ground.size - 1, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the first stage opens the imagery");
                 let cover = Cover::Vertices(imagery.picture(patch.area(&ground), 2048)?.shrunk(8));
-                self.reflected = Some(crate::ground::upload(renderer, &ground, water(), None, patch, &cover, None, 0.0, None, true)?);
+                self.reflected = crate::ground::upload(renderer, &ground, water(), &[None], patch, &cover, None, 0.0, None, true)?.pop();
                 self.imagery = Some(Imagery::new(Site::new(&self.info)?, areas(&self.info)?.1, DETAIL_ZOOM));
                 self.stage = Stage::Detail(0);
             }
@@ -314,7 +350,7 @@ impl WorldLoader {
                 let patch = Patch { row: cell(z0) + i / columns * cells, column: cell(x0) + i % columns * cells, cells, stride: 1 };
                 let imagery = self.imagery.as_mut().expect("the last stage opened the imagery");
                 let cover = Cover::Texture(imagery.picture(patch.area(&ground), DETAIL_TEXTURE)?);
-                self.meshes.push(crate::ground::upload(renderer, &ground, water(), Some(grading()), patch, &cover, self.detail.as_ref(), 0.0, None, false)?);
+                self.meshes.extend(crate::ground::upload(renderer, &ground, water(), &[Some(grading())], patch, &cover, self.detail.as_ref(), 0.0, None, false)?);
                 self.stage = if i + 1 < columns * rows { Stage::Detail(i + 1) } else { Stage::Airfield };
             }
             Stage::Airfield => {
@@ -350,7 +386,7 @@ impl WorldLoader {
             Stage::Streets => {
                 let streets = Streets::build(renderer)?;
                 let detail = areas(&self.info)?.1;
-                let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
+                let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), shaped: std::mem::take(&mut self.shaped), detail, reflected: self.reflected };
                 return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take(), streets: Some(streets) }));
             }
         }
@@ -376,7 +412,7 @@ impl World {
 
     /// Takes its meshes from the renderer, for another world to stand there.
     pub fn remove(self, renderer: &mut Renderer) {
-        let terrain = self.terrain.into_iter().flat_map(|terrain| terrain.levels.into_iter().flatten().chain(terrain.reflected));
+        let terrain = self.terrain.into_iter().flat_map(|terrain| terrain.levels.into_iter().flatten().chain(terrain.shaped).chain(terrain.reflected));
         let forest = self.forest.into_iter().flat_map(|forest| forest.tiles.into_iter().chain(forest.models).chain(forest.bendy));
         let streets: Vec<u32> = self.streets.iter().flat_map(Streets::meshes).collect();
         for mesh in self.meshes.into_iter().chain(terrain).chain(forest).chain(streets) {
@@ -514,7 +550,8 @@ fn build_buildings(renderer: &mut Renderer, meshes: &mut Vec<u32>) -> Result<(),
             }
         }
     }
-    let surface = |roughness| Material { roughness, double_sided: true, ..Default::default() };
+    // Walls face outward and roofs up: `Building::raise` winds them so.
+    let surface = |roughness| Material { roughness, double_sided: false, ..Default::default() };
     for mesh in tiles.into_values() {
         meshes.push(mesh.upload(renderer, &[surface(0.9), surface(0.75)])?);
     }
