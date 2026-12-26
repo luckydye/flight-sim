@@ -290,7 +290,7 @@ impl World {
 
 /// Within this many metres of the eye a tree is its real model; just past it
 /// (`impostor_model_fade`) that fades into its impostor.
-pub(crate) const TREE_NEAR: f32 = 180.0;
+pub(crate) const TREE_NEAR: f32 = 50.0;
 /// The models' height, metres, and how far their feet reach into the ground.
 pub(crate) const TREE_HEIGHT: f32 = 20.0;
 pub(crate) const TREE_SUNK: f32 = 0.4;
@@ -351,10 +351,10 @@ impl Forest {
                 Some(sway) => (self.bendy[kind], bend(sway, tree.height, look.turn, time)),
                 None => (self.models[kind], Vec::new()),
             };
-            let m = Mat4::from_scale_rotation_translation(Vec3::splat(tree.height / TREE_HEIGHT), Quat::from_rotation_y(look.turn), source.foot(index) - aircraft);
+            let m = Mat4::from_scale_rotation_translation(Vec3::new(look.wide, 1.0, look.wide) * (tree.height / TREE_HEIGHT), Quat::from_rotation_y(look.turn), source.foot(index) - aircraft);
             // An instance's tint is linear, the impostor's vertex colour sRGB.
-            let shade = ((look.tint + 0.055) / 1.055).powf(2.4);
-            out.push(AssetInstance { tint: [shade, shade, shade, 1.0], fade, palette, ..AssetInstance::new(mesh, m.to_cols_array()) });
+            let [r, g, b] = look.tint.map(|v| ((v + 0.055) / 1.055).powf(2.4));
+            out.push(AssetInstance { tint: [r, g, b, 1.0], fade, palette, ..AssetInstance::new(mesh, m.to_cols_array()) });
         }
     }
 }

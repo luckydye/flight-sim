@@ -37,9 +37,12 @@ impl Place {
             heights: read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
         };
         ground.validate()?;
+        // North is -Z once turned back by the runway's heading.
+        let (sin, cos) = (number("heading")? as f32).to_radians().sin_cos();
+        let south = [sin, cos];
         let forest = ShareMap::new(&info, "forest", read("forest.bin")?)?;
         let water = Water::new(&ShareMap::new(&info, "water", read("water.bin")?)?, &ground);
-        let (streets, scene) = surveyed(&ground, &forest, &water, &read("buildings.bin")?, &read("streets.bin")?)?;
+        let (streets, scene) = surveyed(&ground, south, &forest, &water, &read("buildings.bin")?, &read("streets.bin")?)?;
         let name = dir.file_name().and_then(|name| name.to_str()).ok_or("the place's folder has no name")?.to_owned();
         Ok(Self { name, ground: Arc::new(ground), water, streets, scene })
     }

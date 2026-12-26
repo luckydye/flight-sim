@@ -29,9 +29,12 @@ const SKIRT_CELLS: f32 = 2.0;
 const SHAPED: usize = 1;
 const DETAILED: usize = 0;
 /// The size of tiles that hold for their quarters, and theirs, what all of them
-/// would draw alike: every tree, the water. Each size past it has half as many
-/// trees, as much larger as fill the same area.
+/// would draw alike: the water.
 pub(crate) const COMMON: usize = 3;
+/// The size of tiles that draw every tree. Each size past it has half as many,
+/// larger by so much to close the crowns over the gaps.
+pub(crate) const WOODED: usize = 1;
+const CLOSING: f32 = 1.2;
 /// A pixel, as a share of how far off it is.
 const PIXEL: f32 = 1.0 / 600.0;
 /// Roof colours, as tools/fetch_terrain.py's ROOF_PALETTE (sRGB).
@@ -224,11 +227,11 @@ impl Source {
 
     /// The trees as impostors.
     fn trees(&self, tile: Tile, plots: &[&Plot]) -> Result<Option<AssetMesh>, String> {
-        let fewer = (1 << tile.size.saturating_sub(COMMON)) as f32;
+        let coarser = tile.size.saturating_sub(WOODED) as i32;
         let mut mesh = Mesh::default();
         for &i in plots.iter().flat_map(|plot| &plot.trees) {
             // Those left from further off are among those left from nearer.
-            if hash(i as i32, 0, 97) * fewer >= 1.0 {
+            if hash(i as i32, 0, 97) * 2f32.powi(coarser) >= 1.0 {
                 continue;
             }
             let (tree, look) = (&self.scene.scenery.trees[i as usize], &self.scene.looks[i as usize]);
@@ -236,13 +239,13 @@ impl Source {
             // Every corner at the crown's centre, its UV the corner's signed
             // half-size, which the shader turns toward the view, and its
             // tangent the tree's own X.
-            let (middle, half) = self.crown(i, fewer.sqrt());
+            let (middle, half) = self.crown(i, CLOSING.powi(coarser));
             let corner = |sx: f32, sy: f32| AssetVertex {
                 position: middle.to_array(),
                 normal: [0.0, 1.0, 0.0],
-                color: [look.tint; 3],
+                color: look.tint,
                 material: 0.0,
-                uv: [sx * half, sy * half],
+                uv: [sx * half * look.wide, sy * half],
                 tangent: (turned * Vec3::X).extend(1.0).to_array(),
             };
             mesh.part(tree.kind).extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);

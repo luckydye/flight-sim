@@ -2,7 +2,7 @@
 //! the engine to collide with and the world to be drawn from, so what you see
 //! is what you hit.
 use crate::streets::{Lamp, Network, LAMP_STYLES, POST};
-use crate::terrain::hash;
+use crate::terrain::{hash, smoothstep};
 use crate::water::Water;
 use cheet_core::scenery::{Building, Scenery, Tree, TreeKind};
 use cheet_core::terrain::Terrain;
@@ -23,15 +23,17 @@ const LARCH: usize = 1;
 const PINE: usize = 2;
 const BEECH: usize = 3;
 
-/// A place's trees are sown by squares this wide, metres, each as dense all over.
-const PLOT: f32 = 1_000.0;
+/// How far apart a place's trees are sown, metres: as far as the crowns of a
+/// closed wood reach.
+const SPACING: f32 = 9.0;
 
-/// How a tree looks: its turn about the vertical, and its shade of its
-/// species' colour, sRGB.
+/// How a tree looks: its turn about the vertical, how wide it is next to its
+/// species, and what that one's colour is multiplied by, sRGB.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
     pub turn: f32,
-    pub tint: f32,
+    pub wide: f32,
+    pub tint: [f32; 3],
 }
 
 /// Which of the wall and roof colours a building has.
@@ -80,43 +82,88 @@ impl ShareMap {
     }
 }
 
-/// A place's woods and buildings: the trees where its forest map has
-/// them, but for those whose crowns it saw over water, their species by height
-/// above the valley: broadleaf and pine low down, spruce on the slopes, larch
-/// up to the tree line. Dense near the airfield, sparser and taller further
-/// out. And its streets, which both keep clear of.
-pub fn surveyed(ground: &Terrain, forest: &ShareMap, water: &Water, buildings: &[u8], streets: &[u8]) -> Result<(Network, Scene), String> {
+/// Smooth noise in -1..1, its swells about `size` metres wide, with half as
+/// strong ones of a third of that on them.
+fn swell(x: f32, z: f32, size: f32, seed: u32) -> f32 {
+    let wave = |size: f32, seed: u32| {
+        let part = |at: f32| ((at / size).floor() as i32, smoothstep(0.0, 1.0, at / size - (at / size).floor()));
+        let ((ix, u), (iz, v)) = (part(x), part(z));
+        let corner = |dx: i32, dz: i32| hash(ix + dx, iz + dz, seed);
+        let along = |dz: i32| corner(0, dz) + (corner(1, dz) - corner(0, dz)) * u;
+        (along(0) + (along(1) - along(0)) * v) * 2.0 - 1.0
+    };
+    (wave(size, seed) + 0.5 * wave(size / 3.0, seed + 1)) / 1.5
+}
+
+/// A tree of the woods as they grow in the Alps, `above` the valley, on ground
+/// that falls toward the south by `sunny`, among others over `wooded` of what is
+/// around it. Its species comes in stands, whose edges mix: beech low down, pine
+/// on dry sunny slopes, larch toward the tree line and spruce all through; in
+/// gardens and along streams mostly broadleaf. A stand is of an age and a tone,
+/// and trees stay small toward the tree line.
+fn grown(at: [f32; 2], above: f32, sunny: f32, wooded: f32, lot: impl Fn(u32) -> f32) -> (Tree, Look) {
+    let [x, z] = at;
+    let stand = |size, seed| swell(x, z, size, seed) + 0.3 * (lot(seed) - 0.5);
+    let low = 1.0 - smoothstep(100.0, 750.0, above);
+    let high = smoothstep(650.0, 1_250.0, above);
+    let open = wooded < 0.4 && above < 350.0;
+    let kind = if lot(23) < 0.02 {
+        if lot(24) < low { BEECH } else { LARCH }
+    } else if stand(420.0, 101) + 1.1 * low + if open { 0.9 } else { 0.0 } > 1.0 {
+        BEECH
+    } else if stand(300.0, 111) + 0.9 * sunny * (1.0 - high) > 0.75 {
+        PINE
+    } else if stand(380.0, 121) + 1.1 * high > 0.7 {
+        LARCH
+    } else {
+        SPRUCE
+    };
+    // From a young plantation to old wood.
+    let age = smoothstep(-0.75, 0.1, swell(x, z, 260.0, 131));
+    let height = (10.0 + 14.0 * age) * (0.7 + 0.6 * lot(11)) * (1.0 - 0.7 * smoothstep(850.0, 1_500.0, above)) * if open { 0.65 } else { 1.0 };
+    // Slender among others, broad where it has room.
+    let wide = (1.25 - 0.35 * wooded) * (0.84 + 0.32 * lot(31));
+    let shade = 0.88 + 0.16 * (lot(17) - 0.5) + 0.06 * swell(x, z, 200.0, 141);
+    // Toward yellow, or toward blue.
+    let warm = 0.10 * (lot(18) - 0.5) + 0.07 * swell(x, z, 320.0, 151);
+    let mut tint = [shade * (1.0 + warm), shade, shade * (1.0 - 1.4 * warm)];
+    // Now and then a dead one.
+    if kind == SPRUCE && lot(29) < 0.004 {
+        tint = [1.75, 1.35, 1.6];
+    }
+    (Tree { at, height, kind }, Look { turn: lot(19) * TAU, wide, tint })
+}
+
+/// A place's woods and buildings: the trees where its forest map has them, but
+/// for those whose crowns it saw over water or that would stand on a cliff: see
+/// `grown`. And its streets, which both keep clear of. `south` is the way there.
+pub fn surveyed(ground: &Terrain, south: [f32; 2], forest: &ShareMap, water: &Water, buildings: &[u8], streets: &[u8]) -> Result<(Network, Scene), String> {
     let (mut buildings, paints) = read_buildings(buildings)?;
     let town = Scenery::new(Vec::new(), Vec::new(), buildings);
     let network = Network::surveyed(ground, water, streets, |at| town.buildings_near(at, 0.0).into_iter().any(|i| covers(&town.buildings[i as usize].ring, at)))?;
     buildings = town.buildings;
     let valley = ground.height(0.0, 0.0);
     let (mut trees, mut looks) = (Vec::new(), Vec::new());
-    let plots = (2.0 * forest.half / PLOT) as i32;
-    for (tz, tx) in (0..plots).flat_map(|tz| (0..plots).map(move |tx| (tz, tx))) {
-        let (x0, z0) = (tx as f32 * PLOT - forest.half, tz as f32 * PLOT - forest.half);
-        let (cx, cz) = (x0 + PLOT * 0.5, z0 + PLOT * 0.5);
-        let far = (((cx * cx + cz * cz).sqrt() - 3_000.0).max(0.0) / 5_000.0).min(1.0);
-        let spacing = 11.0 + 13.0 * far;
-        let steps = (PLOT / spacing) as i32;
-        for (iz, ix) in (0..steps).flat_map(|iz| (0..steps).map(move |ix| (iz, ix))) {
-            let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
-            let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
-            let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
-            let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
-            if hash(gx, gz, 7) >= forest.density(x, z) || water.inside(x, z) > 0.0 || network.clearance([x, z], |_| true) < KERB {
-                continue;
-            }
-            let roll = hash(gx, gz, 23);
-            let kind = match ground.height(x, z) - valley {
-                above if above < 150.0 => if roll < 0.45 { BEECH } else if roll < 0.8 { SPRUCE } else { PINE },
-                above if above < 700.0 => if roll < 0.7 { SPRUCE } else if roll < 0.85 { LARCH } else { PINE },
-                _ => if roll < 0.45 { LARCH } else if roll < 0.8 { SPRUCE } else { PINE },
-            };
-            let height = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far);
-            trees.push(Tree { at: [x, z], height, kind });
-            looks.push(Look { turn: hash(gx, gz, 19) * TAU, tint: 0.85 + 0.15 * hash(gx, gz, 17) });
+    let steps = (2.0 * forest.half / SPACING) as i32;
+    for (iz, ix) in (0..steps).flat_map(|iz| (0..steps).map(move |ix| (iz, ix))) {
+        let lot = |seed| hash(ix, iz, seed);
+        let place = |i: i32, seed| (i as f32 + 0.5 + 0.8 * (lot(seed) - 0.5)) * SPACING - forest.half;
+        let (x, z) = (place(ix, 3), place(iz, 5));
+        if lot(7) >= forest.density(x, z) || water.inside(x, z) > 0.0 || network.clearance([x, z], |_| true) < KERB {
+            continue;
         }
+        let slope = [(1.0, 0.0), (0.0, 1.0)].map(|(dx, dz)| (ground.height(x + dx * SLOPE, z + dz * SLOPE) - ground.height(x - dx * SLOPE, z - dz * SLOPE)) / (2.0 * SLOPE));
+        let steep = slope[0].hypot(slope[1]);
+        let around = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|(dx, dz)| forest.density(x + dx * WOOD, z + dz * WOOD));
+        let wooded = around.iter().sum::<f32>() / 4.0;
+        // What the scan saw there are the rock's own edges.
+        if wooded < smoothstep(0.7, 1.3, steep) * 0.6 {
+            continue;
+        }
+        let sunny = -(slope[0] * south[0] + slope[1] * south[1]);
+        let (tree, look) = grown([x, z], ground.height(x, z) - valley, sunny, wooded, lot);
+        trees.push(tree);
+        looks.push(look);
     }
     buildings.extend(network.lamps.iter().map(post));
     let scene = Scene { scenery: Arc::new(Scenery::new(KINDS.to_vec(), trees, buildings)), looks, paints };
@@ -167,6 +214,9 @@ fn read_buildings(bytes: &[u8]) -> Result<(Vec<Building>, Vec<Paint>), String> {
 /// Trees stand at least this far off what is driven on, metres: the woods are
 /// mapped around the streets.
 const KERB: f32 = 1.0;
+/// How far around a tree its ground's slope and its wood are taken over, metres.
+const SLOPE: f32 = 20.0;
+const WOOD: f32 = 25.0;
 
 /// A house `length` along its ridge, which runs `along`, and `width` across.
 fn house([x, z]: [f32; 2], along: f32, [length, width]: [f32; 2], eave: f32, ridge: f32) -> Building {

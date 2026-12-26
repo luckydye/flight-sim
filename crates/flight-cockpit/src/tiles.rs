@@ -370,7 +370,7 @@ impl Source {
             Kind::Water => 0,
             Kind::Ground => size,
             Kind::Buildings => size.max(1),
-            Kind::Trees => size.max(crate::land::COMMON),
+            Kind::Trees => size.max(crate::land::WOODED),
             Kind::Streets => crate::streets::level(size).unwrap_or(usize::MAX),
             Kind::Glow => size.min(crate::streets::GLOWS.len()),
         }
