@@ -1,6 +1,7 @@
-//! The levels aircraft fly in: the ground, and Cessnas parked on it. Built the
+//! The levels aircraft fly in: the ground, what stands on it, and Cessnas
+//! parked on it. Built the
 //! same by the server and every client, which compare them by their hash.
-use crate::{terrain, IDLE_RPM, INITIAL_FUEL_KG};
+use crate::{scenery, terrain, IDLE_RPM, INITIAL_FUEL_KG};
 use cheet_core::level::Level;
 use cheet_core::vehicle::VehicleSpec;
 use serde_json::{json, Value};
@@ -189,5 +190,9 @@ fn build(id: &str, stands: &[[f32; 2]]) -> Level {
     }))
     .expect("the level document is one");
     level.terrain = Some(terrain::ground());
+    level.scenery = Some(scenery::scene().scenery.clone());
+    if terrain::place() == GENERATED {
+        level.brushes = scenery::tower();
+    }
     level
 }

@@ -6,6 +6,7 @@
 //! that, rolling farmland rises into hills, and mountains stand along the
 //! north and west horizon. A lake lies south-east of the field.
 
+use crate::scenery::{surveyed, Scene, ShareMap};
 use cheet_core::terrain::Terrain;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -31,10 +32,11 @@ const RANGE_CENTER: (f32, f32) = (-4_500.0, -7_000.0);
 /// The generated ground's grid, as the world mesh is cut.
 pub const CELL: f32 = 100.0;
 
-/// A real place's ground and its name.
+/// A real place's name, its ground and what stands on it.
 struct Place {
     name: String,
     ground: Arc<Terrain>,
+    scene: Scene,
 }
 
 static PLACE: OnceLock<Place> = OnceLock::new();
@@ -53,13 +55,20 @@ pub fn open_place(dir: &Path) -> Result<(), String> {
         heights: read("heights.bin")?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
     };
     ground.validate()?;
+    let forest = ShareMap::new(&info, "forest", read("forest.bin")?)?;
+    let scene = surveyed(&ground, &forest, &read("buildings.bin")?)?;
     let name = dir.file_name().and_then(|name| name.to_str()).ok_or("the place's folder has no name")?.to_owned();
-    PLACE.set(Place { name, ground: Arc::new(ground) }).map_err(|_| "a place is already open".to_string())
+    PLACE.set(Place { name, ground: Arc::new(ground), scene }).map_err(|_| "a place is already open".to_string())
 }
 
 /// The name of the open place, or the generated world's.
 pub fn place() -> &'static str {
     PLACE.get().map_or(crate::level::GENERATED, |place| &place.name)
+}
+
+/// What stands on the open place, if one is.
+pub fn place_scene() -> Option<&'static Scene> {
+    PLACE.get().map(|place| &place.scene)
 }
 
 /// The ground as the engine takes it.

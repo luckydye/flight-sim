@@ -1249,7 +1249,8 @@ impl App {
                 );
             }
             let eye = self.sim.state.position + self.view_offset();
-            opened.world.instances(self.sim.state.position, eye, &mut self.instances);
+            let sways = self.sim.sways(self.accumulator / FIXED_DT);
+            opened.world.instances(self.sim.state.position, eye, &sways, elapsed, &mut self.instances);
         }
         let view = match (&self.photo, self.sim.on_foot()) {
             (Some(_), _) => View::Outside,

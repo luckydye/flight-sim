@@ -9,29 +9,21 @@ use crate::geometry::{
 };
 use crate::ground::{Cover, Patch};
 use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
-use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Material, Renderer, Vertex};
+use cheet_renderer::{AssetInstance, AssetVertex, DrawRange, Material, Renderer, SkinVertex, Vertex};
+use cheet_core::scenery::normal_of;
+use cheet_core::sway::{Sway, STIFFNESS};
+use flight_core::scenery::{is_forest, scene, Scene, ShareMap, SPECIES, VILLAGES};
 use flight_core::terrain::{
-    fbm, field_distance, ground, ground_height, ground_normal, hash, lake_distance, LAKE_CENTER, LAKE_LEVEL,
-    LAKE_RADII, TERRAIN_HALF_EXTENT,
+    field_distance, ground, ground_height, ground_normal, hash, lake_distance, LAKE_CENTER, LAKE_LEVEL, LAKE_RADII,
+    TERRAIN_HALF_EXTENT,
 };
 use glam::{Mat4, Quat, Vec3};
 use std::f32::consts::TAU;
 
 /// Terrain cell size: fields are whole numbers of cells.
 const CELL: f32 = 100.0;
-/// Trees stand this far from the airfield at most, a grid this fine.
-const TREE_RADIUS: f32 = 5_500.0;
-const TREE_SPACING: f32 = 34.0;
 /// Fields: blocks of cells, each sown with one crop.
 const FIELD_SIZE: (f32, f32) = (400.0, 300.0);
-/// Villages: centre, and how many houses.
-const VILLAGES: [((f32, f32), u32); 5] = [
-    ((1_600.0, -2_900.0), 46),
-    ((-2_400.0, 1_900.0), 38),
-    ((3_600.0, -300.0), 30),
-    ((-1_500.0, -4_600.0), 34),
-    ((-4_200.0, -1_200.0), 24),
-];
 /// The highway runs north-south east of the field.
 const HIGHWAY_X: f32 = 650.0;
 
@@ -47,8 +39,6 @@ const ROCK: Vec3 = Vec3::new(0.46, 0.44, 0.40);
 const ALPINE: Vec3 = Vec3::new(0.38, 0.43, 0.27);
 const MOWN: Vec3 = Vec3::new(0.38, 0.52, 0.22);
 const SHORE: Vec3 = Vec3::new(0.44, 0.40, 0.30);
-const CONIFER: Vec3 = Vec3::new(0.12, 0.22, 0.11);
-const BROADLEAF: Vec3 = Vec3::new(0.20, 0.31, 0.13);
 const ROAD: Vec3 = Vec3::new(0.25, 0.25, 0.26);
 const WALLS: [Vec3; 4] = [
     Vec3::new(0.86, 0.82, 0.74),
@@ -56,7 +46,6 @@ const WALLS: [Vec3; 4] = [
     Vec3::new(0.90, 0.88, 0.84),
     Vec3::new(0.74, 0.70, 0.66),
 ];
-const ROOFS: [Vec3; 3] = [Vec3::new(0.58, 0.24, 0.16), Vec3::new(0.42, 0.20, 0.15), Vec3::new(0.30, 0.30, 0.32)];
 
 /// The world's meshes, registered with the renderer.
 pub struct World {
@@ -64,7 +53,6 @@ pub struct World {
     meshes: Vec<u32>,
     /// A real place's ground, drawn as the aircraft's distance picks.
     terrain: Option<Terrain>,
-    /// A real place's woods.
     forest: Option<Forest>,
 }
 
@@ -250,12 +238,6 @@ impl WorldLoader {
         std::fs::read(self.dir.join(name)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", self.dir.join(name).display()))
     }
 
-    /// A map of `key` in place.json, read from `file`.
-    fn map(&self, file: &str, key: &str) -> Option<ForestMap> {
-        let (map, half, cell) = (self.read(file).ok()?, self.info[key]["half_extent"].as_f64()?, self.info[key]["cell"].as_f64()?);
-        Some(ForestMap { half: half as f32, cell: cell as f32, size: ((2.0 * half / cell).round()) as usize, map })
-    }
-
     /// Builds the next part: the world once the last is done.
     pub fn step(&mut self, renderer: &mut Renderer) -> Result<Option<World>, String> {
         if self.place.is_none() {
@@ -332,37 +314,21 @@ impl WorldLoader {
                 self.stage = Stage::Forest;
             }
             Stage::Forest => {
-                if let Some(forest) = self.map("forest.bin", "forest") {
-                    // Impostor tiles, so a shadow page draws only the trees over it.
-                    let grown = Forest::grow(renderer, &forest)?;
-                    eprintln!("Forest: {} trees in {} tiles", grown.trees.len(), grown.tiles.len());
-                    self.forest = Some(grown);
-                }
+                self.forest = Some(Forest::plant(renderer)?);
                 self.stage = Stage::Water;
             }
             Stage::Water => {
-                if let Some(water) = self.map("water.bin", "water") {
-                    let mut surface = Mesh::default();
-                    let area = build_water(&water, &mut surface);
-                    eprintln!("Water: {:.2} km²", area / 1e6);
-                    // Glacial meltwater: green-grey, not the blue of a lake.
-                    let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
-                    self.meshes.push(surface.upload(renderer, &[material])?);
-                }
+                let water = ShareMap::new(&self.info, "water", self.read("water.bin")?)?;
+                let mut surface = Mesh::default();
+                let area = build_water(&water, &mut surface);
+                eprintln!("Water: {:.2} km²", area / 1e6);
+                // Glacial meltwater: green-grey, not the blue of a lake.
+                let material = Material { water: true, base_color: [0.07, 0.15, 0.14, 1.0], roughness: 0.05, ..Default::default() };
+                self.meshes.push(surface.upload(renderer, &[material])?);
                 self.stage = Stage::Buildings;
             }
             Stage::Buildings => {
-                if let Ok(bytes) = self.read("buildings.bin") {
-                    let tiles = build_buildings(&bytes)?;
-                    let walls = || Material { roughness: 0.9, double_sided: true, ..Default::default() };
-                    let roofs = || Material { roughness: 0.75, double_sided: true, ..Default::default() };
-                    let mut count = 0;
-                    for (n, mesh) in tiles {
-                        count += n;
-                        self.meshes.push(mesh.upload(renderer, &[walls(), roofs()])?);
-                    }
-                    eprintln!("Buildings: {count}");
-                }
+                build_buildings(renderer, &mut self.meshes)?;
                 let detail = areas(&self.info)?.1;
                 let terrain = Terrain { half: number(&self.info, "half_extent")? as f32, levels: std::mem::take(&mut self.levels), detail, reflected: self.reflected };
                 return Ok(Some(World { meshes: std::mem::take(&mut self.meshes), terrain: Some(terrain), forest: self.forest.take() }));
@@ -391,7 +357,7 @@ impl World {
     /// Takes its meshes from the renderer, for another world to stand there.
     pub fn remove(self, renderer: &mut Renderer) {
         let terrain = self.terrain.into_iter().flat_map(|terrain| terrain.levels.into_iter().flatten().chain(terrain.reflected));
-        let forest = self.forest.into_iter().flat_map(|forest| forest.tiles.into_iter().chain(forest.models));
+        let forest = self.forest.into_iter().flat_map(|forest| forest.tiles.into_iter().chain(forest.models).chain(forest.bendy));
         for mesh in self.meshes.into_iter().chain(terrain).chain(forest) {
             renderer.remove_instance_mesh(mesh);
         }
@@ -405,22 +371,22 @@ impl World {
         build_terrain(&mut terrain);
         build_lake(&mut terrain);
         meshes.push(terrain.upload(renderer, &[ground(), water])?);
-        let mut scenery = Mesh::default();
-        build_forest(&mut scenery);
-        build_villages(&mut scenery);
-        build_roads(&mut scenery);
-        meshes.push(scenery.upload(renderer, &[ground()])?);
+        let mut roads = Mesh::default();
+        build_roads(&mut roads);
+        meshes.push(roads.upload(renderer, &[ground()])?);
+        build_buildings(renderer, &mut meshes)?;
         let mut airfield = Mesh::default();
         build_airfield(&mut airfield);
         // The greybox builders' winding is not to be trusted.
         meshes.push(airfield.upload(renderer, &[Material { double_sided: true, ..ground() }])?);
-        Ok(Self { meshes, terrain: None, forest: None })
+        Ok(Self { meshes, terrain: None, forest: Some(Forest::plant(renderer)?) })
     }
 
     /// The world's instances, shifted so the aircraft is at the origin.
     /// `eye` is the camera in the world: the real trees stand around it, as
-    /// the impostors fade out near it.
-    pub fn instances(&self, aircraft: Vec3, eye: Vec3, out: &mut Vec<AssetInstance>) {
+    /// the impostors fade out near it, those of `sways` bent and shaking at
+    /// `time`, in seconds.
+    pub fn instances(&self, aircraft: Vec3, eye: Vec3, sways: &[Sway], time: f32, out: &mut Vec<AssetInstance>) {
         let transform = Mat4::from_translation(-aircraft).to_cols_array();
         out.extend(self.meshes.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
         if let Some(terrain) = &self.terrain {
@@ -432,27 +398,8 @@ impl World {
             }
         }
         if let Some(forest) = &self.forest {
-            forest.instances(aircraft, eye, transform, out);
+            forest.instances(aircraft, eye, sways, time, transform, out);
         }
-    }
-}
-
-/// Where woodland is, read from a place's imagery: per cell, the share of it
-/// that looks wooded, 0 to 255.
-struct ForestMap {
-    half: f32,
-    cell: f32,
-    size: usize,
-    map: Vec<u8>,
-}
-
-impl ForestMap {
-    fn density(&self, x: f32, z: f32) -> f32 {
-        let (cx, cz) = ((x + self.half) / self.cell, (z + self.half) / self.cell);
-        if cx < 0.0 || cz < 0.0 || cx >= self.size as f32 || cz >= self.size as f32 {
-            return 0.0;
-        }
-        f32::from(self.map[cz as usize * self.size + cx as usize]) / 255.0
     }
 }
 
@@ -476,7 +423,7 @@ const WATER_LEVEL_REACH: f32 = 150.0;
 /// centres the share is taken as linear and the sheet cut where it crosses
 /// one half (marching triangles), so the shore runs smoothly instead of in
 /// steps. Returns the area, m².
-fn build_water(water: &ForestMap, mesh: &mut Mesh) -> f32 {
+fn build_water(water: &ShareMap, mesh: &mut Mesh) -> f32 {
     const SHORE: f32 = 0.5;
     let n = water.size;
     let smoothed = smooth_share(water);
@@ -545,174 +492,27 @@ const BUILDING_TILE: f32 = 1000.0;
 /// Roof colours, as tools/fetch_terrain.py's ROOF_PALETTE (sRGB).
 const ROOF_PALETTE: [[u8; 3]; 6] = [[150, 78, 58], [112, 74, 60], [92, 92, 96], [140, 142, 144], [175, 170, 160], [70, 68, 66]];
 
-/// buildings.bin (tools/fetch_terrain.py) raised into walls and roofs, one
-/// mesh per BUILDING_TILE square: (buildings, mesh) per tile. Each stands
-/// on the lowest ground under its corners, its heights measured from the
-/// mean; a pitched roof has its ridge along its stored direction, over the
-/// footprint's middle, and falls to the eaves at its sides, the walls rising
-/// to meet it, gables and all.
-fn build_buildings(bytes: &[u8]) -> Result<Vec<(usize, Mesh)>, String> {
-    let bad = || "buildings.bin: truncated".to_string();
-    if bytes.get(..4) != Some(b"BLDG".as_slice()) {
-        return Err("buildings.bin: not a buildings file".into());
-    }
-    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(bad);
-    let f32_at = |at: usize| u32_at(at).map(f32::from_bits);
-    let count = u32_at(8)? as usize;
-    let mut tiles = std::collections::BTreeMap::<(i32, i32), (usize, Mesh)>::new();
-    let mut at = 12;
-    for _ in 0..count {
-        let head = bytes.get(at..at + 6).ok_or_else(bad)?;
-        let n = u16::from_le_bytes([head[0], head[1]]) as usize;
-        let (pitched, roof, wall) = (head[2] == 1, head[3] as usize, head[4] as usize);
-        let (eave, ridge, direction) = (f32_at(at + 6)?, f32_at(at + 10)?, f32_at(at + 14)?);
-        at += 18;
-        let mut ring = Vec::with_capacity(n);
-        for i in 0..n {
-            ring.push((f32_at(at + 8 * i)?, f32_at(at + 8 * i + 4)?));
-        }
-        at += 8 * n;
-        if n < 3 {
-            continue;
-        }
-        let (cx, cz) = ring.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0 / n as f32, s.1 + p.1 / n as f32));
-        let key = ((cx / BUILDING_TILE).floor() as i32, (cz / BUILDING_TILE).floor() as i32);
-        let entry = tiles.entry(key).or_default();
-        entry.0 += 1;
-        let wall_color = WALLS[wall % WALLS.len()];
-        let r = ROOF_PALETTE[roof.min(ROOF_PALETTE.len() - 1)];
-        let roof_color = Vec3::new(r[0] as f32, r[1] as f32, r[2] as f32) / 255.0;
-        push_building(&mut entry.1, &ring, pitched, eave, ridge, direction, wall_color, roof_color);
-    }
-    Ok(tiles.into_values().collect())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_building(mesh: &mut Mesh, ring: &[(f32, f32)], pitched: bool, eave: f32, ridge: f32, direction: f32, wall: Vec3, roof: Vec3) {
-    let grounds: Vec<f32> = ring.iter().map(|&(x, z)| ground_height(x, z)).collect();
-    let base = grounds.iter().cloned().fold(f32::MAX, f32::min) - 0.5;
-    let level = grounds.iter().sum::<f32>() / grounds.len() as f32;
-    // Across the ridge, and where the ridge runs over the footprint.
-    let across = (-direction.sin(), direction.cos());
-    let v = |p: (f32, f32)| p.0 * across.0 + p.1 * across.1;
-    let (lo, hi) = ring.iter().fold((f32::MAX, f32::MIN), |s, &p| (s.0.min(v(p)), s.1.max(v(p))));
-    let (mid, half) = ((lo + hi) / 2.0, ((hi - lo) / 2.0).max(0.5));
-    let pitched = pitched && ridge > eave + 0.5;
-    let height = |p: (f32, f32)| {
-        if pitched {
-            level + ridge - (ridge - eave) * ((v(p) - mid).abs() / half).min(1.0)
-        } else {
-            level + eave
-        }
-    };
-    // The ring with a corner wherever it crosses the ridge line, so the
-    // walls' tops follow the roof.
-    let mut outline = Vec::with_capacity(ring.len() + 4);
-    for i in 0..ring.len() {
-        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        outline.push(a);
-        let (va, vb) = (v(a) - mid, v(b) - mid);
-        if pitched && va * vb < 0.0 {
-            let t = va / (va - vb);
-            outline.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-        }
-    }
-    // Walls, facing out of the ring whichever way it winds.
-    let area: f32 = (0..outline.len()).map(|i| {
-        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
-        a.0 * b.1 - b.0 * a.1
-    }).sum();
-    let sign = area.signum();
-    for i in 0..outline.len() {
-        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
-        let (ex, ez) = (b.0 - a.0, b.1 - a.1);
-        let normal = Vec3::new(ez * sign, 0.0, -ex * sign).normalize_or(Vec3::X);
-        let (a0, b0) = (Vec3::new(a.0, base, a.1), Vec3::new(b.0, base, b.1));
-        let (a1, b1) = (Vec3::new(a.0, height(a), a.1), Vec3::new(b.0, height(b), b.1));
-        mesh.tri(0, [a0, b0, b1], [normal; 3], wall);
-        mesh.tri(0, [a0, b1, a1], [normal; 3], wall);
-    }
-    // The roof: each side of the ridge one plane, the outline clipped to it.
-    let sides: &[f32] = if pitched { &[1.0, -1.0] } else { &[0.0] };
-    for &side in sides {
-        let part: Vec<(f32, f32)> = if pitched { clip_half(&outline, &|p| (v(p) - mid) * side) } else { outline.clone() };
-        if part.len() < 3 {
-            continue;
-        }
-        let normal = if pitched {
-            let slope = (ridge - eave) / half * side;
-            Vec3::new(across.0 * slope, 1.0, across.1 * slope).normalize()
-        } else {
-            Vec3::Y
-        };
-        for [a, b, c] in triangulate(&part) {
-            let p = |q: (f32, f32)| Vec3::new(q.0, height(q), q.1);
-            mesh.tri(1, [p(part[a]), p(part[b]), p(part[c])], [normal; 3], roof);
-        }
-    }
-}
-
-/// The polygon's part where side(p) >= 0 (Sutherland-Hodgman).
-fn clip_half(poly: &[(f32, f32)], side: &dyn Fn((f32, f32)) -> f32) -> Vec<(f32, f32)> {
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        let (sa, sb) = (side(a), side(b));
-        if sa >= 0.0 {
-            out.push(a);
-        }
-        if (sa >= 0.0) != (sb >= 0.0) {
-            let t = sa / (sa - sb);
-            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-        }
-    }
-    out
-}
-
-/// A simple polygon's triangles by ear clipping, either winding; a fan if
-/// it is too tangled to clip.
-fn triangulate(poly: &[(f32, f32)]) -> Vec<[usize; 3]> {
-    let n = poly.len();
-    let area: f32 = (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum();
-    let sign = area.signum();
-    let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    let mut left: Vec<usize> = (0..n).collect();
-    let mut out = Vec::with_capacity(n);
-    let mut guard = 0;
-    while left.len() > 3 && guard < n * n {
-        guard += 1;
-        let m = left.len();
-        let mut clipped = false;
-        for i in 0..m {
-            let (ia, ib, ic) = (left[(i + m - 1) % m], left[i], left[(i + 1) % m]);
-            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
-            if cross(a, b, c) * sign <= 1e-6 {
-                continue;
-            }
-            let inside = left.iter().any(|&j| {
-                if j == ia || j == ib || j == ic {
-                    return false;
-                }
-                let p = poly[j];
-                cross(a, b, p) * sign > 0.0 && cross(b, c, p) * sign > 0.0 && cross(c, a, p) * sign > 0.0
-            });
-            if !inside {
-                out.push([ia, ib, ic]);
-                left.remove(i);
-                clipped = true;
-                break;
+/// The scene's buildings, their walls and roofs a mesh per BUILDING_TILE square.
+fn build_buildings(renderer: &mut Renderer, meshes: &mut Vec<u32>) -> Result<(), String> {
+    let (scene, ground) = (scene(), ground());
+    let mut tiles = std::collections::BTreeMap::<[i32; 2], Mesh>::new();
+    for (building, paint) in scene.scenery.buildings.iter().zip(&scene.paints) {
+        let [low, high] = building.bounds();
+        let mesh = tiles.entry([0, 1].map(|a| ((low[a] + high[a]) / 2.0 / BUILDING_TILE).floor() as i32)).or_default();
+        let raised = building.raise(&ground);
+        let roof = Vec3::from_array(ROOF_PALETTE[paint.roof].map(f32::from)) / 255.0;
+        for (material, triangles, color) in [(0, raised.walls, WALLS[paint.wall % WALLS.len()]), (1, raised.roof, roof)] {
+            for corners in triangles {
+                let normal = Vec3::from_array(normal_of(corners)).normalize();
+                mesh.tri(material, corners.map(Vec3::from_array), [normal; 3], color);
             }
         }
-        if !clipped {
-            break;
-        }
     }
-    if left.len() >= 3 {
-        for i in 1..left.len() - 1 {
-            out.push([left[0], left[i], left[i + 1]]);
-        }
+    let surface = |roughness| Material { roughness, double_sided: true, ..Default::default() };
+    for mesh in tiles.into_values() {
+        meshes.push(mesh.upload(renderer, &[surface(0.9), surface(0.75)])?);
     }
-    out
+    Ok(())
 }
 
 /// The water map's shares, 0 to 1, blurred over about SHORE_SOFTEN metres
@@ -721,7 +521,7 @@ fn triangulate(poly: &[(f32, f32)]) -> Vec<[usize; 3]> {
 /// through them shows as ragged banks, melt away, while a river many cells
 /// wide keeps its edge where it was, the half-share line of a straight bank
 /// staying put under a symmetric blur.
-fn smooth_share(water: &ForestMap) -> Vec<f32> {
+fn smooth_share(water: &ShareMap) -> Vec<f32> {
     const SHORE_SOFTEN: f32 = 15.0;
     let n = water.size;
     let radius = ((SHORE_SOFTEN / water.cell) / 1.5).round().max(1.0) as usize;
@@ -753,7 +553,7 @@ fn smooth_share(water: &ForestMap) -> Vec<f32> {
 /// the wet cells as far again, plus WATER_DEPTH. Each wet cell lies within
 /// reach of every cell averaged, so the level is never under its own ground.
 /// Dry cells next to water take their wet neighbours' level, for the shore.
-fn water_level(water: &ForestMap, wet: &dyn Fn(usize, usize) -> bool, ground: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
+fn water_level(water: &ShareMap, wet: &dyn Fn(usize, usize) -> bool, ground: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
     let n = water.size;
     let reach = (WATER_LEVEL_REACH / water.cell).round() as usize;
     let mut top = vec![f32::NEG_INFINITY; n * n];
@@ -803,68 +603,71 @@ fn water_level(water: &ForestMap, wet: &dyn Fn(usize, usize) -> bool, ground: &d
     level
 }
 
-/// The species tools/build_trees.py makes, as assets/trees names them.
-const SPECIES: [&str; 4] = ["spruce", "larch", "pine", "beech"];
 /// Within this many metres of the eye a tree is its real model; just past it
 /// (`impostor_model_fade`) that fades into its impostor.
 const TREE_NEAR: f32 = 180.0;
-/// The impostors' tiles, metres: a mesh each, culled whole.
+/// The impostors' tiles, metres: a mesh each, culled whole, so a shadow page
+/// draws only the trees over it.
 const FOREST_TILE: f32 = 1000.0;
-/// The real trees are found by cells this wide.
-const TREE_CELL: f32 = 100.0;
+/// The models' height, metres, and how far their feet reach into the ground.
+const TREE_HEIGHT: f32 = 20.0;
+const TREE_SUNK: f32 = 0.4;
+/// A swaying tree's trunk turns at this many joints over the one at its foot.
+const TREE_JOINTS: usize = 8;
+/// How far a hard struck tree's branches shake, radians, the swing in rad/s
+/// that shakes them so far, and how fast they do, rad/s.
+const SHAKE: f32 = 0.05;
+const SHAKEN_BY: f32 = 3.0;
+const SHAKE_RATE: f32 = 32.0;
 
-/// One tree: where it stands, its size against the model's, its turn about
-/// the vertical and its species.
-struct Tree {
+/// One tree as it is drawn.
+struct Drawn {
     base: Vec3,
     /// The middle of its crown, where its impostor stands.
     middle: Vec3,
+    /// Its size against the model's.
     scale: f32,
-    turn: f32,
-    species: usize,
-    /// Its shade of its species' colour, sRGB.
-    tint: f32,
 }
 
-/// The woods: every tree, drawn near as its species' model and far as
-/// impostor tiles.
+/// The scene's trees, drawn near as their species' models and far as impostor
+/// tiles.
 pub(crate) struct Forest {
-    trees: Vec<Tree>,
-    /// The trees by TREE_CELL cell.
-    cells: std::collections::HashMap<(i32, i32), Vec<u32>>,
-    /// Per species, its model's mesh.
-    models: [u32; 4],
+    /// What it was planted from: the menu's valley still draws once a place is
+    /// open.
+    scene: &'static Scene,
+    /// In the scenery's order.
+    trees: Vec<Drawn>,
+    /// Per species, its model's mesh, and the same with joints up its trunk.
+    models: Vec<u32>,
+    bendy: Vec<u32>,
     tiles: Vec<u32>,
     /// Holds the impostor atlases the tiles draw with.
     _atlases: Option<cheet_renderer::AssetMesh>,
 }
 
 impl Forest {
-    /// The trees on the forest map, their species by height above the
-    /// valley: broadleaf and pine low down, spruce on the slopes, larch up to
-    /// the tree line. Dense near the airfield, sparser and taller further out.
-    fn grow(renderer: &mut Renderer, forest: &ForestMap) -> Result<Self, String> {
+    fn plant(renderer: &mut Renderer) -> Result<Self, String> {
         let dir = std::path::Path::new("assets/trees");
         let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e} (run tools/build_trees.py)", dir.join(name).display()));
         let info: serde_json::Value = serde_json::from_slice(&read("trees.json")?).map_err(|e| e.to_string())?;
         let decode = |name: &str| cheet_scene::cheetmesh::decode(&read(name)?, &mut |name| Err(format!("no library {name}")));
-        let mut models = [0; 4];
-        for (k, name) in SPECIES.iter().enumerate() {
-            let mesh = decode(&format!("{name}.cheetmesh"))?.upload(renderer)?.untraced();
-            models[k] = crate::assets::next_mesh_id();
-            renderer.set_instance_mesh(models[k], mesh)?;
+        let (mut models, mut bendy, mut shapes) = (Vec::new(), Vec::new(), Vec::new());
+        for name in SPECIES {
+            let tree = decode(&format!("{name}.cheetmesh"))?;
+            let model = tree.upload(renderer)?.untraced();
+            let jointed = tree.upload(renderer)?.untraced().sharing_materials(&model)?;
+            let [still, bends] = [crate::assets::next_mesh_id(), crate::assets::next_mesh_id()];
+            renderer.set_instance_mesh(still, model)?;
+            renderer.set_instance_mesh(bends, jointed)?;
+            let joints: Vec<SkinVertex> = tree.vertices.iter().map(|v| joints_at(v.position[1])).collect();
+            renderer.set_mesh_skin(bends, &joints, TREE_JOINTS + 1)?;
+            models.push(still);
+            bendy.push(bends);
+            let number = |value: &serde_json::Value| value.as_f64().map(|v| v as f32).ok_or(format!("trees.json: no shape of {name}"));
+            let centre = &info[name]["centre"];
+            shapes.push((Vec3::new(number(&centre[0])?, number(&centre[1])?, number(&centre[2])?), number(&info[name]["radius"])?));
         }
         let impostors = SPECIES.iter().map(|name| decode(&format!("{name}-impostor.cheetmesh"))).collect::<Result<Vec<_>, _>>()?;
-        let shape = |k: usize| -> (Vec3, f32) {
-            let s = &info[SPECIES[k]];
-            let c = |i: usize| s["centre"][i].as_f64().unwrap_or(0.0) as f32;
-            (Vec3::new(c(0), c(1), c(2)), s["radius"].as_f64().unwrap_or(10.0) as f32)
-        };
-        let valley = ground_height(0.0, 0.0);
-        let mut trees = Vec::new();
-        let tiles_across = (2.0 * forest.half / FOREST_TILE) as i32;
-        let mut tile_meshes = Vec::new();
-        let mut template: Option<cheet_renderer::AssetMesh> = None;
         let impostor_materials = |textured: bool| -> Result<Vec<Material>, String> {
             impostors
                 .iter()
@@ -883,112 +686,111 @@ impl Forest {
                 })
                 .collect()
         };
-        let spacing_at = |far: f32| 11.0 + 13.0 * far.min(1.0);
-        for tz in 0..tiles_across {
-            for tx in 0..tiles_across {
-                let (x0, z0) = (tx as f32 * FOREST_TILE - forest.half, tz as f32 * FOREST_TILE - forest.half);
-                let centre = Vec3::new(x0 + FOREST_TILE * 0.5, 0.0, z0 + FOREST_TILE * 0.5);
-                let far = (centre.length() - 3_000.0).max(0.0) / 5_000.0;
-                let spacing = spacing_at(far);
-                let steps = (FOREST_TILE / spacing) as i32;
-                let mut mesh = Mesh::default();
-                for iz in 0..steps {
-                    for ix in 0..steps {
-                        let (gx, gz) = (tx * 1000 + ix, tz * 1000 + iz);
-                        let jitter = |seed| (hash(gx, gz, seed) - 0.5) * spacing;
-                        let x = x0 + (ix as f32 + 0.5) * spacing + jitter(3);
-                        let z = z0 + (iz as f32 + 0.5) * spacing + jitter(5);
-                        if hash(gx, gz, 7) >= forest.density(x, z) {
-                            continue;
-                        }
-                        let ground = ground_height(x, z);
-                        let above = ground - valley;
-                        let roll = hash(gx, gz, 23);
-                        let species = if above < 150.0 {
-                            if roll < 0.45 { 3 } else if roll < 0.8 { 0 } else { 2 }
-                        } else if above < 700.0 {
-                            if roll < 0.7 { 0 } else if roll < 0.85 { 1 } else { 2 }
-                        } else if roll < 0.45 {
-                            1
-                        } else if roll < 0.8 {
-                            0
-                        } else {
-                            2
-                        };
-                        let tall = (14.0 + 14.0 * hash(gx, gz, 11)) * (1.0 + 0.4 * far.min(1.0));
-                        let (base, scale, turn) = (Vec3::new(x, ground - 0.4, z), tall / 20.0, hash(gx, gz, 19) * TAU);
-                        let turned = Quat::from_rotation_y(turn);
-                        // The impostor: every corner at the crown's centre, its UV
-                        // the corner's signed half-size, which the shader turns
-                        // toward the view, and its tangent the tree's own X.
-                        let (c, r) = shape(species);
-                        let middle = base + turned * c * scale;
-                        let half = r * scale;
-                        let tint = 0.85 + 0.15 * hash(gx, gz, 17);
-                        let corner = |sx: f32, sy: f32| AssetVertex {
-                            position: middle.to_array(),
-                            normal: [0.0, 1.0, 0.0],
-                            color: [tint; 3],
-                            material: 0.0,
-                            uv: [sx * half, sy * half],
-                            tangent: (turned * Vec3::X).extend(1.0).to_array(),
-                        };
-                        if mesh.parts.len() < SPECIES.len() {
-                            mesh.parts.resize_with(SPECIES.len(), Vec::new);
-                        }
-                        let part = &mut mesh.parts[species];
-                        part.extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)]);
-                        part.extend([corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
-                        trees.push(Tree { base, middle, scale, turn, species, tint });
-                    }
-                }
-                if mesh.parts.iter().all(Vec::is_empty) {
-                    continue;
-                }
-                // The atlases upload once, with the first tile; the others
-                // draw with its materials.
-                let (vertices, indices, ranges) = mesh.flatten();
-                if template.is_none() {
-                    template = Some(renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(true)?)?.untraced());
-                }
-                let first = template.as_ref().expect("made above");
-                let gpu = renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(false)?)?.untraced().sharing_materials(first)?;
-                let id = crate::assets::next_mesh_id();
-                renderer.set_instance_mesh(id, gpu)?;
-                tile_meshes.push(id);
+        let (scene, ground) = (scene(), ground());
+        let mut trees = Vec::with_capacity(scene.looks.len());
+        let mut tiles = std::collections::BTreeMap::<[i32; 2], Mesh>::new();
+        for (tree, look) in scene.scenery.trees.iter().zip(&scene.looks) {
+            let base = Vec3::from_array(tree.root(&ground)) - Vec3::Y * TREE_SUNK;
+            let (scale, turned) = (tree.height / TREE_HEIGHT, Quat::from_rotation_y(look.turn));
+            // The impostor: every corner at the crown's centre, its UV
+            // the corner's signed half-size, which the shader turns
+            // toward the view, and its tangent the tree's own X.
+            let (centre, radius) = shapes[tree.kind];
+            let (middle, half) = (base + turned * centre * scale, radius * scale);
+            let corner = |sx: f32, sy: f32| AssetVertex {
+                position: middle.to_array(),
+                normal: [0.0, 1.0, 0.0],
+                color: [look.tint; 3],
+                material: 0.0,
+                uv: [sx * half, sy * half],
+                tangent: (turned * Vec3::X).extend(1.0).to_array(),
+            };
+            let mesh = tiles.entry(tree.at.map(|v| (v / FOREST_TILE).floor() as i32)).or_default();
+            mesh.parts.resize_with(SPECIES.len(), Vec::new);
+            let part = &mut mesh.parts[tree.kind];
+            part.extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)]);
+            part.extend([corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
+            trees.push(Drawn { base, middle, scale });
+        }
+        // The atlases upload once, with the first tile; the others draw with
+        // its materials.
+        let mut template: Option<cheet_renderer::AssetMesh> = None;
+        let mut ids = Vec::with_capacity(tiles.len());
+        for mesh in tiles.into_values() {
+            let (vertices, indices, ranges) = mesh.flatten();
+            if template.is_none() {
+                template = Some(renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(true)?)?.untraced());
             }
+            let first = template.as_ref().expect("made above");
+            let gpu = renderer.create_asset_mesh(&vertices, &indices, &ranges, &impostor_materials(false)?)?.untraced().sharing_materials(first)?;
+            let id = crate::assets::next_mesh_id();
+            renderer.set_instance_mesh(id, gpu)?;
+            ids.push(id);
         }
-        let mut cells: std::collections::HashMap<(i32, i32), Vec<u32>> = std::collections::HashMap::new();
-        for (i, t) in trees.iter().enumerate() {
-            cells.entry(((t.base.x / TREE_CELL).floor() as i32, (t.base.z / TREE_CELL).floor() as i32)).or_default().push(i as u32);
-        }
-        Ok(Self { trees, cells, models, tiles: tile_meshes, _atlases: template })
+        Ok(Self { scene, trees, models, bendy, tiles: ids, _atlases: template })
     }
 
     /// The impostor tiles, and the real trees near the eye, shifted as
     /// the world is.
-    fn instances(&self, aircraft: Vec3, eye: Vec3, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
+    fn instances(&self, aircraft: Vec3, eye: Vec3, sways: &[Sway], time: f32, transform: [f32; 16], out: &mut Vec<AssetInstance>) {
         out.extend(self.tiles.iter().map(|&mesh| AssetInstance::new(mesh, transform)));
-        let reach = (TREE_NEAR * (1.0 + cheet_renderer::IMPOSTOR_FADE) / TREE_CELL).ceil() as i32 + 1;
-        let (cx, cz) = ((eye.x / TREE_CELL).floor() as i32, (eye.z / TREE_CELL).floor() as i32);
-        for z in cz - reach..=cz + reach {
-            for x in cx - reach..=cx + reach {
-                let Some(list) = self.cells.get(&(x, z)) else { continue };
-                for &i in list {
-                    let t = &self.trees[i as usize];
-                    let fade = cheet_renderer::impostor_model_fade(TREE_NEAR, t.middle.distance(eye));
-                    if fade <= 0.0 {
-                        continue;
-                    }
-                    let m = Mat4::from_scale_rotation_translation(Vec3::splat(t.scale), Quat::from_rotation_y(t.turn), t.base - aircraft);
-                    // An instance's tint is linear, the impostor's vertex colour sRGB.
-                    let shade = ((t.tint + 0.055) / 1.055).powf(2.4);
-                    out.push(AssetInstance { tint: [shade, shade, shade, 1.0], fade, ..AssetInstance::new(self.models[t.species], m.to_cols_array()) });
-                }
+        let scene = self.scene;
+        let bent: std::collections::BTreeMap<u32, &Sway> = sways.iter().map(|sway| (sway.tree, sway)).collect();
+        for index in scene.scenery.trees_near([eye.x, eye.z], TREE_NEAR * (1.0 + cheet_renderer::IMPOSTOR_FADE)) {
+            let (drawn, look) = (&self.trees[index as usize], scene.looks[index as usize]);
+            let fade = cheet_renderer::impostor_model_fade(TREE_NEAR, drawn.middle.distance(eye));
+            if fade <= 0.0 {
+                continue;
             }
+            let tree = &scene.scenery.trees[index as usize];
+            let kind = tree.kind;
+            let (mesh, palette) = match bent.get(&index) {
+                Some(sway) => (self.bendy[kind], bend(sway, tree.height, look.turn, time)),
+                None => (self.models[kind], Vec::new()),
+            };
+            let m = Mat4::from_scale_rotation_translation(Vec3::splat(drawn.scale), Quat::from_rotation_y(look.turn), drawn.base - aircraft);
+            // An instance's tint is linear, the impostor's vertex colour sRGB.
+            let shade = ((look.tint + 0.055) / 1.055).powf(2.4);
+            out.push(AssetInstance { tint: [shade, shade, shade, 1.0], fade, palette, ..AssetInstance::new(mesh, m.to_cols_array()) });
         }
     }
 }
+
+/// The two joints a tree's vertex `y` up its model hangs between.
+fn joints_at(y: f32) -> SkinVertex {
+    let up = (y / TREE_HEIGHT).clamp(0.0, 1.0) * TREE_JOINTS as f32;
+    let below = (up as usize).min(TREE_JOINTS - 1);
+    let share = up - below as f32;
+    SkinVertex { joints: [below as u16, below as u16 + 1, 0, 0], weights: [1.0 - share, share, 0.0, 0.0] }
+}
+
+/// A swaying tree's joints, in the model's space, which stands turned `turn`:
+/// each turned about the foot by its height's share of the lean, as
+/// [`Sway::point`] has the trunk collide. The branches shake around it, each
+/// joint's in its own time, and less as the swing of the tree, `height` tall,
+/// dies down.
+fn bend(sway: &Sway, height: f32, turn: f32, time: f32) -> Vec<[f32; 16]> {
+    let [x, z] = sway.lean;
+    let about = Quat::from_rotation_y(-turn) * Vec3::new(z, 0.0, -x);
+    // As fast as it swings through the upright, which holds while it slows
+    // toward either side.
+    let [vx, vz] = sway.rate;
+    let swing = (vx * vx + vz * vz + STIFFNESS / height * (x * x + z * z)).sqrt();
+    let shake = SHAKE * (swing / SHAKEN_BY).min(1.0).powi(2);
+    (0..=TREE_JOINTS)
+        .map(|joint| {
+            let share = joint as f32 / TREE_JOINTS as f32;
+            let phase = time * SHAKE_RATE + sway.tree as f32 % 7.0 + joint as f32 * 2.4;
+            // Round the trunk, and up and down about where they grow from it,
+            // so the trunk itself stays where it collides.
+            let turned = Vec3::new((phase * 1.3).sin() * 0.5, phase.sin(), (phase * 0.8).cos() * 0.5) * shake * share;
+            let grown = Vec3::Y * share * TREE_HEIGHT;
+            let shaken = Mat4::from_translation(grown) * Mat4::from_quat(Quat::from_scaled_axis(turned)) * Mat4::from_translation(-grown);
+            (Mat4::from_quat(Quat::from_scaled_axis(about * share)) * shaken).to_cols_array()
+        })
+        .collect()
+}
+
 /// What grows at (`x`, `z`), as the ground's colour.
 fn land_color(x: f32, z: f32) -> Vec3 {
     let height = ground_height(x, z);
@@ -1014,16 +816,6 @@ fn land_color(x: f32, z: f32) -> Vec3 {
     let crops = [MEADOW, PASTURE, WHEAT, BARLEY, SOIL, MEADOW, PASTURE, RAPESEED];
     let crop = crops[(hash(fx, fz, 3) * crops.len() as f32) as usize % crops.len()];
     crop * (0.92 + 0.12 * hash(fx, fz, 5))
-}
-
-/// Woods: on the hills, and in patches across the lowland.
-fn is_forest(x: f32, z: f32) -> bool {
-    if field_distance(x, z) < 250.0 || lake_distance(x, z) < 1.2 {
-        return false;
-    }
-    let patches = fbm(x / 1_700.0 + 40.0, z / 1_700.0 - 13.0, 3);
-    let height = ground_height(x, z);
-    patches > 0.22 - (height / 400.0).clamp(0.0, 0.5) && height < 480.0
 }
 
 fn build_terrain(mesh: &mut Mesh) {
@@ -1062,123 +854,6 @@ fn build_lake(mesh: &mut Mesh) {
     for i in 0..sides {
         mesh.tri(1, [centre, rim(i + 1), rim(i)], [Vec3::Y; 3], Vec3::ONE);
     }
-}
-
-fn build_forest(mesh: &mut Mesh) {
-    let steps = (TREE_RADIUS / TREE_SPACING) as i32;
-    for iz in -steps..=steps {
-        for ix in -steps..=steps {
-            let jitter = |seed| (hash(ix, iz, seed) - 0.5) * TREE_SPACING * 0.9;
-            let (x, z) = (ix as f32 * TREE_SPACING + jitter(11), iz as f32 * TREE_SPACING + jitter(13));
-            if x * x + (z + 600.0) * (z + 600.0) > TREE_RADIUS * TREE_RADIUS || !is_forest(x, z) {
-                continue;
-            }
-            if hash(ix, iz, 19) < 0.18 {
-                continue; // Clearings.
-            }
-            let base = Vec3::new(x, ground_height(x, z) - 0.5, z);
-            let tall = 9.0 + 9.0 * hash(ix, iz, 23);
-            let conifer = hash(ix, iz, 29) < 0.6;
-            let color = if conifer { CONIFER } else { BROADLEAF } * (0.85 + 0.3 * hash(ix, iz, 31));
-            let (radius, apex) = if conifer { (tall * 0.28, tall) } else { (tall * 0.42, tall * 0.85) };
-            push_tree(mesh, base, radius, apex, hash(ix, iz, 37) * TAU, color);
-        }
-    }
-}
-
-/// A tree as a six-sided cone, its skirt a little off the ground.
-fn push_tree(mesh: &mut Mesh, base: Vec3, radius: f32, height: f32, turn: f32, color: Vec3) {
-    let sides = 6;
-    let top = base + Vec3::Y * height;
-    let skirt = base + Vec3::Y * (height * 0.18);
-    let ring = |i: usize| {
-        let a = turn + TAU * i as f32 / sides as f32;
-        skirt + Vec3::new(a.cos() * radius, 0.0, a.sin() * radius)
-    };
-    for i in 0..sides {
-        let (p, q) = (ring(i), ring(i + 1));
-        // Cone normals lean out, so the crown shades round.
-        let out = |v: Vec3| ((v - skirt).normalize() * 0.8 + Vec3::Y * 0.6).normalize();
-        mesh.tri(0, [top, q, p], [(out(p) + out(q)).normalize(), out(q), out(p)], color);
-        mesh.flat(0, [skirt, p, q], color * 0.6);
-    }
-    // The trunk under the skirt.
-    let trunk = Vec3::new(0.30, 0.22, 0.15);
-    let w = radius * 0.12;
-    for (a, b) in [(Vec3::X, Vec3::Z), (Vec3::Z, -Vec3::X), (-Vec3::X, -Vec3::Z), (-Vec3::Z, Vec3::X)] {
-        mesh.quad(0, [base + (a + b) * w, base + (a - b) * w, skirt + (a - b) * w, skirt + (a + b) * w], trunk);
-    }
-}
-
-fn build_villages(mesh: &mut Mesh) {
-    for (v, &((cx, cz), houses)) in VILLAGES.iter().enumerate() {
-        let v = v as i32;
-        // Houses along a main street and its side lanes, facing them.
-        let street = hash(v, 0, 41) * TAU;
-        let along = Vec3::new(street.cos(), 0.0, street.sin());
-        let across = Vec3::new(-along.z, 0.0, along.x);
-        for h in 0..houses as i32 {
-            let lane = (h % 4) - 2;
-            let slot = (h / 4) - (houses as i32 / 8);
-            let spot = Vec3::new(cx, 0.0, cz)
-                + along * (slot as f32 * 26.0 + (hash(v, h, 43) - 0.5) * 8.0)
-                + across * (lane as f32 * 34.0 + 17.0 + (hash(v, h, 47) - 0.5) * 6.0);
-            if lake_distance(spot.x, spot.z) < 1.3 || field_distance(spot.x, spot.z) < 120.0 {
-                continue;
-            }
-            let ground = ground_height(spot.x, spot.z);
-            let size = Vec3::new(9.0 + 5.0 * hash(v, h, 53), 3.0 + 3.0 * hash(v, h, 59), 7.0 + 3.0 * hash(v, h, 61));
-            let wall = WALLS[(hash(v, h, 67) * 4.0) as usize % 4];
-            let roof = ROOFS[(hash(v, h, 71) * 3.0) as usize % 3];
-            push_house(mesh, Vec3::new(spot.x, ground - 0.5, spot.z), street, size, wall, roof);
-        }
-        // A church at the centre.
-        let ground = ground_height(cx, cz);
-        let base = Vec3::new(cx, ground - 0.5, cz);
-        push_house(mesh, base, street, Vec3::new(22.0, 9.0, 11.0), WALLS[2], ROOFS[2]);
-        let tower = base + along * 13.0;
-        push_box(mesh, tower + Vec3::Y * 12.0, Vec3::new(3.0, 12.5, 3.0), street, WALLS[2]);
-        let spire = tower + Vec3::Y * 24.0;
-        for i in 0..4 {
-            let a = street + TAU * i as f32 / 4.0 + TAU / 8.0;
-            let b = a + TAU / 4.0;
-            let corner = |t: f32| spire + Vec3::new(t.cos(), 0.0, t.sin()) * 4.2;
-            mesh.flat(0, [spire + Vec3::Y * 13.0, corner(b), corner(a)], ROOFS[2]);
-        }
-    }
-}
-
-/// A box turned `yaw` about its centre's vertical.
-fn push_box(mesh: &mut Mesh, centre: Vec3, half: Vec3, yaw: f32, color: Vec3) {
-    let r = Quat::from_rotation_y(-yaw);
-    let p = |x: f32, y: f32, z: f32| centre + r * Vec3::new(x * half.x, y * half.y, z * half.z);
-    let faces = [
-        [p(1., -1., -1.), p(1., 1., -1.), p(1., 1., 1.), p(1., -1., 1.)],
-        [p(-1., -1., 1.), p(-1., 1., 1.), p(-1., 1., -1.), p(-1., -1., -1.)],
-        [p(-1., -1., 1.), p(1., -1., 1.), p(1., 1., 1.), p(-1., 1., 1.)],
-        [p(1., -1., -1.), p(-1., -1., -1.), p(-1., 1., -1.), p(1., 1., -1.)],
-        [p(-1., 1., -1.), p(-1., 1., 1.), p(1., 1., 1.), p(1., 1., -1.)],
-    ];
-    for face in faces {
-        mesh.quad(0, face, color);
-    }
-}
-
-/// A house: walls and a gabled roof along its length.
-fn push_house(mesh: &mut Mesh, base: Vec3, yaw: f32, size: Vec3, wall: Vec3, roof: Vec3) {
-    let half = Vec3::new(size.x * 0.5, size.y * 0.5 + 0.25, size.z * 0.5);
-    push_box(mesh, base + Vec3::Y * half.y, half, yaw, wall);
-    let r = Quat::from_rotation_y(-yaw);
-    let eave = base.y + size.y + 0.5;
-    let p = |x: f32, y: f32, z: f32| Vec3::new(base.x, 0.0, base.z) + r * Vec3::new(x, 0.0, z) + Vec3::Y * y;
-    let (hx, hz, over) = (half.x + 0.4, half.z + 0.5, 0.0);
-    let ridge = eave + size.z * 0.45;
-    let [fl, fr, bl, br] = [p(-hx, eave, hz + over), p(hx, eave, hz), p(-hx, eave, -hz), p(hx, eave, -hz)];
-    let [rl, rr] = [p(-hx, ridge, 0.0), p(hx, ridge, 0.0)];
-    mesh.quad(0, [fl, fr, rr, rl], roof);
-    mesh.quad(0, [br, bl, rl, rr], roof);
-    mesh.flat(0, [bl, fl, rl], wall);
-    mesh.flat(0, [fr, br, rr], wall);
 }
 
 fn build_roads(mesh: &mut Mesh) {

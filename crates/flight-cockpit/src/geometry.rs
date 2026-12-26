@@ -7,6 +7,7 @@
 
 use crate::instruments::{GaugeReadouts, DEG};
 use cheet_renderer::Vertex;
+use flight_core::scenery::{HANGARS, TOWER};
 use flight_core::{ControlInput, Instruments};
 use glam::{Quat, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
@@ -2103,20 +2104,20 @@ pub fn build_world_side_objects(out: &mut Vec<Vertex>, pose: Pose) {
     }
 
     // Hangars arranged in two rows on either side of the runway.
-    // (x, z, width, depth, wall_height, roof_height, yaw, wall_color, roof_color)
-    let hangars: [(f32, f32, f32, f32, f32, f32, f32, Vec3, Vec3); 10] = [
-        (86.0, 30.0, 26.0, 34.0, 8.0, 3.2, -PI * 0.5, Vec3::new(0.55, 0.56, 0.55), Vec3::new(0.25, 0.27, 0.30)),
-        (92.0, -210.0, 32.0, 40.0, 9.5, 3.5, -PI * 0.5, Vec3::new(0.61, 0.57, 0.49), Vec3::new(0.40, 0.21, 0.15)),
-        (84.0, -520.0, 24.0, 30.0, 7.5, 3.0, -PI * 0.5, Vec3::new(0.48, 0.52, 0.55), Vec3::new(0.22, 0.30, 0.24)),
-        (96.0, -900.0, 36.0, 44.0, 10.5, 4.0, -PI * 0.5, Vec3::new(0.50, 0.51, 0.53), Vec3::new(0.25, 0.27, 0.30)),
-        (88.0, -1230.0, 26.0, 32.0, 8.0, 3.0, -PI * 0.5, Vec3::new(0.57, 0.55, 0.51), Vec3::new(0.38, 0.20, 0.15)),
-        (-92.0, -80.0, 30.0, 38.0, 9.0, 3.4, PI * 0.5, Vec3::new(0.60, 0.57, 0.50), Vec3::new(0.27, 0.29, 0.31)),
-        (-86.0, -380.0, 24.0, 30.0, 7.5, 3.0, PI * 0.5, Vec3::new(0.53, 0.54, 0.54), Vec3::new(0.22, 0.30, 0.24)),
-        (-96.0, -720.0, 34.0, 42.0, 10.0, 3.8, PI * 0.5, Vec3::new(0.48, 0.52, 0.55), Vec3::new(0.25, 0.27, 0.30)),
-        (-88.0, -1080.0, 28.0, 34.0, 8.5, 3.2, PI * 0.5, Vec3::new(0.60, 0.56, 0.48), Vec3::new(0.40, 0.21, 0.15)),
-        (-90.0, -1320.0, 22.0, 28.0, 7.0, 2.8, PI * 0.5, Vec3::new(0.55, 0.56, 0.55), Vec3::new(0.25, 0.27, 0.30)),
+    // Their walls' and roofs' colours.
+    let colors: [(Vec3, Vec3); HANGARS.len()] = [
+        (Vec3::new(0.55, 0.56, 0.55), Vec3::new(0.25, 0.27, 0.30)),
+        (Vec3::new(0.61, 0.57, 0.49), Vec3::new(0.40, 0.21, 0.15)),
+        (Vec3::new(0.48, 0.52, 0.55), Vec3::new(0.22, 0.30, 0.24)),
+        (Vec3::new(0.50, 0.51, 0.53), Vec3::new(0.25, 0.27, 0.30)),
+        (Vec3::new(0.57, 0.55, 0.51), Vec3::new(0.38, 0.20, 0.15)),
+        (Vec3::new(0.60, 0.57, 0.50), Vec3::new(0.27, 0.29, 0.31)),
+        (Vec3::new(0.53, 0.54, 0.54), Vec3::new(0.22, 0.30, 0.24)),
+        (Vec3::new(0.48, 0.52, 0.55), Vec3::new(0.25, 0.27, 0.30)),
+        (Vec3::new(0.60, 0.56, 0.48), Vec3::new(0.40, 0.21, 0.15)),
+        (Vec3::new(0.55, 0.56, 0.55), Vec3::new(0.25, 0.27, 0.30)),
     ];
-    for (x, z, width, depth, wall_height, roof_height, yaw, wall_color, roof_color) in hangars {
+    for ((x, z, width, depth, wall_height, roof_height, yaw), (wall_color, roof_color)) in HANGARS.into_iter().zip(colors) {
         let local = pose.then(&Pose::new(Vec3::new(x, 0.0, z), Quat::from_rotation_y(yaw)));
         push_hangar(
             out,
@@ -2280,50 +2281,13 @@ pub fn build_world_airport_landmarks(out: &mut Vec<Vertex>, pose: Pose) {
     push_ground_rect(out, pose, 115.0, 180.0, -480.0, 80.0, 0.022, C_CONCRETE * 0.88);
     push_ground_rect(out, pose, 32.0, 115.0, -368.0, -352.0, 0.022, C_TAXIWAY);
 
-    let tx = 135.0;
-    let tz = -300.0;
-    let base = 0.022;
-    push_box(
-        out,
-        pose,
-        Vec3::new(tx, base + 0.35, tz),
-        Vec3::new(4.2, 0.35, 4.2),
-        C_CONCRETE * 0.8,
-    );
-    let shaft_bottom = base + 0.7;
-    let shaft_top = 34.0;
-    push_box(
-        out,
-        pose,
-        Vec3::new(tx, (shaft_bottom + shaft_top) * 0.5, tz),
-        Vec3::new(2.2, (shaft_top - shaft_bottom) * 0.5, 2.2),
-        C_TOWER_SHAFT,
-    );
-    let cab_bottom = shaft_top;
-    let cab_top = 39.5;
-    push_box(
-        out,
-        pose,
-        Vec3::new(tx, (cab_bottom + cab_top) * 0.5, tz),
-        Vec3::new(4.4, (cab_top - cab_bottom) * 0.5, 4.4),
-        C_TOWER_GLASS,
-    );
-    let roof_bottom = cab_top;
-    let roof_top = 40.5;
-    push_box(
-        out,
-        pose,
-        Vec3::new(tx, (roof_bottom + roof_top) * 0.5, tz),
-        Vec3::new(5.2, (roof_top - roof_bottom) * 0.5, 5.2),
-        C_TOWER_ROOF,
-    );
-    push_box(
-        out,
-        pose,
-        Vec3::new(tx, roof_top + 0.8, tz),
-        Vec3::new(0.4, 0.8, 0.4),
-        C_RED,
-    );
+    // The control tower, on its plinth and with its beacon.
+    let [shaft, _, roof] = TOWER.map(|(centre, half)| (Vec3::from_array(centre), Vec3::from_array(half)));
+    push_box(out, pose, shaft.0.with_y(0.372), Vec3::new(4.2, 0.35, 4.2), C_CONCRETE * 0.8);
+    for ((centre, half), color) in TOWER.into_iter().zip([C_TOWER_SHAFT, C_TOWER_GLASS, C_TOWER_ROOF]) {
+        push_box(out, pose, Vec3::from_array(centre), Vec3::from_array(half), color);
+    }
+    push_box(out, pose, roof.0 + Vec3::Y * (roof.1.y + 0.8), Vec3::new(0.4, 0.8, 0.4), C_RED);
 }
 
 /// Appends a low-poly pyramid/peak rising from a rotated elliptical base.

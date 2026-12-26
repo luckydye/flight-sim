@@ -10,10 +10,12 @@
 
 pub mod level;
 mod model;
+pub mod scenery;
 pub mod terrain;
 pub mod weather;
 
 use cheet_core::flight::FlightControls;
+use cheet_core::sway::Sway;
 use cheet_core::vehicle::{self, Control};
 use cheet_core::{Game, Input, Player, Prop, State};
 use glam::{Quat, Vec3};
@@ -385,6 +387,14 @@ impl FlightSim {
     /// Every aircraft but this pilot's own.
     pub fn others(&self, share: f32) -> Vec<Shown> {
         (0..self.game.state.props.len()).filter(|&index| index != self.aircraft).map(|index| self.shown(index, share)).collect()
+    }
+
+    /// The trees out of rest, `share` of the way from the last tick to this
+    /// one: as far back as they moved in the rest of it.
+    pub fn sways(&self, share: f32) -> Vec<Sway> {
+        let back = (1.0 - share) * FIXED_DT;
+        let at = |sway: &Sway| Sway { lean: [0, 1].map(|a| sway.lean[a] - sway.rate[a] * back), ..*sway };
+        self.game.state.sways.iter().map(at).collect()
     }
 
     /// Everyone, this pilot too, `share` of the way from the last tick to this
