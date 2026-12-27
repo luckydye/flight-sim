@@ -1,6 +1,6 @@
 //! Instrument readout mapping from flight state to physical gauge motion.
 
-use flight_core::Instruments;
+use flight_core::{level, AircraftState, ControlInput, Instruments};
 use std::f32::consts::{PI, TAU};
 
 /// Total clockwise sweep of a standard 270-degree gauge.
@@ -108,4 +108,66 @@ impl GaugeReadouts {
             rpm_ratio: (rpm / 2700.0).clamp(0.0, 1.3),
         }
     }
+}
+
+/// Avgas, in kilograms a US gallon.
+const KG_PER_GALLON: f32 = 2.72;
+/// Slower than this, in rpm, the engine only turns: it does not fire.
+const FIRING_RPM: f32 = 400.0;
+
+/// The small twin gauges' needles, clockwise from straight up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineReadouts {
+    pub fuel_l: f32,
+    pub fuel_r: f32,
+    pub egt: f32,
+    pub fuel_flow: f32,
+    pub oil_temp: f32,
+    pub oil_press: f32,
+    pub vacuum: f32,
+    pub amps: f32,
+}
+
+impl EngineReadouts {
+    /// Reads the engine off its speed and mixture. The fuel, temperature and
+    /// current gauges are electric: dead with the master switch off.
+    pub fn new(state: &AircraftState, controls: &ControlInput) -> Self {
+        let rpm = state.rpm;
+        let firing = rpm > FIRING_RPM;
+        let power = (rpm / TACH_MAX_RPM).clamp(0.0, 1.0);
+        let powered = |value: f32| if controls.master_switch { value } else { 0.0 };
+        let tank = powered(state.fuel_kg / KG_PER_GALLON / 2.0);
+        let burn = (level::FUEL_FLOW + level::FUEL_PER_RPM * f64::from(rpm)) as f32 * 3600.0 / KG_PER_GALLON;
+        // How near what it is driven to at full speed: pumps give most of
+        // theirs well below.
+        let driven = |half_at: f32| 1.0 - 0.5f32.powf(rpm / half_at);
+        // Hottest a little lean of full rich.
+        let lean = 1.0 - ((controls.mixture - 0.7) / 0.7).powi(2) * 0.4;
+        let amps = match (controls.master_switch, firing) {
+            (false, _) => 0.0,
+            (true, false) => -12.0,
+            (true, true) => 8.0,
+        };
+        Self {
+            fuel_l: left_scale(tank, 0.0, 26.0),
+            fuel_r: right_scale(tank, 0.0, 26.0),
+            egt: left_scale(if firing { (0.25 + 0.6 * power) * lean } else { 0.0 }, 0.0, 1.0),
+            fuel_flow: right_scale(if firing { burn } else { 0.0 }, 0.0, 20.0),
+            oil_temp: left_scale(powered(75.0 + 125.0 * power), 75.0, 250.0),
+            oil_press: right_scale(78.0 * driven(450.0), 0.0, 115.0),
+            vacuum: left_scale(5.1 * driven(350.0), 3.0, 7.0),
+            amps: right_scale(amps, -60.0, 60.0),
+        }
+    }
+}
+
+/// A twin gauge's left needle, from `low` at the bottom of its scale up to
+/// `high`.
+fn left_scale(value: f32, low: f32, high: f32) -> f32 {
+    (-130.0 + 80.0 * ((value - low) / (high - low)).clamp(0.0, 1.0)) * DEG
+}
+
+/// Its right one.
+fn right_scale(value: f32, low: f32, high: f32) -> f32 {
+    -left_scale(value, low, high)
 }

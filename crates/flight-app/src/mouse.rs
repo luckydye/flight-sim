@@ -108,12 +108,9 @@ impl App {
         }
     }
 
-    /// Adds the switches the cockpit model has no moving parts for, and the
-    /// ring round what the mouse holds or could take.
+    /// Adds the ring round what the mouse holds or could take.
     pub(super) fn draw_mouse_controls(&mut self) {
         let mut local = Vec::new();
-        let controls = &self.sim.controls;
-        hands::draw_switches(controls.master_switch, controls.magnetos, &mut local);
         if let Some((handle, at)) = self.pointed_control() {
             hands::draw_ring(handle, at, self.grip.is_some(), &mut local);
         }

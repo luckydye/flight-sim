@@ -163,13 +163,10 @@ impl App {
         }
 
         self.update()?;
-        // The switches the cockpit model has no moving parts for, and the
-        // rings round what the hands can take, turned with the aircraft.
+        // The rings round what the hands can take, turned with the aircraft.
         if self.in_cockpit() {
             let mut local = Vec::new();
-            let controls = &self.sim.controls;
-            self.cockpit_hands
-                .draw(controls.master_switch, controls.magnetos, &mut local);
+            self.cockpit_hands.draw(&mut local);
             self.add_to_cockpit(local);
         }
         let lights = self.lights();

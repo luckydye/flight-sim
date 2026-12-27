@@ -7,61 +7,98 @@
 //! pivot in that cockpit-local space.
 
 use crate::geometry::{needle_vibration, PLUNGER_TRAVEL, RUDDER_PEDAL_TRAVEL};
-use crate::instruments::GaugeReadouts;
+use crate::instruments::{EngineReadouts, GaugeReadouts};
 use cheet_renderer::{AssetInstance, Renderer, Sweep};
 use cheet_scene::Assets;
-use flight_core::{ControlInput, Instruments};
+use flight_core::Shown;
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// One mesh part in an aircraft asset directory.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, Default)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct PartSpec {
-    /// `.cheetmesh` file stem (or file name including `.cheetmesh`).
+    /// `.cheetmesh` file stem.
     pub mesh: String,
     /// Pivot in cockpit-local meters (pilot eye origin, Y up, nose `-Z`).
-    #[serde(default)]
     pub pivot: [f32; 3],
     /// The hinge line a control surface turns about, through `pivot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis: Option<[f32; 3]>,
 }
 
-/// Declarative listing of the parts that make up the Cessna 172 cockpit.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, Default)]
-pub struct AircraftManifest {
-    pub cockpit_shell: Option<PartSpec>,
-    pub exterior: Option<PartSpec>,
-    pub propeller: Option<PartSpec>,
-    pub yoke_l: Option<PartSpec>,
-    pub yoke_r: Option<PartSpec>,
-    pub throttle: Option<PartSpec>,
-    pub mixture: Option<PartSpec>,
-    pub flaps: Option<PartSpec>,
-    pub trim_wheel: Option<PartSpec>,
-    pub pedals_l: Option<PartSpec>,
-    pub pedals_r: Option<PartSpec>,
-    pub needle_asi: Option<PartSpec>,
-    pub needle_alt: Option<PartSpec>,
-    pub needle_vsi: Option<PartSpec>,
-    pub needle_tach: Option<PartSpec>,
-    pub needle_hdg: Option<PartSpec>,
-    pub att_ball: Option<PartSpec>,
-    pub turn_plane: Option<PartSpec>,
-    /// The nav lights' lenses, each about its centre, where its lamp shines
-    /// from.
-    pub nav_light_l: Option<PartSpec>,
-    pub nav_light_r: Option<PartSpec>,
-    pub nav_light_tail: Option<PartSpec>,
-    /// Control surfaces on the exterior, each turning about its `axis`.
-    pub flap_l: Option<PartSpec>,
-    pub flap_r: Option<PartSpec>,
-    pub aileron_l: Option<PartSpec>,
-    pub aileron_r: Option<PartSpec>,
-    pub elevator_l: Option<PartSpec>,
-    pub elevator_r: Option<PartSpec>,
-    pub rudder: Option<PartSpec>,
+/// The parts that make up the Cessna 172, each a field of its manifest and a
+/// kind that `build_instances` moves in its own way. What each is, and how it
+/// moves, is in `assets/cessna-172/README.md`.
+macro_rules! parts {
+    ($($role:ident $kind:ident,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum PartKind {
+            $($kind,)*
+            /// The hub and spinner the propeller's blades turn with.
+            Hub,
+        }
+
+        /// The listing of the aircraft's parts, `aircraft.json`.
+        #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+        pub struct AircraftManifest {
+            $(pub $role: PartSpec,)*
+        }
+
+        impl AircraftManifest {
+            pub fn parts(&self) -> Vec<(PartKind, &PartSpec)> {
+                vec![$((PartKind::$kind, &self.$role)),*]
+            }
+        }
+    };
+}
+
+parts! {
+    cockpit_shell CockpitShell,
+    panel Panel,
+    avionics Avionics,
+    displays Displays,
+    exterior Exterior,
+    airframe Airframe,
+    propeller Propeller,
+    yoke_l YokeL,
+    yoke_r YokeR,
+    throttle Throttle,
+    mixture Mixture,
+    flaps Flaps,
+    trim_wheel TrimWheel,
+    pedals_l PedalsL,
+    pedals_r PedalsR,
+    master_switch MasterSwitch,
+    ignition_key IgnitionKey,
+    needle_asi NeedleAsi,
+    needle_alt NeedleAlt,
+    needle_alt_thousands NeedleAltThousands,
+    needle_vsi NeedleVsi,
+    needle_tach NeedleTach,
+    needle_hdg NeedleHdg,
+    needle_fuel_l NeedleFuelL,
+    needle_fuel_r NeedleFuelR,
+    needle_egt NeedleEgt,
+    needle_fuel_flow NeedleFuelFlow,
+    needle_oil_temp NeedleOilTemp,
+    needle_oil_press NeedleOilPress,
+    needle_vacuum NeedleVacuum,
+    needle_amps NeedleAmps,
+    horizon Horizon,
+    att_ball AttBall,
+    turn_plane TurnPlane,
+    compass_card CompassCard,
+    nav_light_l NavLightL,
+    nav_light_r NavLightR,
+    nav_light_tail NavLightTail,
+    flap_l FlapL,
+    flap_r FlapR,
+    aileron_l AileronL,
+    aileron_r AileronR,
+    elevator_l ElevatorL,
+    elevator_r ElevatorR,
+    rudder Rudder,
 }
 
 /// Yoke column travel per unit of pitch input, matching the greybox.
@@ -72,6 +109,10 @@ const YOKE_ROLL_ANGLE: f32 = 1.15;
 const FLAP_DETENT_ANGLE: f32 = 0.24;
 /// Slip-ball lateral travel in meters at full deflection.
 const SLIP_BALL_TRAVEL: f32 = 0.009;
+/// The master rocker's tilt either way, and the ignition key's turn from one
+/// position to the next, in radians.
+const ROCKER_TILT: f32 = 0.35;
+pub const KEY_STEP: f32 = 0.52;
 /// Control surface travel at full deflection, in radians (C172S: ailerons
 /// 20° up and 15° down, elevator 28° up and 23° down, rudder 16° each way).
 const AILERON_UP: f32 = 20.0 * std::f32::consts::PI / 180.0;
@@ -85,40 +126,6 @@ static NEXT_MESH_ID: AtomicU32 = AtomicU32::new(1);
 /// A mesh id no other mesh has.
 pub(crate) fn next_mesh_id() -> u32 {
     NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PartKind {
-    CockpitShell,
-    Exterior,
-    /// The propeller's blades, and the hub and spinner they turn with.
-    Propeller,
-    Hub,
-    YokeL,
-    YokeR,
-    Throttle,
-    Mixture,
-    Flaps,
-    TrimWheel,
-    PedalsL,
-    PedalsR,
-    NeedleAsi,
-    NeedleAlt,
-    NeedleVsi,
-    NeedleTach,
-    NeedleHdg,
-    AttBall,
-    TurnPlane,
-    NavLightL,
-    NavLightR,
-    NavLightTail,
-    FlapL,
-    FlapR,
-    AileronL,
-    AileronR,
-    ElevatorL,
-    ElevatorR,
-    Rudder,
 }
 
 struct LoadedPart {
@@ -154,12 +161,12 @@ pub struct AircraftModelSet {
 }
 
 impl AircraftModelSet {
-    /// Loads `aircraft.json` from `dir` if both exist and registers every part
-    /// whose `.cheetmesh` file is present. A missing directory or manifest
-    /// yields an empty set so the greybox cockpit keeps working.
+    /// Loads `aircraft.json` from `dir` and registers every part it lists. A
+    /// missing directory or manifest yields an empty set, which the greybox
+    /// cockpit stands in for.
     pub fn load_from_dir(dir: &Path, renderer: &mut Renderer) -> Result<Self, String> {
         let manifest_path = dir.join("aircraft.json");
-        if !dir.is_dir() || !manifest_path.is_file() {
+        if !manifest_path.is_file() {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&manifest_path)
@@ -167,64 +174,26 @@ impl AircraftModelSet {
         let manifest: AircraftManifest = serde_json::from_str(&text)
             .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
 
-        let slots = [
-            (PartKind::CockpitShell, &manifest.cockpit_shell),
-            (PartKind::Exterior, &manifest.exterior),
-            (PartKind::Propeller, &manifest.propeller),
-            (PartKind::Hub, &manifest.propeller),
-            (PartKind::YokeL, &manifest.yoke_l),
-            (PartKind::YokeR, &manifest.yoke_r),
-            (PartKind::Throttle, &manifest.throttle),
-            (PartKind::Mixture, &manifest.mixture),
-            (PartKind::Flaps, &manifest.flaps),
-            (PartKind::TrimWheel, &manifest.trim_wheel),
-            (PartKind::PedalsL, &manifest.pedals_l),
-            (PartKind::PedalsR, &manifest.pedals_r),
-            (PartKind::NeedleAsi, &manifest.needle_asi),
-            (PartKind::NeedleAlt, &manifest.needle_alt),
-            (PartKind::NeedleVsi, &manifest.needle_vsi),
-            (PartKind::NeedleTach, &manifest.needle_tach),
-            (PartKind::NeedleHdg, &manifest.needle_hdg),
-            (PartKind::AttBall, &manifest.att_ball),
-            (PartKind::TurnPlane, &manifest.turn_plane),
-            (PartKind::NavLightL, &manifest.nav_light_l),
-            (PartKind::NavLightR, &manifest.nav_light_r),
-            (PartKind::NavLightTail, &manifest.nav_light_tail),
-            (PartKind::FlapL, &manifest.flap_l),
-            (PartKind::FlapR, &manifest.flap_r),
-            (PartKind::AileronL, &manifest.aileron_l),
-            (PartKind::AileronR, &manifest.aileron_r),
-            (PartKind::ElevatorL, &manifest.elevator_l),
-            (PartKind::ElevatorR, &manifest.elevator_r),
-            (PartKind::Rudder, &manifest.rudder),
-        ];
-
         let mut assets = Assets::new(dir);
         let mut parts = Vec::new();
-        for (kind, spec) in slots {
-            let Some(spec) = spec else { continue };
-            let stem = spec.mesh.strip_suffix(".cheetmesh").unwrap_or(&spec.mesh);
-            let path = dir.join(format!("{stem}.cheetmesh"));
-            if !path.is_file() {
-                continue;
-            }
+        for (kind, spec) in manifest.parts().into_iter().chain([(PartKind::Hub, &manifest.propeller)]) {
             let mesh = match kind {
-                PartKind::Propeller => propeller(dir, stem, false)?,
-                PartKind::Hub => propeller(dir, stem, true)?,
-                _ => assets.mesh(stem)?,
+                PartKind::Propeller => propeller(dir, &spec.mesh, false)?,
+                PartKind::Hub => propeller(dir, &spec.mesh, true)?,
+                _ => assets.mesh(&spec.mesh)?,
             };
             let uploaded = mesh
                 .upload(renderer)
                 .map_err(|e| format!("{}: {e}", spec.mesh))?;
             // A lens's light is its lamp's: see `lamps`.
             let uploaded = if lamp_color(kind).is_some() { uploaded.glowing_alone() } else { uploaded };
-            let mesh_id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
+            let mesh_id = next_mesh_id();
             renderer.set_instance_mesh(mesh_id, uploaded)?;
             parts.push(LoadedPart {
                 kind,
                 mesh_id,
                 pivot: Vec3::from_array(spec.pivot),
-                axis: spec.axis.map_or(Vec3::X, |a| Vec3::from_array(a).normalize_or(Vec3::X)),
+                axis: spec.axis.map_or(Vec3::X, |a| Vec3::from_array(a).normalize()),
             });
         }
         // The parts that never move on the airframe, in the cockpit frame:
@@ -232,7 +201,7 @@ impl AircraftModelSet {
         // however the aircraft turns.
         let body: Vec<_> = parts
             .iter()
-            .filter(|part| matches!(part.kind, PartKind::CockpitShell | PartKind::Exterior))
+            .filter(|part| part.kind.fixed())
             .map(|part| (part.mesh_id, Mat4::from_translation(part.pivot).to_cols_array()))
             .collect();
         renderer.set_indirect_body(&body, BODY_VOXEL)?;
@@ -250,30 +219,14 @@ impl AircraftModelSet {
         self.parts.iter().any(|part| part.kind == PartKind::CockpitShell)
     }
 
-    /// Appends one live `AssetInstance` per loaded part, `offset` from the
-    /// floating origin, oriented by the aircraft's world orientation and posed from the current controls and
-    /// instrument readings. `flap_deg` is where the flaps stand, which the
-    /// flap motor moves toward the lever's detent.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_instances(
-        &self,
-        offset: Vec3,
-        orientation: Quat,
-        controls: &ControlInput,
-        flap_deg: f32,
-        instruments: &Instruments,
-        elapsed_s: f32,
-        rpm: f32,
-        propeller: Propeller,
-        out: &mut Vec<AssetInstance>,
-    ) {
-        let readouts = GaugeReadouts::from_instruments(instruments, rpm);
-        let asiv = needle_vibration(elapsed_s, rpm, 0.0);
-        let altv = needle_vibration(elapsed_s, rpm, 2.3);
-        let turnv = needle_vibration(elapsed_s, rpm, 3.1);
-        let hdgv = needle_vibration(elapsed_s, rpm, 4.2);
-        let vsiv = needle_vibration(elapsed_s, rpm, 5.0);
-        let tachv = needle_vibration(elapsed_s, rpm, 0.5);
+    /// Appends one live `AssetInstance` per loaded part of the aircraft
+    /// `shown`, `offset` from the floating origin, posed from its controls
+    /// and instruments. The flaps stand where the flap motor has them.
+    pub fn build_instances(&self, offset: Vec3, shown: &Shown, elapsed_s: f32, propeller: Propeller, out: &mut Vec<AssetInstance>) {
+        let Shown { state, controls, instruments } = shown;
+        let readouts = GaugeReadouts::from_instruments(instruments, state.rpm);
+        let engine = EngineReadouts::new(state, controls);
+        let shake = |phase: f32| needle_vibration(elapsed_s, state.rpm, phase);
 
         let pitch = controls.pitch.clamp(-1.0, 1.0);
         let roll = controls.roll.clamp(-1.0, 1.0);
@@ -289,17 +242,20 @@ impl AircraftModelSet {
         let aileron = |r: f32| if r > 0.0 { r * AILERON_DOWN } else { r * AILERON_UP };
         let elevator_input = -(pitch + controls.trim.clamp(-1.0, 1.0) * 0.5).clamp(-1.0, 1.0);
         let elevator = if elevator_input > 0.0 { elevator_input * ELEVATOR_DOWN } else { elevator_input * ELEVATOR_UP };
-        let flap_surface = flap_deg.clamp(0.0, 30.0).to_radians();
+        let flap_surface = state.flap_deg.clamp(0.0, 30.0).to_radians();
         let hinged = |part: &LoadedPart, angle: f32| {
             Mat4::from_translation(part.pivot) * Mat4::from_axis_angle(part.axis, angle)
         };
 
-        let orientation_matrix = Mat4::from_rotation_translation(orientation, offset);
+        let orientation_matrix = Mat4::from_rotation_translation(state.orientation, offset);
         for part in &self.parts {
+            let needle = |angle: f32| needle_transform(part.pivot, -angle);
             let local = match part.kind {
-                PartKind::CockpitShell | PartKind::Exterior | PartKind::NavLightL | PartKind::NavLightR | PartKind::NavLightTail => {
-                    Mat4::from_translation(part.pivot)
-                }
+                // Dark without power.
+                PartKind::Displays if !controls.master_switch => continue,
+                PartKind::CockpitShell | PartKind::Panel | PartKind::Avionics | PartKind::Displays
+                | PartKind::Exterior | PartKind::Airframe
+                | PartKind::NavLightL | PartKind::NavLightR | PartKind::NavLightTail => Mat4::from_translation(part.pivot),
                 PartKind::Propeller | PartKind::Hub => {
                     Mat4::from_translation(part.pivot) * Mat4::from_quat(Quat::from_rotation_z(BLADE_FROM_TOP - propeller.blade))
                 }
@@ -328,25 +284,34 @@ impl AircraftModelSet {
                 PartKind::PedalsR => Mat4::from_translation(
                     part.pivot + Vec3::new(0.0, 0.0, -yaw * RUDDER_PEDAL_TRAVEL),
                 ),
-                PartKind::NeedleAsi => needle_transform(
-                    part.pivot,
-                    -(readouts.airspeed_angle + asiv),
-                ),
-                PartKind::NeedleAlt => needle_transform(
-                    part.pivot,
-                    -(readouts.altimeter_hundreds_angle + altv),
-                ),
-                PartKind::NeedleVsi => {
-                    needle_transform(part.pivot, -(readouts.vsi_angle + vsiv))
+                // The top pressed in for on.
+                PartKind::MasterSwitch => {
+                    let tilt = if controls.master_switch { -ROCKER_TILT } else { ROCKER_TILT };
+                    Mat4::from_translation(part.pivot) * Mat4::from_rotation_x(tilt)
                 }
-                PartKind::NeedleTach => {
-                    needle_transform(part.pivot, -(readouts.tach_angle + tachv * 1.6))
-                }
-                PartKind::NeedleHdg => {
-                    let angle = readouts.heading_card_angle + hdgv;
+                // Upright at Both, the fourth of its positions.
+                PartKind::IgnitionKey => needle((controls.magnetos as u8 as f32 - 3.0) * KEY_STEP),
+                PartKind::NeedleAsi => needle(readouts.airspeed_angle + shake(0.0)),
+                PartKind::NeedleAlt => needle(readouts.altimeter_hundreds_angle + shake(2.3)),
+                PartKind::NeedleAltThousands => needle(readouts.altimeter_thousands_angle + shake(2.3) * 0.3),
+                PartKind::NeedleVsi => needle(readouts.vsi_angle + shake(5.0)),
+                PartKind::NeedleTach => needle(readouts.tach_angle + shake(0.5) * 1.6),
+                PartKind::NeedleHdg => needle(-readouts.heading_card_angle - shake(4.2)),
+                PartKind::NeedleFuelL => needle(engine.fuel_l),
+                PartKind::NeedleFuelR => needle(engine.fuel_r),
+                PartKind::NeedleEgt => needle(engine.egt),
+                PartKind::NeedleFuelFlow => needle(engine.fuel_flow + shake(1.7)),
+                PartKind::NeedleOilTemp => needle(engine.oil_temp),
+                PartKind::NeedleOilPress => needle(engine.oil_press + shake(3.7)),
+                PartKind::NeedleVacuum => needle(engine.vacuum + shake(0.9)),
+                PartKind::NeedleAmps => needle(engine.amps),
+                PartKind::Horizon => {
                     Mat4::from_translation(part.pivot)
-                        * Mat4::from_quat(Quat::from_rotation_z(angle))
+                        * Mat4::from_rotation_z(readouts.attitude_roll + shake(1.1) * 0.35)
+                        * Mat4::from_rotation_x(instruments.pitch_rad)
                 }
+                // It keeps to the north as the aircraft turns about it.
+                PartKind::CompassCard => Mat4::from_translation(part.pivot) * Mat4::from_rotation_y(instruments.heading_rad),
                 PartKind::AttBall => Mat4::from_translation(
                     part.pivot + Vec3::new(slip * SLIP_BALL_TRAVEL, 0.0, 0.0),
                 ),
@@ -355,16 +320,19 @@ impl AircraftModelSet {
                 PartKind::AileronR => hinged(part, aileron(-roll)),
                 PartKind::ElevatorL | PartKind::ElevatorR => hinged(part, elevator),
                 PartKind::Rudder => hinged(part, yaw * RUDDER_ANGLE),
-                PartKind::TurnPlane => {
-                    let bank = readouts.turn_bank_angle + turnv * 0.5;
-                    Mat4::from_translation(part.pivot)
-                        * Mat4::from_quat(Quat::from_rotation_z(-bank))
-                }
+                PartKind::TurnPlane => needle(readouts.turn_bank_angle + shake(3.1) * 0.5),
             };
             let transform = (orientation_matrix * local).to_cols_array();
             let sweep = (part.kind == PartKind::Propeller).then_some(Sweep { axis: [0.0, 0.0, 1.0], angle: -propeller.turned });
             out.push(AssetInstance { sweep, ..AssetInstance::new(part.mesh_id, transform) });
         }
+    }
+}
+
+impl PartKind {
+    /// Whether it never moves on the airframe.
+    fn fixed(self) -> bool {
+        matches!(self, Self::CockpitShell | Self::Panel | Self::Avionics | Self::Exterior | Self::Airframe)
     }
 }
 

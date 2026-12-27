@@ -354,7 +354,7 @@ impl App {
             // the shaded cabin opens up some toward the sunlit valley through
             // its windows, as the eye does, but stays darker than sunlight.
             adaptation: Adaptation { key: -5.5, strength: 0.8, widest: 10.0 },
-            local_exposure: LocalExposure { strength: 0.65, widest: 2.6 },
+            local_exposure: LocalExposure { strength: 0.85, widest: 3.6 },
 
             grade,
 
@@ -1251,17 +1251,7 @@ impl App {
         if use_greybox_cockpit {
             self.build_meshes(elapsed);
         } else {
-            // The model's painted attitude indicator, made to move.
             self.dynamic_verts.clear();
-            self.cockpit_verts.clear();
-            flight_cockpit::build_model_cockpit_overlay(&self.sim.instruments, elapsed, self.sim.state.rpm, &mut self.cockpit_verts);
-            let rotation = self.sim.state.orientation;
-            self.dynamic_verts.extend(self.cockpit_verts.iter().map(|vertex| Vertex {
-                position: (rotation * Vec3::from_array(vertex.position)).to_array(),
-                normal: (rotation * Vec3::from_array(vertex.normal)).to_array(),
-                color: vertex.color,
-                material: vertex.material,
-            }));
         }
         self.instances.clear();
         let eye = self.sim.state.position + self.view_offset();
@@ -1270,29 +1260,9 @@ impl App {
         }
         self.presses = Trample::grows(eye).then(|| self.trample.presses(&self.sim, self.accumulator / FIXED_DT, eye, self.sim.state.position));
         if let Some(opened) = self.window.as_ref() {
-            opened.models.build_instances(
-                Vec3::ZERO,
-                self.sim.state.orientation,
-                &self.sim.controls,
-                self.sim.state.flap_deg,
-                &self.sim.instruments,
-                elapsed,
-                self.sim.state.rpm,
-                self.propellers[0],
-                &mut self.instances,
-            );
-            for (other, propeller) in self.others.iter().zip(&self.propellers[1..]) {
-                opened.models.build_instances(
-                    other.state.position - self.sim.state.position,
-                    other.state.orientation,
-                    &other.controls,
-                    other.state.flap_deg,
-                    &other.instruments,
-                    elapsed,
-                    other.state.rpm,
-                    *propeller,
-                    &mut self.instances,
-                );
+            let own = Shown { state: self.sim.state, controls: self.sim.controls, instruments: self.sim.instruments };
+            for (shown, propeller) in std::iter::once(&own).chain(&self.others).zip(&self.propellers) {
+                opened.models.build_instances(shown.state.position - own.state.position, shown, elapsed, *propeller, &mut self.instances);
             }
             let sways = self.sim.sways(self.accumulator / FIXED_DT);
             opened.world.instances(self.sim.state.position, eye, &sways, elapsed, self.street_lit(), &mut self.instances);

@@ -1,26 +1,186 @@
 {
-  "cockpit_shell": {
-    "mesh": "cockpit-shell",
+  "panel": {
+    "mesh": "panel",
     "pivot": [
       0.0,
       0.0,
       0.0
     ]
   },
-  "exterior": {
-    "mesh": "exterior",
+  "needle_asi": {
+    "mesh": "needle-asi",
     "pivot": [
-      0.0,
-      0.0,
-      0.0
+      -0.095,
+      -0.205,
+      -0.5866
     ]
   },
-  "propeller": {
-    "mesh": "propeller",
+  "needle_alt": {
+    "mesh": "needle-alt",
+    "pivot": [
+      0.095,
+      -0.205,
+      -0.5854
+    ]
+  },
+  "needle_alt_thousands": {
+    "mesh": "needle-alt-thousands",
+    "pivot": [
+      0.095,
+      -0.205,
+      -0.5873
+    ]
+  },
+  "needle_vsi": {
+    "mesh": "needle-vsi",
+    "pivot": [
+      0.095,
+      -0.297,
+      -0.5866
+    ]
+  },
+  "needle_tach": {
+    "mesh": "needle-tach",
+    "pivot": [
+      -0.095,
+      -0.389,
+      -0.5866
+    ]
+  },
+  "needle_hdg": {
+    "mesh": "needle-hdg",
+    "pivot": [
+      0.0,
+      -0.297,
+      -0.5881
+    ]
+  },
+  "needle_fuel_l": {
+    "mesh": "needle-fuel-l",
+    "pivot": [
+      -0.18,
+      -0.195,
+      -0.5868
+    ]
+  },
+  "needle_fuel_r": {
+    "mesh": "needle-fuel-r",
+    "pivot": [
+      -0.172,
+      -0.195,
+      -0.5868
+    ]
+  },
+  "needle_egt": {
+    "mesh": "needle-egt",
+    "pivot": [
+      -0.18,
+      -0.259,
+      -0.5868
+    ]
+  },
+  "needle_fuel_flow": {
+    "mesh": "needle-fuel-flow",
+    "pivot": [
+      -0.172,
+      -0.259,
+      -0.5868
+    ]
+  },
+  "needle_oil_temp": {
+    "mesh": "needle-oil-temp",
+    "pivot": [
+      -0.18,
+      -0.323,
+      -0.5868
+    ]
+  },
+  "needle_oil_press": {
+    "mesh": "needle-oil-press",
+    "pivot": [
+      -0.172,
+      -0.323,
+      -0.5868
+    ]
+  },
+  "needle_vacuum": {
+    "mesh": "needle-vacuum",
+    "pivot": [
+      -0.18,
+      -0.387,
+      -0.5868
+    ]
+  },
+  "needle_amps": {
+    "mesh": "needle-amps",
+    "pivot": [
+      -0.172,
+      -0.387,
+      -0.5868
+    ]
+  },
+  "horizon": {
+    "mesh": "horizon",
+    "pivot": [
+      0.0,
+      -0.205,
+      -0.6276
+    ]
+  },
+  "att_ball": {
+    "mesh": "att-ball",
+    "pivot": [
+      -0.095,
+      -0.3176,
+      -0.5812
+    ]
+  },
+  "turn_plane": {
+    "mesh": "turn-plane",
+    "pivot": [
+      -0.095,
+      -0.297,
+      -0.5872
+    ]
+  },
+  "compass_card": {
+    "mesh": "compass-card",
     "pivot": [
       0.23,
-      -0.405,
-      -1.992
+      0.165,
+      -0.335
+    ]
+  },
+  "master_switch": {
+    "mesh": "master-switch",
+    "pivot": [
+      -0.22,
+      -0.465,
+      -0.569
+    ]
+  },
+  "ignition_key": {
+    "mesh": "ignition-key",
+    "pivot": [
+      -0.15,
+      -0.465,
+      -0.58
+    ]
+  },
+  "avionics": {
+    "mesh": "avionics",
+    "pivot": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "displays": {
+    "mesh": "displays",
+    "pivot": [
+      0.3225,
+      -0.285,
+      -0.58
     ]
   },
   "yoke_l": {
@@ -87,175 +247,151 @@
       -0.62
     ]
   },
-  "needle_asi": {
-    "mesh": "needle-asi",
-    "pivot": [
-      -0.095,
-      -0.205,
-      -0.562
-    ]
-  },
-  "needle_alt": {
-    "mesh": "needle-alt",
-    "pivot": [
-      0.095,
-      -0.205,
-      -0.562
-    ]
-  },
-  "needle_vsi": {
-    "mesh": "needle-vsi",
-    "pivot": [
-      0.095,
-      -0.297,
-      -0.562
-    ]
-  },
-  "needle_tach": {
-    "mesh": "needle-tach",
-    "pivot": [
-      -0.095,
-      -0.389,
-      -0.562
-    ]
-  },
-  "needle_hdg": {
-    "mesh": "needle-hdg",
+  "cockpit_shell": {
+    "mesh": "cockpit-shell",
     "pivot": [
       0.0,
-      -0.297,
-      -0.5675
+      0.0,
+      0.0
     ]
   },
-  "att_ball": {
-    "mesh": "att-ball",
+  "exterior": {
+    "mesh": "exterior",
     "pivot": [
-      -0.095,
-      -0.31925,
-      -0.563
+      0.0,
+      0.0,
+      0.0
     ]
   },
-  "turn_plane": {
-    "mesh": "turn-plane",
+  "airframe": {
+    "mesh": "airframe",
     "pivot": [
-      -0.095,
-      -0.297,
-      -0.56
+      0.0,
+      0.0,
+      0.0
     ]
   },
-  "nav_light_l": {
-    "mesh": "nav-light-l",
-    "pivot": [
-      -5.288,
-      0.541119,
-      -0.29084
-    ]
-  },
-  "nav_light_r": {
-    "mesh": "nav-light-r",
-    "pivot": [
-      5.748,
-      0.541119,
-      -0.29084
-    ]
-  },
-  "nav_light_tail": {
-    "mesh": "nav-light-tail",
+  "propeller": {
+    "mesh": "propeller",
     "pivot": [
       0.23,
-      0.116,
-      5.355
+      -0.405,
+      -1.992
     ]
   },
   "flap_l": {
     "mesh": "flap-l",
     "pivot": [
-      -0.320256,
-      0.368134,
-      0.623878
+      -0.330084,
+      0.374128,
+      0.870328
     ],
     "axis": [
-      0.998775,
-      -0.030474,
-      0.038991
+      0.999543,
+      -0.030195,
+      0.001218
     ]
   },
   "flap_r": {
     "mesh": "flap-r",
     "pivot": [
-      0.780256,
-      0.368134,
-      0.623878
+      0.790084,
+      0.374128,
+      0.870328
     ],
     "axis": [
-      0.998775,
-      0.030474,
-      -0.038991
+      0.999543,
+      0.030195,
+      -0.001218
     ]
   },
   "aileron_l": {
     "mesh": "aileron-l",
     "pivot": [
-      -2.520236,
-      0.43526,
-      0.537994
+      -2.43026,
+      0.431745,
+      0.945754
     ],
     "axis": [
-      0.998775,
-      -0.030474,
-      0.038991
+      0.996993,
+      -0.031015,
+      0.071008
     ]
   },
   "aileron_r": {
     "mesh": "aileron-r",
     "pivot": [
-      2.980236,
-      0.43526,
-      0.537994
+      2.89026,
+      0.431745,
+      0.945754
     ],
     "axis": [
-      0.998775,
-      0.030474,
-      -0.038991
+      0.996993,
+      0.031015,
+      -0.071008
     ]
   },
   "elevator_l": {
     "mesh": "elevator-l",
     "pivot": [
       0.13,
-      0.11,
-      4.739087
+      0.115,
+      4.712465
     ],
     "axis": [
-      0.997619,
+      0.999989,
       -0.0,
-      0.068971
+      -0.004651
     ]
   },
   "elevator_r": {
     "mesh": "elevator-r",
     "pivot": [
       0.33,
-      0.11,
-      4.739087
+      0.115,
+      4.712465
     ],
     "axis": [
-      0.997619,
+      0.999989,
       0.0,
-      -0.068971
+      0.004651
     ]
   },
   "rudder": {
     "mesh": "rudder",
     "pivot": [
       0.23,
-      0.18,
-      4.696943
+      0.16,
+      4.669742
     ],
     "axis": [
       0.0,
-      0.982527,
-      0.186119
+      0.92037,
+      0.391049
+    ]
+  },
+  "nav_light_l": {
+    "mesh": "nav-light-l",
+    "pivot": [
+      -5.206441,
+      0.477314,
+      0.044274
+    ]
+  },
+  "nav_light_r": {
+    "mesh": "nav-light-r",
+    "pivot": [
+      5.666441,
+      0.477314,
+      0.044274
+    ]
+  },
+  "nav_light_tail": {
+    "mesh": "nav-light-tail",
+    "pivot": [
+      0.23,
+      0.06,
+      5.352
     ]
   }
 }

@@ -33,12 +33,12 @@ pub mod world;
 
 pub use assets::{AircraftManifest, AircraftModelSet, PartSpec, Propeller};
 pub use geometry::{
-    build_cockpit_mesh, build_model_cockpit_overlay, Pose, GAUGE_RADIUS, MATERIAL_MATTE, PANEL_FRONT_Z,
+    build_cockpit_mesh, Pose, GAUGE_RADIUS, MATERIAL_MATTE, PANEL_FRONT_Z,
     PILOT_EYE, RUNWAY_FAR_Z, RUNWAY_HALF_WIDTH, RUNWAY_LENGTH, RUNWAY_NEAR_Z, RUNWAY_TOP_Y,
 };
 pub use instruments::{
     airspeed_needle_angle, altimeter_needle_angles, attitude_horizon_shift, gauge_angle,
-    heading_card_angle, tach_needle_angle, turn_bank_angle, vsi_needle_angle, GaugeReadouts,
+    heading_card_angle, tach_needle_angle, turn_bank_angle, vsi_needle_angle, EngineReadouts, GaugeReadouts,
 };
 pub use interactions::{
     spring_step, DetentControl, Grab2Axis, Rotate1D, Slide1D, ToggleSwitch,

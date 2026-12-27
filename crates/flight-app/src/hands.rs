@@ -12,7 +12,8 @@
 //! On a screen the mouse works them instead (see `mouse`), by what
 //! [`pointed`] finds under the dot in the middle of the view.
 use cheet_renderer::Vertex;
-use flight_cockpit::geometry::{push_box, push_ring_z, Pose};
+use flight_cockpit::assets::KEY_STEP;
+use flight_cockpit::geometry::{push_ring_z, Pose};
 use flight_cockpit::geometry::{
     FLAP_LEVER_POSITION, MIXTURE_POSITION, PANEL_FRONT_Z, PILOT_YOKE_SHAFT, PLUNGER_TRAVEL,
     THROTTLE_POSITION, TRIM_WHEEL_CENTER,
@@ -44,8 +45,6 @@ const TRIM_PER_RADIAN: f32 = 1.0 / (2.0 * TAU);
 /// switch row.
 const MASTER_SWITCH: Vec3 = Vec3::new(-0.22, -0.465, -0.569);
 const IGNITION_KEY: Vec3 = Vec3::new(-0.15, -0.465, -0.560);
-/// The key's turn between positions.
-const KEY_STEP: f32 = 0.52;
 /// Squeeze takes hold above `GRAB` and lets go below `RELEASE`.
 const GRAB: f32 = 0.7;
 const RELEASE: f32 = 0.4;
@@ -161,10 +160,8 @@ impl CockpitHands {
         feedback
     }
 
-    /// The switches, and a ring around what each hand can take. In the
-    /// cockpit frame.
-    pub fn draw(&self, master: bool, magnetos: MagnetoSwitch, out: &mut Vec<Vertex>) {
-        draw_switches(master, magnetos, out);
+    /// A ring around what each hand can take, in the cockpit frame.
+    pub fn draw(&self, out: &mut Vec<Vertex>) {
         for hand in 0..2 {
             let Some((handle, at)) = self.reach[hand] else {
                 continue;
@@ -257,45 +254,6 @@ impl CockpitHands {
             pose.w_axis.z / YOKE_PITCH_TRAVEL * radius,
         ]
     }
-}
-
-/// The controls the cockpit model has no moving parts for: the master rocker
-/// and the key. In the cockpit frame.
-pub fn draw_switches(master: bool, magnetos: MagnetoSwitch, out: &mut Vec<Vertex>) {
-    // The rocker's top pressed in for on.
-    let tilt = if master { -0.35 } else { 0.35 };
-    let rocker = Pose::new(MASTER_SWITCH + Vec3::Z * 0.004, Quat::from_rotation_x(tilt));
-    push_box(
-        out,
-        rocker,
-        Vec3::ZERO,
-        Vec3::new(0.017, 0.011, 0.004),
-        Vec3::new(0.75, 0.06, 0.05),
-    );
-    push_box(
-        out,
-        rocker,
-        Vec3::new(0.0, 0.007, 0.0045),
-        Vec3::new(0.012, 0.0015, 0.0005),
-        Vec3::ONE,
-    );
-    // The key's bow, upright at Both and a step either way per position.
-    let turn = -(key_index(magnetos) as f32 - 3.0) * KEY_STEP;
-    let key = Pose::new(IGNITION_KEY + Vec3::Z * 0.008, Quat::from_rotation_z(turn));
-    push_box(
-        out,
-        key,
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(0.0035, 0.004, 0.008),
-        Vec3::splat(0.55),
-    );
-    push_box(
-        out,
-        key,
-        Vec3::new(0.0, 0.0, 0.016),
-        Vec3::new(0.004, 0.014, 0.0025),
-        Vec3::new(0.15, 0.15, 0.17),
-    );
 }
 
 /// A ring around a control's handle: pale within reach, bright while held.

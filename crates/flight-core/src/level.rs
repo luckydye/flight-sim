@@ -7,6 +7,10 @@ use cheet_core::vehicle::VehicleSpec;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+/// What the running engine burns, in kilograms a second: at a standstill, and
+/// for each turn a minute.
+pub const FUEL_FLOW: f64 = 0.00025;
+pub const FUEL_PER_RPM: f64 = 0.000_003_3;
 /// All up, with fuel and a pilot, in kilograms.
 pub const MASS: f32 = 1050.0;
 /// How high the centre of gravity stands above the ground on the wheels.
@@ -120,7 +124,7 @@ fn document() -> Value {
             // Lycoming IO-360-L2A, 180 hp: about 0.008 kg/s at a 2400 rpm cruise.
             "piston": {
                 "idle_rpm": IDLE_RPM, "max_rpm": 2700.0, "lag": 0.45, "starter_rpm": 240.0, "catch_rpm": 180.0,
-                "lean": 0.15, "one_magneto": 0.95, "fuel_flow": 0.00025, "fuel_per_rpm": 0.000_003_3,
+                "lean": 0.15, "one_magneto": 0.95, "fuel_flow": FUEL_FLOW, "fuel_per_rpm": FUEL_PER_RPM,
             },
             // McCauley, two blades of fixed pitch.
             "propeller": {
