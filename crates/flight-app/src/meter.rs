@@ -1,7 +1,8 @@
 //! Once a second in `--xr`: frame rate, host CPU time per frame, GPU frame
 //! time and its costliest passes, to tune the headset view against.
 use cheet_renderer::{timing, Renderer, Stats};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 pub struct Meter {
     since: Instant,
@@ -62,7 +63,7 @@ impl Meter {
             line += &format!(" · GPU {:.1} ms: ", span(timing::FRAME));
             line += &passes
                 .iter()
-                .take(if std::env::args().any(|a| a == "--meter") { 16 } else { 4 })
+                .take(if crate::launch::has_argument("--meter") { 16 } else { 4 })
                 .map(|(name, ms)| format!("{name} {ms:.1}"))
                 .collect::<Vec<_>>()
                 .join(", ");

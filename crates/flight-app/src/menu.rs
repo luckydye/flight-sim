@@ -33,8 +33,12 @@ const LAMP_OUT: u32 = 0x26302A;
 /// The button that flies, and under the pointer.
 const GO: u32 = 0xF0B23C;
 const GO_HOVERED: u32 = 0xFFC658;
+/// The ring round what the mouse can take.
+const REACHED: u32 = 0xF4FDFF;
 const SCREW: u32 = 0x74777A;
 const CARD: f64 = 424.0;
+/// How far a unit's meter reaches, as wide as its display.
+const METER: f64 = 358.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Field {
@@ -177,20 +181,44 @@ impl Menu {
         let lit = if self.hovered == Some(Action::Fly) { GO_HOVERED } else { GO };
         let fly = page.button(self, row, "fly", "Fly", BUTTON, RACK, lit, Action::Fly);
         *page.document.element_mut(fly) = fluid(page.document.element(fly).clone(), 0);
-        let cap = if self.hovered == Some(Action::Quit) { CAP_HOVERED } else { CAP };
-        page.button(self, row, "quit", "Quit", BUTTON, ENGRAVED, cap, Action::Quit);
+        // A page is closed, not quit.
+        if cfg!(not(target_arch = "wasm32")) {
+            let cap = if self.hovered == Some(Action::Quit) { CAP_HOVERED } else { CAP };
+            page.button(self, row, "quit", "Quit", BUTTON, ENGRAVED, cap, Action::Quit);
+        }
         page
     }
 }
 
 /// What is shown at `title` while the flight there is made ready.
-pub fn waiting(size: [f64; 2], title: &str, status: &str) -> Page {
+/// `share` of it is done, where that is known.
+pub fn waiting(size: [f64; 2], title: &str, status: &str, share: Option<f64>) -> Page {
     let mut page = Page::default();
     let rack = page.rack(size);
     page.nameplate(rack, title, HEADING);
     let unit = page.unit(rack, "waiting", None);
     let display = page.display(unit, "status", false);
     page.note(display, "status/text", status, AMBER);
+    if let Some(share) = share {
+        let track = Element { size: [Extent::px(METER), Extent::px(6.0)], ..block("", METER, 6.0, hex(WELL, 1.0)) };
+        let track = page.add(Some(unit), "share", track);
+        page.add(Some(track), "share/done", block("", METER * share.clamp(0.0, 1.0), 6.0, hex(AMBER, 1.0)));
+    }
+    page
+}
+
+/// The ring round a control, `radius` around `at`, that the mouse can take or
+/// has `held`. Dark on both sides, so it stands out from what is bright too.
+pub fn ring(size: [f64; 2], at: [f64; 2], radius: f64, held: bool) -> Page {
+    let mut page = Page::default();
+    let root = page.add(None, "page", Element { size: size.map(Extent::px), ..Element::new("") });
+    let (color, width) = if held { (GO_HOVERED, 5.0) } else { (REACHED, 3.0) };
+    let mut circle = |name: &str, radius: f64, color: [f32; 4], width: f32| {
+        let style = Style { border: color, border_width: width, radius: radius as f32, ..Style::NONE };
+        page.add(Some(root), name, Element { hold: at.map(|at| Hold::Start(at - radius)), size: [Extent::px(2.0 * radius); 2], style, ..Element::new("") });
+    };
+    circle("ring/edge", radius + 1.5, hex(RACK, 0.7), width + 3.0);
+    circle("ring", radius, hex(color, 1.0), width);
     page
 }
 

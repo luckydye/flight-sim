@@ -13,6 +13,7 @@
 //!   paint, built from [`cheet_renderer::Vertex`] with `material: 0.0`.
 
 pub mod assets;
+mod builders;
 mod buildings;
 pub mod geometry;
 mod detail;
@@ -23,6 +24,7 @@ pub mod instruments;
 pub mod interactions;
 mod junctions;
 mod land;
+pub mod paint;
 pub mod people;
 mod relief;
 mod streets;
@@ -40,6 +42,7 @@ pub use instruments::{
     airspeed_needle_angle, altimeter_needle_angles, attitude_horizon_shift, gauge_angle,
     heading_card_angle, tach_needle_angle, turn_bank_angle, vsi_needle_angle, EngineReadouts, GaugeReadouts,
 };
+pub use tiles::{Tile, ENOUGH};
 pub use interactions::{
     spring_step, DetentControl, Grab2Axis, Rotate1D, Slide1D, ToggleSwitch,
 };

@@ -42,8 +42,8 @@ impl TelemetryRecorder {
         if self.is_recording() {
             return Ok(());
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let stamp = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let path = PathBuf::from(format!("telemetry-{stamp}.csv"));

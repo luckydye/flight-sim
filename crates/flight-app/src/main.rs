@@ -40,7 +40,11 @@ mod meter;
 mod mouse;
 mod online;
 mod photo;
+#[cfg_attr(target_arch = "wasm32", path = "socket_web.rs")]
+mod socket;
 mod telemetry;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use cheet_renderer::{
     wgpu, Sun, Adaptation, AssetInstance, LocalExposure, Camera, Composite, Fog, Frame, Grade, LensDistortion,
@@ -58,15 +62,15 @@ use glam::{Mat4, Quat, Vec3};
 use launch::{argument, has_argument, Flight};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Instant;
+use web_time::Instant;
 use telemetry::TelemetryRecorder;
 use winit::application::ApplicationHandler;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, CursorIcon, Window, WindowId};
 
@@ -79,11 +83,14 @@ const FOV_X: f32 = 100.0 * std::f32::consts::PI / 180.0;
 /// The same over the menu, from further away.
 const MENU_FOV_X: f32 = 55.0 * std::f32::consts::PI / 180.0;
 /// The smallest window, which the menu still fits in.
+#[cfg(not(target_arch = "wasm32"))]
 const MIN_SIZE: LogicalSize<u32> = LogicalSize::new(900, 700);
 /// The window as it opens, smaller in the same shape on a screen of which it
 /// would take more than `ROOM` either way: its title and the system's bars
 /// need some too.
+#[cfg(not(target_arch = "wasm32"))]
 const SIZE: LogicalSize<f64> = LogicalSize::new(1920.0, 1080.0);
+#[cfg(not(target_arch = "wasm32"))]
 const ROOM: f64 = 0.9;
 /// The longest frame the simulation catches up on at once.
 const MAX_FRAME_DT: f32 = 0.05;
@@ -116,8 +123,9 @@ const DEBUG_VIEWS: [(u32, &str); 6] = [(0, "LIT"), (1, "BASE COLOUR"), (7, "DIFF
 /// Seconds between window-title telemetry updates.
 const TITLE_INTERVAL: f32 = 0.2;
 const TITLE: &str = "Cessna 172 · flight-sim";
-/// How long a frame may spend building the world while it loads.
-const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a frame goes on building the world while it loads. In a browser it
+/// takes one step, as what the next one needs only comes between the frames.
+const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(if cfg!(target_arch = "wasm32") { 0 } else { 50 });
 /// Yoke deflection radius in metres for controller grabs.
 const YOKE_RADIUS: f32 = 0.12;
 /// Head yaw limit and pitch limit in radians (in-cockpit).
@@ -153,13 +161,31 @@ enum Display {
 enum Stage {
     Menu(menu::Menu),
     /// Fetches the place's imagery: how many tiles there are, of how many.
-    Download { worker: JoinHandle<Result<(), String>>, progress: Receiver<[usize; 2]>, seen: [usize; 2] },
+    Download { news: Receiver<News>, seen: [usize; 2] },
     /// Builds the world, a step a frame, while the window draws and answers.
     Build(flight_cockpit::world::WorldLoader),
     /// Puts the headset on.
     Headset,
-    Join,
+    /// Asks the server for a seat, on a link once there is one.
+    Join(Option<online::Link>),
     Fly,
+}
+
+/// How a download goes: how many tiles are there, of how many, and what it came to.
+enum News {
+    Progress([usize; 2]),
+    Done(Result<(), String>),
+}
+
+/// What a window draws with: see [`fit_out`].
+struct Screen {
+    renderer: Renderer,
+    models: AircraftModelSet,
+    people: People,
+    hud: cheet_hud::Hud,
+    interface: interface::Interface,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
 }
 
 struct Opened {
@@ -239,6 +265,9 @@ struct App {
     /// Whether the triggers moved the rudder last frame, so letting them go
     /// centres the rudder without fighting Q/E.
     stick_rudder: bool,
+    /// The page's, until its window opens.
+    #[cfg(target_arch = "wasm32")]
+    screen: Option<Screen>,
     window: Option<Opened>,
     held: HashSet<KeyCode>,
     captured: bool,
@@ -283,7 +312,7 @@ impl App {
     fn new(flight: Flight, ask: bool) -> Self {
         let now = Instant::now();
         // --look <yaw,pitch>: where the head turns to at the start, in degrees.
-        let look: [f32; 2] = std::env::args().skip_while(|a| a != "--look").nth(1).map_or([0.0; 2], |l| {
+        let look: [f32; 2] = argument("--look").map_or([0.0; 2], |l| {
             let parts: Vec<f32> = l.split(',').map(|v| v.parse().expect("--look takes yaw,pitch in degrees")).collect();
             parts.try_into().expect("--look takes yaw,pitch in degrees")
         });
@@ -392,8 +421,8 @@ impl App {
             start_over: false,
             was_seat: Some(0),
             xr: !ask && flight.headset,
-            bench: std::env::args().any(|a| a == "--bench-xr"),
-            shot: std::env::args().skip_while(|a| a != "--shot").nth(1),
+            bench: has_argument("--bench-xr"),
+            shot: argument("--shot"),
             seat: None,
             recenter_held: false,
             xr_focused: false,
@@ -401,13 +430,15 @@ impl App {
             meter: meter::Meter::default(),
             cockpit_hands: hands::CockpitHands::default(),
             // --view <n>: start on the renderer's view n, one of DEBUG_VIEWS.
-            debug_view: std::env::args().skip_while(|a| a != "--view").nth(1).map_or(0, |n| {
+            debug_view: argument("--view").map_or(0, |n| {
                 let n: u32 = n.parse().expect("--view takes a view's number");
                 DEBUG_VIEWS.iter().position(|v| v.0 == n).expect("--view takes one of DEBUG_VIEWS")
             }),
             pedals: [0.0; 2],
             trim_wheel: 0.0,
             stick_rudder: false,
+            #[cfg(target_arch = "wasm32")]
+            screen: None,
             window: None,
             held: HashSet::new(),
             captured: false,
@@ -432,7 +463,7 @@ impl App {
             audio: FlightAudio::start(),
             recorder: {
                 let mut r = TelemetryRecorder::new(20.0);
-                if std::env::args().any(|a| a == "--record") {
+                if has_argument("--record") {
                     let _ = r.start();
                 }
                 r
@@ -451,7 +482,9 @@ impl App {
         }
     }
 
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
+    /// The window's size and place on a desktop.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn attributes(&self, event_loop: &ActiveEventLoop) -> Result<winit::window::WindowAttributes, String> {
         let size = if self.xr {
             LogicalSize::new(960.0, 120.0)
         } else {
@@ -464,12 +497,16 @@ impl App {
             .with_title(TITLE)
             .with_inner_size(size);
         let attributes = if self.xr { attributes } else { attributes.with_min_inner_size(MIN_SIZE) };
-        let attributes = attributes.with_visible(!self.bench && self.shot.is_none());
-        let window = Arc::new(
-            event_loop
-                .create_window(attributes)
-                .map_err(|e| e.to_string())?,
-        );
+        Ok(attributes.with_visible(!self.bench && self.shot.is_none()))
+    }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Opened, String> {
+        // A browser's canvas is as large as the page makes it.
+        #[cfg(target_arch = "wasm32")]
+        let attributes = winit::platform::web::WindowAttributesExtWebSys::with_canvas(Window::default_attributes().with_title(TITLE), Some(web::canvas()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let attributes = self.attributes(event_loop)?;
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
         #[cfg(xr)]
         if self.bench || self.shot.is_some() {
             return Self::open_bench(window, self.sim.state.position);
@@ -481,77 +518,27 @@ impl App {
         if self.xr || self.bench || self.shot.is_some() {
             return Err("This build has no OpenXR (not on Apple platforms or the web)".into());
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-        });
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| e.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("No GPU adapter: {e}"))?;
-        // --meter times the GPU's passes, where the adapter can.
-        let metered = std::env::args().any(|a| a == "--meter");
-        let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: Renderer::limits(&adapter.limits()),
-            // Two MSAA samples a pixel, where the adapter has them, for supersampling.
-            required_features: (if metered { timestamps } else { wgpu::Features::empty() } | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) & adapter.features(),
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
-        // The renderer encodes display light itself, so the surface must not.
-        let format = surface
-            .get_capabilities(&adapter)
-            .formats
-            .into_iter()
-            .find(|f| {
-                matches!(
-                    f,
-                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-                )
-            })
-            .ok_or("The window's surface has no non-sRGB 8-bit format")?;
-        let size = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            // With one, the CPU and the GPU would take turns, each idle while
-            // the other works.
-            desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-            view_formats: vec![],
+        // A browser's was fitted out before, as it can be waited for there.
+        #[cfg(target_arch = "wasm32")]
+        let screen = self.screen.take().ok_or("The page has no screen fitted out")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let screen = {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+            });
+            let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+            pollster::block_on(fit_out(&instance, surface, window.inner_size().into(), window.scale_factor(), async |_| ()))?
         };
-        // Supersampled, the downsample smooths edges as well as the extra
-        // MSAA samples did, for much less of the world pass: two will do.
-        let scale = render_scale(window.scale_factor());
-        let two = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
-        let samples = if scale > 1.0 && two { 2 } else { 4 };
-        let mut renderer = Renderer::with_samples(device, queue, format, config.width, config.height, samples)?;
-        surface.configure(renderer.device(), &config);
-        // The headset sets its own size.
-        renderer.set_render_scale(scale)?;
-        let models =
-            AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
-        let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
-        let interface = interface::Interface::new(renderer.device(), renderer.queue(), format, Path::new("assets/fonts"))?;
-        // The window opens at once: `step` builds the world.
-        let world = flight_cockpit::world::World::empty();
+        let Screen { renderer, models, people, hud, interface, surface, config } = screen;
         Ok(Opened {
             window,
             renderer,
             models,
             people,
-            world,
-            hud: Some(cheet_hud::Hud::new(hud_fonts()?)),
+            // The window opens at once: `step` builds the world.
+            world: flight_cockpit::world::World::empty(),
+            hud: Some(hud),
             interface: Some(interface),
             display: Display::Desktop { surface, config },
         })
@@ -780,6 +767,7 @@ impl App {
     }
 
     /// Takes a seat on the server, once the world is there to see.
+    #[cfg(xr)]
     fn join_online(&mut self) -> Result<(), String> {
         let (link, sim) = online::Link::join(&self.flight.server, &self.flight.room, &self.flight.name)?;
         (self.link, self.sim) = (Some(link), sim);
@@ -818,10 +806,9 @@ impl App {
             self.boarding()
         } else {
             let dir = place_dir(&self.flight.place);
-            let (send, progress) = mpsc::channel();
-            // Nobody listens once the window is closed, which is fine.
-            let worker = std::thread::spawn(move || flight_cockpit::imagery::download(&dir, |done, all| drop(send.send([done, all]))));
-            Stage::Download { worker, progress, seen: [0; 2] }
+            let (send, news) = mpsc::channel();
+            download(dir, send);
+            Stage::Download { news, seen: [0; 2] }
         };
         Ok(())
     }
@@ -831,7 +818,7 @@ impl App {
         if self.flight.headset {
             Stage::Headset
         } else if self.flight.together {
-            Stage::Join
+            Stage::Join(None)
         } else {
             Stage::Fly
         }
@@ -856,24 +843,25 @@ impl App {
     fn step(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         match &mut self.stage {
             Stage::Menu(_) | Stage::Fly => return Ok(()),
-            Stage::Download { worker, progress, seen } => {
-                *seen = progress.try_iter().last().unwrap_or(*seen);
-                if !worker.is_finished() {
-                    return Ok(());
-                }
-                let build = Stage::Build(flight_cockpit::world::WorldLoader::new(self.sim.state.position));
-                let Stage::Download { worker, .. } = std::mem::replace(&mut self.stage, build) else {
-                    unreachable!("a download was going on");
+            Stage::Download { news, seen } => {
+                let downloaded = loop {
+                    match news.try_recv() {
+                        Ok(News::Progress(progress)) => *seen = progress,
+                        Ok(News::Done(downloaded)) => break downloaded,
+                        Err(TryRecvError::Empty) => return Ok(()),
+                        Err(TryRecvError::Disconnected) => return Err("The download stopped".into()),
+                    }
                 };
-                if let Err(error) = worker.join().expect("the download does not panic") {
+                if let Err(error) = downloaded {
                     return self.open_menu(Some(error));
                 }
+                self.stage = Stage::Build(flight_cockpit::world::WorldLoader::new(self.sim.state.position, flight_cockpit::ENOUGH)?);
             }
             Stage::Headset => return self.put_on_headset(event_loop),
             Stage::Build(loader) => {
                 let opened = self.window.as_mut().ok_or("No window to build the world in")?;
                 let start = Instant::now();
-                while start.elapsed() < LOAD_BUDGET {
+                loop {
                     if let Some(world) = loader.step(&mut opened.renderer)? {
                         opened.world = world;
                         self.built = true;
@@ -883,11 +871,23 @@ impl App {
                         self.stage = self.boarding();
                         break;
                     }
+                    if start.elapsed() >= LOAD_BUDGET {
+                        break;
+                    }
                 }
             }
-            Stage::Join => {
-                if let Err(error) = self.join_online() {
-                    return self.open_menu(Some(error));
+            Stage::Join(waiting) => {
+                let joined = match waiting {
+                    Some(link) => link.welcome(),
+                    None => online::Link::open(&self.flight.server, &self.flight.room, &self.flight.name).map(|link| {
+                        *waiting = Some(link);
+                        None
+                    }),
+                };
+                match joined {
+                    Err(error) => return self.open_menu(Some(error)),
+                    Ok(None) => return Ok(()),
+                    Ok(Some(sim)) => (self.link, self.sim) = (waiting.take(), sim),
                 }
                 self.stage = Stage::Fly;
             }
@@ -937,18 +937,25 @@ impl App {
     /// The page over the scene; none in flight.
     fn lay_out(&self, size: [f64; 2]) -> Option<menu::Page> {
         let place = &self.flight.place;
+        let mut share = None;
         let status = match &self.stage {
             Stage::Menu(menu) => return Some(menu.page(size)),
             Stage::Fly => return None,
             Stage::Download { seen: [_, 0], .. } => "Looking for aerial imagery".into(),
-            Stage::Download { seen: [done, all], .. } => format!("Aerial imagery from basemap.at: {done} of {all}. This is only needed once."),
+            Stage::Download { seen: [done, all], .. } => {
+                share = Some(*done as f64 / *all as f64);
+                format!("Aerial imagery from basemap.at: {done} of {all}. This is only needed once.")
+            }
             Stage::Headset => "Opening the headset".into(),
-            Stage::Build(loader) => loader.status(),
-            Stage::Join => format!("Joining the room {}", self.flight.room),
+            Stage::Build(loader) => {
+                share = loader.share();
+                loader.status()
+            }
+            Stage::Join(_) => format!("Joining the room {}", self.flight.room),
         };
         // Folders are in lower case.
         let title: String = place.chars().take(1).flat_map(char::to_uppercase).chain(place.chars().skip(1)).collect();
-        Some(menu::waiting(size, &title, &status))
+        Some(menu::waiting(size, &title, &status, share))
     }
 
     /// What the pointer is on.
@@ -997,6 +1004,7 @@ impl App {
 
     /// Adds what is `local` to the cockpit to this frame, turned with the
     /// aircraft.
+    #[cfg(xr)]
     fn add_to_cockpit(&mut self, local: Vec<Vertex>) {
         let rotation = self.sim.state.orientation;
         self.dynamic_verts.extend(local.into_iter().map(|vertex| Vertex {
@@ -1351,20 +1359,24 @@ impl App {
     }
 
     fn draw_desktop(&mut self) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        if web::released() && self.captured {
+            self.capture(false)?;
+        }
         let before = self.last;
         self.update()?;
         let dt = (self.last - before).as_secs_f32();
         let flying = matches!(self.stage, Stage::Fly);
-        if flying && self.in_cockpit() {
-            self.draw_mouse_controls();
-        }
+        let marked = if flying { self.marked_control() } else { None };
+        let held = self.grip.is_some();
         let lights = self.lights();
         let (seated, offset, beside) = (self.in_cockpit(), self.view_offset(), self.beside());
         let (physical, factor) = {
             let window = &self.window.as_ref().ok_or("No window to draw in")?.window;
             (window.inner_size(), window.scale_factor())
         };
-        let page = self.lay_out([f64::from(physical.width) / factor, f64::from(physical.height) / factor]);
+        let size = [f64::from(physical.width) / factor, f64::from(physical.height) / factor];
+        let page = self.lay_out(size);
         let opened = self.window.as_mut().ok_or("No window to draw in")?;
         let Display::Desktop { surface, config } = &mut opened.display else {
             return Ok(());
@@ -1414,6 +1426,16 @@ impl App {
             fov_y,
         };
 
+        // Drawn over the finished picture, not lit in it: as bright in a dark
+        // cabin as against the sun.
+        let page = page.or_else(|| {
+            let (at, radius) = marked?;
+            let clip = Mat4::from_cols_array(&camera.view_projection) * at.extend(1.0);
+            let place = [(1.0 + clip.x / clip.w) * 0.5, (1.0 - clip.y / clip.w) * 0.5];
+            let radius = f64::from(radius / clip.w / (fov_y * 0.5).tan()) * size[1] * 0.5;
+            Some(menu::ring(size, [f64::from(place[0]) * size[0], f64::from(place[1]) * size[1]], radius, held))
+        });
+
         opened.renderer.set_local_lights(&lights)?;
 
         let view = output.texture.create_view(&Default::default());
@@ -1438,11 +1460,13 @@ impl App {
         if let Some(page) = page {
             let interface = opened.interface.as_mut().ok_or("A screen has an interface")?;
             let (device, queue) = (opened.renderer.device(), opened.renderer.queue());
-            interface.show(device, queue, page.document.clone(), factor as f32);
+            interface.show(device, queue, page.document.clone(), factor as f32, flying);
             interface.paint(device, queue, &view, [config.width, config.height], dt);
             self.page = page;
         }
         opened.renderer.queue().present(output);
+        #[cfg(target_arch = "wasm32")]
+        web::reveal();
         if opened.renderer.timing.is_some() {
             self.meter.frame(cpu, stats, &opened.renderer, false);
         }
@@ -1483,6 +1507,8 @@ impl App {
                 button: MouseButton::Left,
                 ..
             } if !self.captured => {
+                #[cfg(target_arch = "wasm32")]
+                self.audio.resume()?;
                 let pointed = self.pointed();
                 match &mut self.stage {
                     Stage::Menu(menu) => {
@@ -1618,10 +1644,96 @@ impl App {
             // The first error is the cause; what fails after it, as an event
             // for the window it never opened, is only its echo.
             self.error.get_or_insert(error);
+            #[cfg(target_arch = "wasm32")]
+            web::fail(self.error.as_ref().expect("it was just set"));
             event_loop.exit();
         }
     }
 }
+
+/// Everything a window of `size` pixels draws with, on `surface`. `step` hears
+/// what comes next, each a while's work.
+async fn fit_out(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, size: [u32; 2], scale_factor: f64, step: impl AsyncFn(&'static str)) -> Result<Screen, String> {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("No GPU adapter: {e}"))?;
+    // --meter times the GPU's passes, where the adapter can.
+    let metered = has_argument("--meter");
+    let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            required_limits: Renderer::limits(&adapter.limits()),
+            // Two MSAA samples a pixel, where the adapter has them, for supersampling.
+            required_features: (if metered { timestamps } else { wgpu::Features::empty() } | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) & adapter.features(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    // The renderer encodes display light itself, so the surface must not.
+    let format = surface
+        .get_capabilities(&adapter)
+        .formats
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .ok_or("The window's surface has no non-sRGB 8-bit format")?;
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size[0].max(1),
+        height: size[1].max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        // With one, the CPU and the GPU would take turns, each idle while
+        // the other works.
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+    };
+    // Supersampled, the downsample smooths edges as well as the extra
+    // MSAA samples did, for much less of the world pass: two will do.
+    let scale = render_scale(scale_factor);
+    let two = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let samples = if scale > 1.0 && two { 2 } else { 4 };
+    step("Compiling the shaders, which the first visit waits for").await;
+    let mut renderer = Renderer::with_samples(device, queue, format, config.width, config.height, samples)?;
+    surface.configure(renderer.device(), &config);
+    // The headset sets its own size.
+    renderer.set_render_scale(scale)?;
+    // A browser compiles them meanwhile, and holds up what comes next until then.
+    #[cfg(target_arch = "wasm32")]
+    web::caught_up(renderer.queue()).await;
+    step("Loading the aircraft").await;
+    let models =
+        AircraftModelSet::load_from_dir(Path::new("assets/cessna-172"), &mut renderer)?;
+    step("Loading the pilot").await;
+    let people = People::load_from_dir(Path::new("assets/pilot"), &mut renderer)?;
+    let interface = interface::Interface::new(renderer.device(), renderer.queue(), format, Path::new("assets/fonts"))?;
+    let hud = cheet_hud::Hud::new(hud_fonts()?);
+    Ok(Screen { renderer, models, people, hud, interface, surface, config })
+}
+
+/// Downloads the imagery the place in `dir` needs, telling `news` how it goes.
+#[cfg(not(target_arch = "wasm32"))]
+fn download(dir: PathBuf, news: mpsc::Sender<News>) {
+    std::thread::spawn(move || {
+        // Nobody listens once the window is closed, which is fine.
+        let downloaded = flight_cockpit::imagery::download(&dir, |done, all| drop(news.send(News::Progress([done, all]))));
+        drop(news.send(News::Done(downloaded)));
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+use web::download;
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1633,6 +1745,7 @@ impl ApplicationHandler for App {
             self.window = Some(opened);
             // A headset's world is built by now; a screen's is once it is
             // known which.
+            #[cfg(xr)]
             if self.xr || self.bench || self.shot.is_some() {
                 self.stage = Stage::Fly;
                 return if self.flight.together { self.join_online() } else { Ok(()) };
@@ -1687,6 +1800,7 @@ impl ApplicationHandler for App {
 
 /// The folder `assets` is in: the workspace root, wherever cargo runs from, or
 /// the binary's own where it was built with FLIGHT_PACKAGED set, to be handed out.
+#[cfg(not(target_arch = "wasm32"))]
 fn assets_root() -> Result<PathBuf, String> {
     if option_env!("FLIGHT_PACKAGED").is_none() {
         return Ok(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")));
@@ -1695,10 +1809,14 @@ fn assets_root() -> Result<PathBuf, String> {
     Ok(binary.parent().expect("a binary is in a folder").to_path_buf())
 }
 
+/// The page calls `web::fly` instead.
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     std::env::set_current_dir(assets_root()?).map_err(|e| e.to_string())?;
-    let ask = std::env::args().len() == 1;
-    let flight = if ask { Flight::load(&launch::places()?)? } else { Flight::from_args()? };
+    let (flight, ask) = launch::chosen()?;
     // These open straight into their world.
     let at_once = !ask && (flight.headset || has_argument("--bench-xr") || has_argument("--shot"));
     let dir = place_dir(&flight.place);
@@ -1707,7 +1825,7 @@ fn main() -> Result<(), String> {
     }
     terrain::open_place(&dir)?;
     let mut app = App::new(flight, ask);
-    EventLoop::new()
+    winit::event_loop::EventLoop::new()
         .map_err(|e| e.to_string())?
         .run_app(&mut app)
         .map_err(|e| e.to_string())?;
@@ -1737,6 +1855,6 @@ fn render_scale(scale_factor: f64) -> f32 {
 
 /// The HUD's typefaces: Barlow (SIL Open Font License, assets/fonts/OFL.txt).
 fn hud_fonts() -> Result<cheet_hud::Fonts, String> {
-    let read = |name: &str| std::fs::read(Path::new("assets/fonts").join(name)).map_err(|e| format!("assets/fonts/{name}: {e}"));
+    let read = |name: &str| flight_core::files::read(&Path::new("assets/fonts").join(name));
     cheet_hud::Fonts::new(read("Barlow-Regular.ttf")?, read("Barlow-SemiBold.ttf")?, read("BarlowCondensed-SemiBold.ttf")?)
 }

@@ -1,11 +1,12 @@
 //! What stands on each square of the world, and the meshes of a tile of it, as
 //! finely as its size calls for: see `tiles`.
 use crate::ground::{Cover, Patch};
-use crate::imagery::{areas, Imagery, Site, DETAIL_ZOOM, PLACE_ZOOM};
+use crate::paint::Paint;
+use crate::imagery::{areas, Photographs, Picture};
 use crate::relief::Relief;
 use crate::streets::{self, PIECE};
 use crate::tiles::{Built, Kind, Tile, SMALLEST};
-use crate::world::{Mesh, TREE_NEAR, TREE_SUNK, TREE_HEIGHT};
+use crate::world::{Mesh, TREE_SUNK, TREE_HEIGHT};
 use cheet_core::terrain::Terrain;
 use cheet_renderer::wgpu::TextureView;
 use cheet_renderer::{AssetMesh, AssetVertex, Material, TextureData, TextureKind, Uploads};
@@ -14,18 +15,20 @@ use flight_core::streets::{Lamp, Network};
 use flight_core::terrain::{hash, place};
 use flight_core::water::{Water, UNDER};
 use glam::{Quat, Vec3};
+use std::sync::OnceLock;
 
-/// The ground's textures, pixels square: a tile's, which on those of size 2 is as
-/// sharp as the imagery, and one's with the sharp imagery around the airport.
-const TEXTURE: usize = 512;
-const SHARP_TEXTURE: usize = 1024;
+/// The ground's textures, pixels square: a tile's, which on those of size IMAGED is
+/// as sharp as the imagery, and one's with the sharp imagery around the airport.
+pub(crate) const TEXTURE: usize = 512;
+pub(crate) const IMAGED: usize = 2;
+pub(crate) const SHARP_TEXTURE: usize = 1024;
 /// At most so many cells of the ground's go to a tile's side.
 const CELLS: usize = 64;
 /// A tile's skirt hangs this many of its own cells below its edge.
 const SKIRT_CELLS: f32 = 2.0;
 /// The sizes up to which the ground is shaped for the streets, which takes many
 /// small cells, and up to which it shows what it is made of close by.
-const SHAPED: usize = 1;
+pub(crate) const SHAPED: usize = 1;
 const DETAILED: usize = 0;
 /// The size of tiles that hold for their quarters, and theirs, what all of them
 /// would draw alike: the water.
@@ -50,12 +53,9 @@ pub(crate) struct Plot {
     pub lamps: Vec<Lamp>,
 }
 
-/// What the ground looks like: its imagery, sharp over the square around the
-/// airport.
+/// What the ground looks like besides its imagery: see `Photographs`.
 pub(crate) struct Land {
     water: &'static Water,
-    imagery: Imagery,
-    sharp: (Imagery, [f32; 4]),
     relief: Relief,
     /// What it looks like close by: see `detail`.
     detail: TextureView,
@@ -65,9 +65,8 @@ pub(crate) struct Land {
 pub(crate) struct Woods {
     /// Each one's middle over its foot and its radius, for the model's height.
     pub shapes: Vec<(Vec3, f32)>,
-    /// Holds the atlases all of them draw with, and its materials without them.
-    pub atlases: AssetMesh,
-    pub materials: Vec<Material<'static>>,
+    /// Each one's holds the atlases it is drawn with, once they are there.
+    pub atlases: [OnceLock<AssetMesh>; SPECIES.len()],
 }
 
 /// All that tiles are built from.
@@ -81,25 +80,23 @@ pub(crate) struct Source {
     /// Row by row, `across` a side.
     plots: Vec<Plot>,
     across: usize,
-    /// Holds the streets' pictures.
-    pictures: AssetMesh,
+    /// Holds the streets' pictures, once they are there.
+    pictures: OnceLock<AssetMesh>,
     /// Holds the buildings'.
-    facades: AssetMesh,
+    facades: OnceLock<AssetMesh>,
 }
 
 impl Land {
     /// The open place's, by its place.json and relief.bin.
     pub fn new(uploads: &Uploads, info: &serde_json::Value, relief: Vec<u8>) -> Result<Self, String> {
         let ground = &place().ground;
-        let (site, (whole, sharp)) = (Site::new(info)?, areas(info)?);
+        let (_, sharp) = areas(info)?;
         if sharp.iter().any(|edge| (edge + ground.half_extent) % Tile::side(SHAPED) != 0.0) {
             return Err(format!("place.json: detail_area {sharp:?} is not of whole tiles of {} m", Tile::side(SHAPED)));
         }
         let side = crate::detail::SIZE as u32;
         Ok(Self {
             water: &place().water,
-            imagery: Imagery { site, zoom: PLACE_ZOOM, area: whole },
-            sharp: (Imagery { site, zoom: DETAIL_ZOOM, area: sharp }, sharp),
             relief: Relief::new(info, relief)?,
             detail: uploads.create_texture(&TextureData { width: side, height: side, pixels: &crate::detail::map() }, TextureKind::Color),
         })
@@ -112,13 +109,13 @@ impl Land {
 pub(crate) fn reflected(uploads: &Uploads, info: &serde_json::Value) -> Result<AssetMesh, String> {
     let (ground, water) = (&place().ground, &place().water);
     let patch = Patch { row: 0, column: 0, cells: [ground.size - 1; 2], stride: 1 };
-    let picture = Imagery { site: Site::new(info)?, zoom: PLACE_ZOOM, area: areas(info)?.0 }.picture(patch.area(ground), 256, 8, None)?;
+    let picture = Photographs::new(info)?.reflected().picture()?;
     crate::ground::build(uploads, ground, water, None, patch, &Cover::Vertices(picture), None, 0.0, true)
 }
 
 impl Source {
     /// Of the ground that is open.
-    pub fn new(uploads: Uploads, land: Land, woods: Woods) -> Result<Self, String> {
+    pub fn new(uploads: Uploads, land: Land, shapes: Vec<(Vec3, f32)>) -> Self {
         let (ground, scene, network) = (&place().ground, &place().scene, &place().streets);
         let across = (2.0 * ground.half_extent / SMALLEST).ceil() as usize;
         let mut plots: Vec<Plot> = std::iter::repeat_with(Plot::default).take(across * across).collect();
@@ -148,57 +145,90 @@ impl Source {
         for &lamp in &network.lamps {
             plots[at(lamp.at)].lamps.push(lamp);
         }
-        let pictures = streets::pictures(&uploads)?;
-        let facades = crate::buildings::pictures(&uploads)?;
-        Ok(Self { ground, scene, network, land, woods, uploads, plots, across, pictures, facades })
+        let woods = Woods { shapes, atlases: Default::default() };
+        Self { ground, scene, network, land, woods, uploads, plots, across, pictures: OnceLock::new(), facades: OnceLock::new() }
     }
 
-    /// The meshes of `tile`, on whichever thread asks.
-    pub fn build(&self, tile: Tile) -> Result<Built, String> {
-        let span = 1 << tile.size;
-        let rows = tile.z * span..((tile.z + 1) * span).min(self.across);
-        let columns = tile.x * span..((tile.x + 1) * span).min(self.across);
-        let plots: Vec<&Plot> = rows.flat_map(|row| &self.plots[row * self.across..][columns.clone()]).collect();
+    /// Takes in the maps of `paint`, all of its kind together but for trees'.
+    pub fn paint(&self, paint: Paint, maps: &[Vec<Vec<u8>>]) -> Result<(), String> {
+        let (holds, mesh) = match paint {
+            Paint::Street(_) => (&self.pictures, streets::pictures(&self.uploads, &maps.concat())?),
+            Paint::Facade(_) => (&self.facades, crate::buildings::pictures(&self.uploads, maps)?),
+            Paint::Impostor(species) => (&self.woods.atlases[species], atlases(&self.uploads, &maps[0])?),
+        };
+        holds.set(mesh).map_err(|_| format!("{paint:?} came twice"))
+    }
+
+    /// What `kind` is drawn with once it is there, if it needs any.
+    fn painted(&self, kind: Kind) -> Option<&OnceLock<AssetMesh>> {
+        match kind {
+            Kind::Buildings => Some(&self.facades),
+            Kind::Streets => Some(&self.pictures),
+            _ => kind.species().map(|species| &self.woods.atlases[species]),
+        }
+    }
+
+    /// Whether there is all that `kind` is drawn with.
+    pub fn ready(&self, kind: Kind) -> bool {
+        self.painted(kind).is_none_or(|paint| paint.get().is_some())
+    }
+
+    /// The meshes of `tile`, whose ground looks as in `picture`, on whichever
+    /// thread asks: of the kinds that are `ready`.
+    pub fn build(&self, tile: Tile, picture: Picture) -> Result<Built, String> {
         let mut meshes = [const { None }; Kind::ALL.len()];
-        for kind in Kind::ALL.into_iter().filter(|&kind| self.holds(kind, tile.size)) {
-            meshes[kind as usize] = match kind {
-                Kind::Ground => self.ground(tile)?,
-                Kind::Buildings => self.buildings(tile, &plots)?,
-                Kind::Trees => self.trees(tile, &plots)?,
-                Kind::Water => self.water(tile)?,
-                Kind::Streets => match streets::level(tile.size) {
-                    Some(level) => streets::build(&self.uploads, &self.pictures, self.network, self.ground, &plots, level)?,
-                    None => None,
-                },
-                Kind::Glow => streets::glow(&self.uploads, &plots, tile.size)?,
-            };
+        meshes[Kind::Ground as usize] = self.ground(tile, picture)?;
+        let mut lacking = Vec::new();
+        for kind in Kind::ALL.into_iter().filter(|&kind| kind != Kind::Ground && self.holds(kind, tile.size)) {
+            if self.ready(kind) {
+                meshes[kind as usize] = self.mesh(tile, kind)?;
+            } else {
+                lacking.push(kind);
+            }
         }
         Ok(Built {
             meshes,
+            lacking,
             parts: tile.parts(self.ground),
             // The size drawn, or about to be, wherever they reach.
-            lights: if tile.size == SHAPED { plots.iter().flat_map(|plot| &plot.lamps).map(streets::light).collect() } else { Vec::new() },
+            lights: if tile.size == SHAPED { self.plots(tile).iter().flat_map(|plot| &plot.lamps).map(streets::light).collect() } else { Vec::new() },
         })
     }
 
-    fn ground(&self, tile: Tile) -> Result<Option<AssetMesh>, String> {
+    fn plots(&self, tile: Tile) -> Vec<&Plot> {
+        let span = 1 << tile.size;
+        let rows = tile.z * span..((tile.z + 1) * span).min(self.across);
+        let columns = tile.x * span..((tile.x + 1) * span).min(self.across);
+        rows.flat_map(|row| &self.plots[row * self.across..][columns.clone()]).collect()
+    }
+
+    /// What stands on `tile` of a `ready` `kind`, if anything does.
+    pub fn mesh(&self, tile: Tile, kind: Kind) -> Result<Option<AssetMesh>, String> {
+        let plots = self.plots(tile);
+        let mesh = match kind {
+            Kind::Ground => return Err("The ground is built with its picture".into()),
+            Kind::Buildings => self.buildings(tile, &plots)?,
+            Kind::Spruces | Kind::Larches | Kind::Pines | Kind::Beeches => self.trees(tile, &plots, kind.species().expect("it is of trees"))?,
+            Kind::Water => self.water(tile)?,
+            Kind::Streets => match streets::level(tile.size) {
+                Some(level) => streets::build(&self.uploads, self.network, self.ground, &plots, level)?,
+                None => None,
+            },
+            Kind::Glow => streets::glow(&self.uploads, &plots, tile.size)?,
+        };
+        let Some(paint) = self.painted(kind) else { return Ok(mesh) };
+        let paint = paint.get().ok_or("What it is drawn with is not there yet")?;
+        mesh.map(|mesh| mesh.sharing_materials(paint)).transpose()
+    }
+
+    fn ground(&self, tile: Tile, picture: Picture) -> Result<Option<AssetMesh>, String> {
         let ground = self.ground;
-        let Land { water, imagery, sharp: (sharp, [x0, z0, x1, z1]), relief, detail } = &self.land;
+        let Land { water, relief, detail, .. } = &self.land;
         let area = tile.area(ground);
         let [left, near, right, far] = area.map(|at| ((at + ground.half_extent) / ground.step).round() as usize);
         let stride = ((Tile::side(tile.size) / ground.step) as usize / CELLS).max(1);
         assert!((right - left) % stride == 0 && (far - near) % stride == 0, "the ground has whole cells for every size of tile");
         let patch = Patch { row: near, column: left, cells: [(right - left) / stride, (far - near) / stride], stride };
-        // The tiles up to the size the sharp imagery is cut by lie all inside it
-        // or all outside.
-        let inside = area[0] >= *x0 && area[1] >= *z0 && area[2] <= *x1 && area[3] <= *z1;
-        let streets = streets::level(tile.size).map(|_| self.network);
-        let picture = if tile.size <= SHAPED && inside {
-            sharp.picture(area, SHARP_TEXTURE, 1, streets)?
-        } else {
-            // As sharp as the imagery is, but no larger than TEXTURE.
-            imagery.picture(area, TEXTURE >> 2usize.saturating_sub(tile.size), 1 << tile.size.saturating_sub(2), streets)?
-        };
         let grading = (tile.size <= SHAPED).then_some(&self.network.grading);
         let skirt = SKIRT_CELLS * ground.step * stride as f32;
         let detail = (tile.size <= DETAILED).then_some(detail);
@@ -209,19 +239,19 @@ impl Source {
     /// as the tile is drawn.
     fn buildings(&self, tile: Tile, plots: &[&Plot]) -> Result<Option<AssetMesh>, String> {
         let error = if tile.size == 0 { 0.0 } else { Tile::within(tile.size - 1) * PIXEL / 2.0 };
-        crate::buildings::build(&self.uploads, &self.facades, self.scene, self.ground, plots.iter().flat_map(|plot| &plot.buildings).copied(), error)
+        crate::buildings::build(&self.uploads, self.scene, self.ground, plots.iter().flat_map(|plot| &plot.buildings).copied(), error)
     }
 
-    /// The trees as impostors.
-    fn trees(&self, tile: Tile, plots: &[&Plot]) -> Result<Option<AssetMesh>, String> {
+    /// The trees of a species as impostors.
+    fn trees(&self, tile: Tile, plots: &[&Plot], species: usize) -> Result<Option<AssetMesh>, String> {
         let coarser = tile.size.saturating_sub(WOODED) as i32;
         let mut mesh = Mesh::default();
         for &i in plots.iter().flat_map(|plot| &plot.trees) {
             // Those left from further off are among those left from nearer.
-            if hash(i as i32, 0, 97) * 2f32.powi(coarser) >= 1.0 {
+            if self.scene.scenery.trees[i as usize].kind != species || hash(i as i32, 0, 97) * 2f32.powi(coarser) >= 1.0 {
                 continue;
             }
-            let (tree, look) = (&self.scene.scenery.trees[i as usize], &self.scene.looks[i as usize]);
+            let look = &self.scene.looks[i as usize];
             let turned = Quat::from_rotation_y(look.turn);
             // Every corner at the crown's centre, its UV the corner's signed
             // half-size, which the shader turns toward the view, and its
@@ -235,9 +265,9 @@ impl Source {
                 uv: [sx * half * look.wide, sy * half],
                 tangent: (turned * Vec3::X).extend(1.0).to_array(),
             };
-            mesh.part(tree.kind).extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
+            mesh.part(0).extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
         }
-        mesh.build(&self.uploads, &self.woods.materials)?.map(|mesh| mesh.sharing_materials(&self.woods.atlases)).transpose()
+        mesh.build(&self.uploads, &[crate::paint::impostor()])
     }
 
     /// Where tree `i` stands.
@@ -265,29 +295,18 @@ impl Source {
     }
 }
 
-impl Woods {
-    /// Their `shapes`, and the impostors tools/build_trees.py made of them.
-    pub fn new(uploads: &Uploads, shapes: Vec<(Vec3, f32)>, impostors: &[cheet_scene::cheetmesh::CheetMesh]) -> Result<Self, String> {
-        assert_eq!(impostors.len(), SPECIES.len(), "every species has its impostor");
-        let textured = impostors
-            .iter()
-            .map(|m| {
-                let mut material = m.materials[0].material(|i| {
-                    Ok::<_, String>((i >= 0).then(|| {
-                        let t = &m.textures[i as usize];
-                        TextureData { width: t.width, height: t.height, pixels: &t.pixels[..] }
-                    }))
-                })?;
-                material.impostor_near = TREE_NEAR;
-                Ok(material)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let materials = textured.iter().map(|material| Material { textures: Default::default(), ..material.clone() }).collect::<Vec<Material<'static>>>();
-        let mut sample = Mesh::default();
-        sample.flat(0, [Vec3::ZERO, Vec3::Z, Vec3::X], Vec3::ONE);
-        let atlases = sample.build(uploads, &textured)?.expect("the sample has a triangle");
-        Ok(Self { shapes, atlases, materials })
-    }
+/// Holds a species' `maps`: its colour, its normals and its occlusion, uploaded
+/// once.
+fn atlases(uploads: &Uploads, maps: &[Vec<u8>]) -> Result<AssetMesh, String> {
+    let [color, normal, occlusion] = maps else { return Err("An impostor has three maps".into()) };
+    let [color, normal, occlusion] = [color, normal, occlusion].map(|pixels| {
+        let side = (pixels.len() / 4).isqrt() as u32;
+        Some(TextureData { width: side, height: side, pixels })
+    });
+    let mut sample = Mesh::default();
+    sample.flat(0, [Vec3::ZERO, Vec3::Z, Vec3::X], Vec3::ONE);
+    let material = Material { textures: [color, normal, None, occlusion, None], ..crate::paint::impostor() };
+    Ok(sample.build(uploads, &[material])?.expect("the sample has a triangle"))
 }
 
 /// A place's rivers and lakes in `area`: a sheet at the water's level, over the

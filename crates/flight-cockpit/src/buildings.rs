@@ -28,16 +28,16 @@ const SHEET: Vec3 = Vec3::new(0.62, 0.64, 0.65);
 const PLINTH: Vec3 = Vec3::new(0.60, 0.59, 0.56);
 
 /// Holds the maps all buildings draw with, uploaded once.
-pub(crate) fn pictures(uploads: &Uploads) -> Result<AssetMesh, String> {
+pub(crate) fn pictures(uploads: &Uploads, maps: &[Vec<Vec<u8>>]) -> Result<AssetMesh, String> {
     let mut sample = Mesh::default();
     sample.flat(0, [Vec3::ZERO, Vec3::Z, Vec3::X], Vec3::ONE);
     let (vertices, indices, ranges) = sample.flatten();
-    Ok(uploads.create_asset_mesh(&vertices, &indices, &ranges, &facades::materials(Some(&facades::maps())))?.untraced())
+    Ok(uploads.create_asset_mesh(&vertices, &indices, &ranges, &facades::materials(Some(maps)))?.untraced())
 }
 
 /// Those of the scene's buildings at `places`, without what is smaller than
-/// `error` metres, drawn with `pictures`.
-pub(crate) fn build(uploads: &Uploads, pictures: &AssetMesh, scene: &Scene, ground: &Terrain, places: impl Iterator<Item = u32>, error: f32) -> Result<Option<AssetMesh>, String> {
+/// `error` metres, for `pictures` to be shared with.
+pub(crate) fn build(uploads: &Uploads, scene: &Scene, ground: &Terrain, places: impl Iterator<Item = u32>, error: f32) -> Result<Option<AssetMesh>, String> {
     let mut mesh = Mesh::default();
     for i in places {
         let index = i as usize;
@@ -46,7 +46,7 @@ pub(crate) fn build(uploads: &Uploads, pictures: &AssetMesh, scene: &Scene, grou
         }
     }
     // Walls face outward and roofs up, so their backs are left out.
-    mesh.build(uploads, &facades::materials(None))?.map(|mesh| mesh.sharing_materials(pictures)).transpose()
+    mesh.build(uploads, &facades::materials(None))
 }
 
 /// How much of a building is built.

@@ -386,6 +386,11 @@ impl FlightAudio {
         self.stream.is_some()
     }
 
+    /// Goes on playing: a browser holds all sound back until the page is clicked.
+    pub fn resume(&self) -> Result<(), String> {
+        self.stream.as_ref().map_or(Ok(()), |stream| stream.play().map_err(|e| e.to_string()))
+    }
+
     /// Publishes the current flight state. Called from the simulation thread.
     pub fn update(&self, rpm: f32, throttle: f32, airspeed_kts: f32, on_ground: bool, ignition: bool) {
         self.controls.rpm.store(rpm.to_bits(), Ordering::Relaxed);

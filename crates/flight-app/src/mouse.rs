@@ -108,12 +108,10 @@ impl App {
         }
     }
 
-    /// Adds the ring round what the mouse holds or could take.
-    pub(super) fn draw_mouse_controls(&mut self) {
-        let mut local = Vec::new();
-        if let Some((handle, at)) = self.pointed_control() {
-            hands::draw_ring(handle, at, self.grip.is_some(), &mut local);
-        }
-        self.add_to_cockpit(local);
+    /// What to ring, as the mouse holds or could take it: where it is from the
+    /// eye, turned with the aircraft, and how far around it the ring reaches.
+    pub(super) fn marked_control(&mut self) -> Option<(Vec3, f32)> {
+        let (handle, at) = self.pointed_control()?;
+        Some((self.sim.state.orientation * at, hands::ring_radius(handle)))
     }
 }

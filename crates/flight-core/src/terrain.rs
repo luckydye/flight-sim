@@ -5,6 +5,7 @@
 //! World metres, +X east, -Z north (the runway heading), Y up from the
 //! airfield's elevation.
 
+use crate::files;
 use crate::scenery::{surveyed, Scene, ShareMap};
 use crate::streets::Network;
 use crate::water::Water;
@@ -27,7 +28,7 @@ impl Place {
     /// The place in `dir`: a folder of assets/terrain, made by
     /// tools/fetch_terrain.py.
     pub fn read(dir: &Path) -> Result<Self, String> {
-        let read = |file: &str| std::fs::read(dir.join(file)).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py)", dir.join(file).display()));
+        let read = |file: &str| files::read(&dir.join(file)).map_err(|e| format!("{e} (run tools/fetch_terrain.py)"));
         let info: serde_json::Value = serde_json::from_slice(&read("place.json")?).map_err(|e| e.to_string())?;
         let number = |key: &str| info[key].as_f64().ok_or(format!("place.json: no {key}"));
         let ground = Terrain {

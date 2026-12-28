@@ -70,26 +70,9 @@ const FRAME: Vec3 = Vec3::new(0.92, 0.92, 0.90);
 const STONE: Vec3 = Vec3::new(0.70, 0.69, 0.66);
 const GLASS: Vec3 = Vec3::new(0.20, 0.23, 0.26);
 
-/// A cover's maps, RGBA.
-pub struct Maps {
-    pub color: Vec<u8>,
-    pub normal: Vec<u8>,
-    /// Occlusion, roughness, metalness.
-    pub shine: Vec<u8>,
-    pub light: Vec<u8>,
-}
-
-/// Every cover's, each on a thread of its own.
-pub fn maps() -> Vec<Maps> {
-    std::thread::scope(|scope| {
-        let painting = Cover::ALL.map(|cover| scope.spawn(move || cover.maps()));
-        painting.into_iter().map(|maps| maps.join().expect("a cover is painted")).collect()
-    })
-}
-
 /// The covers' materials, as in `Cover::ALL`: with their maps, or without for
 /// what shares them.
-pub fn materials(maps: Option<&[Maps]>) -> Vec<Material<'_>> {
+pub fn materials(maps: Option<&[Vec<Vec<u8>>]>) -> Vec<Material<'_>> {
     fn map(pixels: &[u8], [width, height]: [usize; 2]) -> Option<TextureData<'_>> {
         Some(TextureData { width: width as u32, height: height as u32, pixels })
     }
@@ -101,7 +84,7 @@ pub fn materials(maps: Option<&[Maps]>) -> Vec<Material<'_>> {
             emissive: LIT,
             double_sided: false,
             textures: maps.map_or([None; 5], |maps| {
-                let Maps { color, normal, shine, light } = &maps[i];
+                let [color, normal, shine, light] = &maps[i][..] else { panic!("a cover has four maps") };
                 [map(color, COLOR), map(normal, RELIEF), None, map(shine, RELIEF), map(light, LIGHT)]
             }),
             ..Default::default()
@@ -424,31 +407,33 @@ impl Cover {
         }
     }
 
-    fn maps(self) -> Maps {
+    /// Its maps, RGBA: the colour, the relief as normals, occlusion with roughness
+    /// and metalness, and the light.
+    pub fn maps(self) -> Vec<Vec<u8>> {
         let [wide, high] = self.size();
-        let each = |[columns, rows]: [usize; 2], texel: &dyn Fn(Vec2) -> [f32; 4]| {
-            let mut pixels = Vec::with_capacity(columns * rows * 4);
-            for i in 0..columns * rows {
-                let at = Vec2::new(((i % columns) as f32 + 0.5) / columns as f32 * wide, (1.0 - ((i / columns) as f32 + 0.5) / rows as f32) * high);
-                pixels.extend(texel(at).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-            }
-            pixels
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // What is at each texel, the top row first.
+        let spots = |[columns, rows]: [usize; 2]| -> Vec<Spot> {
+            (0..columns * rows)
+                .map(|i| self.spot(Vec2::new(((i % columns) as f32 + 0.5) / columns as f32 * wide, (1.0 - ((i / columns) as f32 + 0.5) / rows as f32) * high)))
+                .collect()
         };
-        // How far apart the relief is measured, metres.
-        let step = Vec2::new(wide / RELIEF[0] as f32, high / RELIEF[1] as f32);
-        let height = |x: f32, y: f32| self.spot(Vec2::new(x.rem_euclid(wide), y.rem_euclid(high))).height;
-        Maps {
-            color: each(COLOR, &|at| self.spot(at).color.extend(1.0).to_array()),
-            normal: each(RELIEF, &|at| {
-                let slope = |by: Vec2| (height(at.x - by.x, at.y - by.y) - height(at.x + by.x, at.y + by.y)) / (2.0 * by.length());
-                let normal = Vec3::new(slope(Vec2::new(step.x, 0.0)), slope(Vec2::new(0.0, step.y)), 1.0).normalize();
-                (normal * 0.5 + 0.5).extend(1.0).to_array()
+        let texels = |[columns, rows]: [usize; 2], texel: &dyn Fn(usize) -> [f32; 4]| (0..columns * rows).flat_map(|i| texel(i).map(byte)).collect::<Vec<u8>>();
+        let [columns, rows] = RELIEF;
+        let relief = spots(RELIEF);
+        // Between the texels on either side, as the map repeats.
+        let slope = |before: usize, after: usize, step: f32| (relief[before].height - relief[after].height) / (2.0 * step);
+        vec![
+            spots(COLOR).iter().flat_map(|spot| spot.color.extend(1.0).to_array().map(byte)).collect(),
+            texels(RELIEF, &|i| {
+                let (column, row) = (i % columns, i / columns);
+                let along = slope(row * columns + (column + columns - 1) % columns, row * columns + (column + 1) % columns, wide / columns as f32);
+                // The rows go down.
+                let up = slope((row + 1) % rows * columns + column, (row + rows - 1) % rows * columns + column, high / rows as f32);
+                (Vec3::new(along, up, 1.0).normalize() * 0.5 + 0.5).extend(1.0).to_array()
             }),
-            shine: each(RELIEF, &|at| {
-                let Spot { open, rough, metal, .. } = self.spot(at);
-                [open, rough, metal, 1.0]
-            }),
-            light: each(LIGHT, &|at| [self.spot(at).lit; 4]),
-        }
+            texels(RELIEF, &|i| [relief[i].open, relief[i].rough, relief[i].metal, 1.0]),
+            spots(LIGHT).iter().flat_map(|spot| [byte(spot.lit); 4]).collect(),
+        ]
     }
 }

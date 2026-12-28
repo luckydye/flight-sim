@@ -2,23 +2,23 @@
 //! the authority; this end sends each tick's input as it plays it, and brings
 //! the simulation back to every snapshot that arrives, playing the inputs the
 //! server had not seen yet over it.
+use crate::socket::{Heard, Socket};
+use cheet_core::level::Level;
 use cheet_core::wire::{self, Decoder, Message as Packet};
 use cheet_core::{Game, Input, PROTOCOL};
 use flight_core::{level, FlightSim};
 use std::collections::VecDeque;
-use std::io::ErrorKind;
-use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Error, Message, WebSocket};
+use std::time::Duration;
+use web_time::Instant;
 
 /// A server unheard from for this long is gone. As patient as it is with us.
 const SILENCE: Duration = Duration::from_secs(5);
 
 pub struct Link {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    socket: Socket,
     decoder: Decoder,
+    level: Arc<Level>,
     round: u64,
     /// Inputs played here that no snapshot has answered, oldest first.
     unseen: VecDeque<Input>,
@@ -26,56 +26,70 @@ pub struct Link {
 }
 
 impl Link {
-    /// Joins `room` on the server at `address`, on the ground this program has
-    /// open, and takes a seat there. The address is `host:port` for a plain
-    /// connection, or `wss://host` for an encrypted one.
-    pub fn join(address: &str, room: &str, name: &str) -> Result<(Self, FlightSim), String> {
+    /// Asks for a seat in `room` on the server at `address`, on the ground this
+    /// program has open: see [`Self::welcome`]. The address is `host:port` for a
+    /// plain connection, or `wss://host` for an encrypted one.
+    pub fn open(address: &str, room: &str, name: &str) -> Result<Self, String> {
         let level = Arc::new(level::online());
         let server = if address.contains("://") { address.to_owned() } else { format!("ws://{address}") };
         let url = format!("{server}/ws?room={room}&level={}", level.id);
-        let (mut socket, _) = tungstenite::connect(&url).map_err(|e| format!("{url}: {e}"))?;
-        stream(&mut socket)?.set_nodelay(true).map_err(|e| e.to_string())?;
-        stream(&mut socket)?.set_read_timeout(Some(SILENCE)).map_err(|e| e.to_string())?;
         let hello = serde_json::json!({ "type": "hello", "version": PROTOCOL, "name": name });
-        socket.send(Message::Text(hello.to_string().into())).map_err(|e| format!("{url}: {e}"))?;
-        let mut decoder = Decoder::new(level.clone())?;
-        let (round, id, state) = loop {
-            match socket.read().map_err(|e| format!("{url}: no welcome: {e}"))? {
-                Message::Binary(bytes) => match decoder.decode(&bytes)? {
-                    Packet::Welcome { round, id, state } => break (round, id, state),
-                    Packet::Snapshot { .. } => return Err("The server sent a snapshot before its welcome".into()),
-                },
-                Message::Text(refusal) => return Err(format!("The server refused: {refusal}")),
-                Message::Close(_) => return Err("The server closed the connection".into()),
-                _ => {}
-            }
+        let socket = Socket::open(&url, hello.to_string())?;
+        Ok(Self { socket, decoder: Decoder::new(level.clone())?, level, round: 0, unseen: VecDeque::new(), heard: Instant::now() })
+    }
+
+    /// The flight joined, once the server has given it a seat.
+    pub fn welcome(&mut self) -> Result<Option<FlightSim>, String> {
+        let Some(heard) = self.socket.read()? else {
+            return if self.heard.elapsed() > SILENCE { Err("The server does not answer".into()) } else { Ok(None) };
         };
-        stream(&mut socket)?.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let sim = FlightSim::joined(Game::from_snapshot(level, state), id);
-        Ok((Self { socket, decoder, round, unseen: VecDeque::new(), heard: Instant::now() }, sim))
+        self.heard = Instant::now();
+        match heard {
+            Heard::Bytes(bytes) => match self.decoder.decode(&bytes)? {
+                Packet::Welcome { round, id, state } => {
+                    self.round = round;
+                    Ok(Some(FlightSim::joined(Game::from_snapshot(self.level.clone(), state), id)))
+                }
+                Packet::Snapshot { .. } => Err("The server sent a snapshot before its welcome".into()),
+            },
+            Heard::Text(refusal) => Err(format!("The server refused: {refusal}")),
+            Heard::Closed => Err("The server closed the connection".into()),
+        }
+    }
+
+    /// Opens a link and waits for the welcome, where no window has to answer
+    /// meanwhile.
+    #[cfg(any(xr, test))]
+    pub fn join(address: &str, room: &str, name: &str) -> Result<(Self, FlightSim), String> {
+        let mut link = Self::open(address, room, name)?;
+        loop {
+            if let Some(sim) = link.welcome()? {
+                return Ok((link, sim));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Sends the input just played, and keeps it until the server has too.
     pub fn send(&mut self, input: Input) -> Result<(), String> {
         self.unseen.push_back(input);
         let packet = wire::write_inputs(self.round, &[input]);
-        waited(self.socket.send(Message::Binary(packet.into()))).map(|_| ())
+        self.socket.send(packet)
     }
 
     /// Takes every snapshot that has arrived, and brings `sim` to the newest.
     pub fn receive(&mut self, sim: &mut FlightSim) -> Result<(), String> {
         let mut newest = None;
-        while let Some(message) = waited(self.socket.read())? {
+        while let Some(heard) = self.socket.read()? {
             self.heard = Instant::now();
-            match message {
+            match heard {
                 // Each builds on the one before, so none can be skipped.
-                Message::Binary(bytes) => match self.decoder.decode(&bytes)? {
+                Heard::Bytes(bytes) => match self.decoder.decode(&bytes)? {
                     Packet::Snapshot { round, state } => newest = Some((round, state)),
                     Packet::Welcome { .. } => return Err("The server welcomed us twice".into()),
                 },
-                Message::Text(text) => return Err(format!("The server says: {text}")),
-                Message::Close(_) => return Err("The server closed the connection".into()),
-                _ => {}
+                Heard::Text(text) => return Err(format!("The server says: {text}")),
+                Heard::Closed => return Err("The server closed the connection".into()),
             }
         }
         if self.heard.elapsed() > SILENCE {
@@ -91,30 +105,12 @@ impl Link {
     }
 }
 
-fn stream(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Result<&mut TcpStream, String> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => Ok(stream),
-        MaybeTlsStream::NativeTls(stream) => Ok(stream.get_mut()),
-        _ => Err("the connection is neither plain nor the system's TLS".into()),
-    }
-}
-
-/// What a call on the nonblocking socket came to: `None` where it has to wait.
-/// The socket keeps a message it could not finish sending, and goes on with it
-/// at the next call.
-fn waited<T>(result: Result<T, Error>) -> Result<Option<T>, String> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(format!("Lost the server: {error}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use flight_core::{terrain, MagnetoSwitch, Stride, FIXED_DT};
     use glam::Vec3;
+    use std::net::TcpStream;
     use std::path::Path;
 
     const ADDRESS: &str = "127.0.0.1:39172";

@@ -15,3 +15,5 @@ assets/terrain/*/terrain-*.cheetmesh
 assets/terrain/*/detail-*.cheetmesh
 assets/terrain/*/tile-*.cheetmesh
 assets/terrain/*/reflect.cheetmesh
+# Built by tools/build-web.sh.
+dist/

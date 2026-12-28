@@ -8,6 +8,7 @@
 //! Body axes are aligned with that frame, so the nose points along -Z.
 //! All internal quantities use metres, seconds, kilograms, radians and Newtons.
 
+pub mod files;
 pub mod level;
 mod model;
 pub mod scenery;

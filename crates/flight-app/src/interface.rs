@@ -67,7 +67,7 @@ impl Glyphs {
         let mut fonts = Vec::new();
         for name in FACES {
             let file = dir.join(name);
-            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let bytes = flight_core::files::read(&file)?;
             fonts.push(FontVec::try_from_vec(bytes).map_err(|e| format!("{}: {e}", file.display()))?);
         }
         let atlas = Atlas { size: [ATLAS; 2], coverage: vec![0; (ATLAS * ATLAS) as usize] };
@@ -187,8 +187,9 @@ impl Interface {
     }
 
     /// Lays out `document`, a single tree, for a screen of `scale` pixels to a
-    /// logical one. Elements it shares with the last one move to their places.
-    pub fn show(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, document: Document, scale: f32) {
+    /// logical one. Elements it shares with the last one move to their places,
+    /// or are there `at_once`, as what follows the view has to be.
+    pub fn show(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, document: Document, scale: f32, at_once: bool) {
         if document == self.document && scale == self.glyphs.scale {
             return;
         }
@@ -214,7 +215,7 @@ impl Interface {
         self.solver.write_geometry(queue, key, &solution.x, &solution.flow_positions);
         (part.state.x, part.state.forces) = (solution.x.clone(), state.forces);
         (part.geometry, part.forces) = (solution.x, solution.forces);
-        if resized || !part.is_placed {
+        if resized || at_once || !part.is_placed {
             part.arrive();
         }
 

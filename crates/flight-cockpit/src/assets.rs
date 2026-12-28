@@ -10,9 +10,10 @@ use crate::geometry::{needle_vibration, PLUNGER_TRAVEL, RUDDER_PEDAL_TRAVEL};
 use crate::instruments::{EngineReadouts, GaugeReadouts};
 use cheet_renderer::{AssetInstance, Renderer, Sweep};
 use cheet_scene::Assets;
-use flight_core::Shown;
+use flight_core::{files, Shown};
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// One mesh part in an aircraft asset directory.
@@ -166,15 +167,13 @@ impl AircraftModelSet {
     /// cockpit stands in for.
     pub fn load_from_dir(dir: &Path, renderer: &mut Renderer) -> Result<Self, String> {
         let manifest_path = dir.join("aircraft.json");
-        if !manifest_path.is_file() {
+        if !files::exists(&manifest_path) {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-        let manifest: AircraftManifest = serde_json::from_str(&text)
+        let manifest: AircraftManifest = serde_json::from_slice(&files::read(&manifest_path)?)
             .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
 
-        let mut assets = Assets::new(dir);
+        let mut assets = Assets::with_reader(dir, Rc::new(files::read));
         let mut parts = Vec::new();
         for (kind, spec) in manifest.parts().into_iter().chain([(PartKind::Hub, &manifest.propeller)]) {
             let mesh = match kind {
@@ -378,7 +377,7 @@ const HUB_RADIUS: f32 = 0.14;
 /// their own normals. Loaded apart from the shared cache, so it is this mesh's
 /// only owner and can change before upload.
 fn propeller(dir: &Path, stem: &str, hub: bool) -> Result<std::rc::Rc<cheet_scene::cheetmesh::CheetMesh>, String> {
-    let mesh = Assets::new(dir).mesh(stem)?;
+    let mesh = Assets::with_reader(dir, Rc::new(files::read)).mesh(stem)?;
     let mut mesh = std::rc::Rc::try_unwrap(mesh).map_err(|_| format!("{stem}: shared before its edges were rounded"))?;
     let mut reach = vec![0f32; mesh.materials.len()];
     for vertex in &mesh.vertices {

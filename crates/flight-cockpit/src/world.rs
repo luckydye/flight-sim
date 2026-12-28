@@ -4,10 +4,13 @@
 //! every frame by the floating origin (shifted by the aircraft's position)
 //! rather than rebuilt.
 use crate::geometry::{build_world_markings, Pose};
-use crate::land::{Land, Source, Woods};
-use crate::tiles::Tiles;
+use crate::land::{Land, Source};
+use crate::builders::{Builders, Order};
+use crate::paint::Paint;
+use crate::tiles::{Tiles, BUILDERS};
 use cheet_renderer::{AssetInstance, AssetMesh, AssetVertex, DrawRange, Light, Material, Renderer, SkinVertex, Uploads, Vertex};
 use cheet_core::sway::{Sway, STIFFNESS};
+use flight_core::files;
 use flight_core::scenery::SPECIES;
 use flight_core::streets::lamp_share;
 use flight_core::terrain;
@@ -123,8 +126,10 @@ impl Mesh {
     }
 }
 
-/// How long a step waits for the threads that build tiles.
-const PATIENCE: Duration = Duration::from_millis(5);
+/// How long a step waits for the threads that build tiles, or in a browser goes
+/// on building them.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(target_arch = "wasm32") { 30 } else { 5 });
+
 
 /// A world being built a step at a time, so a window can keep answering
 /// (and drawing) between the steps.
@@ -133,6 +138,12 @@ pub struct WorldLoader {
     eye: Vec3,
     stage: Stage,
     world: World,
+    /// Until the tiles have them.
+    builders: Option<Builders>,
+    /// How much of the world is to stand: see `Tiles::stream`.
+    enough: f32,
+    /// How many tiles that takes.
+    wanted: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -140,14 +151,14 @@ enum Stage {
     Airfield,
     Reflection,
     Forest,
-    /// Until all that is in sight stands.
+    /// Until enough of what is in sight stands.
     Tiles,
 }
 
 /// A `file` of the place's.
 pub fn read(place: &str, file: &str) -> Result<Vec<u8>, String> {
     let path = std::path::Path::new("assets/terrain").join(place).join(file);
-    std::fs::read(&path).map_err(|e| format!("{}: {e} (run tools/fetch_terrain.py -- {place})", path.display()))
+    files::read(&path).map_err(|e| format!("{e} (run tools/fetch_terrain.py -- {place})"))
 }
 
 /// The place's place.json.
@@ -156,23 +167,33 @@ pub fn info(place: &str) -> Result<serde_json::Value, String> {
 }
 
 impl WorldLoader {
-    /// The world at the open place, as seen from `eye`. Its imagery is already
-    /// downloaded: see `crate::imagery::download`.
-    pub fn new(eye: Vec3) -> Self {
-        Self { eye, stage: Stage::Airfield, world: World::empty() }
+    /// The world at the open place, as seen from `eye`, as far as is `enough`.
+    /// Its imagery is already downloaded: see `crate::imagery::download`.
+    pub fn new(eye: Vec3, enough: f32) -> Result<Self, String> {
+        let mut builders = Builders::new(BUILDERS)?;
+        // The tiles order the rest, once those near by stand.
+        Paint::all().filter(|paint| paint.file().is_none()).try_for_each(|paint| builders.order(Order::Paint(paint)))?;
+        Ok(Self { eye, stage: Stage::Airfield, world: World::empty(), builders: Some(builders), enough, wanted: 0 })
     }
 
     /// What the next step loads, for a loading screen.
     pub fn status(&self) -> String {
         match (self.stage, &self.world.tiles) {
-            (Stage::Tiles, Some(tiles)) => format!("Terrain (imagery: basemap.at), {} tiles", tiles.count()),
-            (stage, _) => format!("{stage:?}"),
+            (Stage::Tiles, Some(tiles)) => format!("Laying out the ground: {} of {} · imagery: basemap.at", tiles.count().min(self.wanted), self.wanted),
+            (Stage::Airfield, _) => "Painting the runway".into(),
+            (Stage::Reflection, _) => "Shaping the mountains".into(),
+            (Stage::Forest | Stage::Tiles, _) => "Finding what stands where".into(),
         }
+    }
+
+    /// How much of the tiles stands, once they are being built.
+    pub fn share(&self) -> Option<f64> {
+        let tiles = self.world.tiles.as_ref()?;
+        Some(tiles.count().min(self.wanted) as f64 / self.wanted as f64)
     }
 
     /// Builds the next part: the world once the last is done.
     pub fn step(&mut self, renderer: &mut Renderer) -> Result<Option<World>, String> {
-        let uploads = renderer.uploads();
         let place = &terrain::place().name;
         match self.stage {
             Stage::Airfield => {
@@ -182,27 +203,30 @@ impl WorldLoader {
                 build_world_markings(&mut out, Pose::IDENTITY);
                 let mut airfield = Mesh::default();
                 airfield.greybox(0, &out);
-                self.world.place(renderer, airfield.build(&uploads, &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?)?;
+                self.world.place(renderer, airfield.build(&renderer.uploads(), &[Material { roughness: 0.95, casts_shadow: false, ..Default::default() }])?)?;
                 self.stage = Stage::Reflection;
             }
             Stage::Reflection => {
-                let mesh = crate::land::reflected(&uploads, &info(place)?)?;
+                let mesh = crate::land::reflected(&renderer.uploads(), &info(place)?)?;
                 let id = crate::assets::next_mesh_id();
                 renderer.set_instance_mesh(id, mesh)?;
                 self.world.reflected = Some(id);
                 self.stage = Stage::Forest;
             }
             Stage::Forest => {
-                let (forest, woods) = Forest::load(renderer)?;
+                let (forest, shapes) = Forest::load(renderer)?;
                 self.world.forest = Some(forest);
+                let uploads = renderer.uploads();
                 let land = Land::new(&uploads, &info(place)?, read(place, "relief.bin")?)?;
-                self.world.tiles = Some(Tiles::new(Source::new(uploads, land, woods)?));
+                let tiles = Tiles::new(Source::new(uploads, land, shapes), self.builders.take().ok_or("The world's builders are gone")?);
+                self.wanted = tiles.wanted(self.eye, self.enough);
+                self.world.tiles = Some(tiles);
                 self.stage = Stage::Tiles;
             }
             Stage::Tiles => {
                 let tiles = self.world.tiles.as_mut().ok_or("The world was already handed over")?;
                 // Nobody sees them turn into each other yet.
-                if tiles.stream(renderer, self.eye, f32::INFINITY, PATIENCE)? {
+                if tiles.stream(renderer, self.eye, f32::INFINITY, PATIENCE)? >= self.enough {
                     return Ok(Some(std::mem::replace(&mut self.world, World::empty())));
                 }
             }
@@ -224,7 +248,7 @@ impl World {
 
     /// The world at the open place as seen from `eye`, all at once.
     pub fn build(renderer: &mut Renderer, eye: Vec3) -> Result<Self, String> {
-        let mut loader = WorldLoader::new(eye);
+        let mut loader = WorldLoader::new(eye, f32::INFINITY)?;
         loop {
             if let Some(world) = loader.step(renderer)? {
                 return Ok(world);
@@ -302,10 +326,11 @@ pub(crate) struct Forest {
 }
 
 impl Forest {
-    /// The species' models, and their impostors.
-    fn load(renderer: &mut Renderer) -> Result<(Self, Woods), String> {
+    /// The species' models, and the middles over their feet and radii that their
+    /// impostors have.
+    fn load(renderer: &mut Renderer) -> Result<(Self, Vec<(Vec3, f32)>), String> {
         let dir = std::path::Path::new("assets/trees");
-        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e} (run tools/build_trees.py)", dir.join(name).display()));
+        let read = |name: &str| files::read(&dir.join(name)).map_err(|e| format!("{e} (run tools/build_trees.py)"));
         let info: serde_json::Value = serde_json::from_slice(&read("trees.json")?).map_err(|e| e.to_string())?;
         let decode = |name: &str| cheet_scene::cheetmesh::decode(&read(name)?, &mut |name| Err(format!("no library {name}")));
         let (mut models, mut bendy, mut shapes) = (Vec::new(), Vec::new(), Vec::new());
@@ -324,8 +349,7 @@ impl Forest {
             let centre = &info[name]["centre"];
             shapes.push((Vec3::new(number(&centre[0])?, number(&centre[1])?, number(&centre[2])?), number(&info[name]["radius"])?));
         }
-        let impostors = SPECIES.iter().map(|name| decode(&format!("{name}-impostor.cheetmesh"))).collect::<Result<Vec<_>, _>>()?;
-        Ok((Self { models, bendy }, Woods::new(&renderer.uploads(), shapes, &impostors)?))
+        Ok((Self { models, bendy }, shapes))
     }
 
     /// The trees of `source` near the eye, shifted as the world is.

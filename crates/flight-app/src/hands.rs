@@ -275,7 +275,7 @@ pub fn draw_ring(handle: Handle, at: Vec3, held: bool, out: &mut Vec<Vertex>) {
     );
 }
 
-fn ring_radius(handle: Handle) -> f32 {
+pub fn ring_radius(handle: Handle) -> f32 {
     match handle {
         Handle::Yoke => 0.045,
         Handle::Trim => 0.075,

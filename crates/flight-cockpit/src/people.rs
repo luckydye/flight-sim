@@ -5,9 +5,10 @@ use crate::geometry::SEAT_EYES;
 use cheet_renderer::Renderer;
 use cheet_scene::soldiers::{Pose, Seated, Soldiers};
 use cheet_scene::Assets;
-use flight_core::Person;
+use flight_core::{files, Person};
 use glam::Vec3;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Where a seated body's origin lies from its seat's eye, which puts its head
 /// there.
@@ -31,9 +32,9 @@ pub struct People {
 
 impl People {
     pub fn load_from_dir(dir: &Path, renderer: &mut Renderer) -> Result<Self, String> {
-        let mesh = Assets::new(dir).mesh("soldier")?;
+        let mesh = Assets::with_reader(dir, Rc::new(files::read)).mesh("soldier")?;
         let file = dir.join("soldier.animation.json");
-        let graph = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let graph = files::read(&file)?;
         let graph = serde_json::from_slice(&graph).map_err(|e| format!("{}: {e}", file.display()))?;
         let model = mesh.model.as_ref().ok_or("the soldier is not articulated")?;
         let mut parts = Vec::new();

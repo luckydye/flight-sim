@@ -100,17 +100,25 @@ const GALVANISED: Vec3 = Vec3::new(0.62, 0.64, 0.66);
 const IRON: Vec3 = Vec3::new(0.10, 0.12, 0.11);
 const GRAPHITE: Vec3 = Vec3::new(0.24, 0.25, 0.27);
 
-/// Holds the pictures all streets draw with, uploaded once.
-pub(crate) fn pictures(uploads: &Uploads) -> Result<AssetMesh, String> {
-    let pictures: Vec<Vec<u8>> = Kind::ALL.iter().flat_map(|&kind| (0..VARIANTS).map(move |variant| picture(kind, variant))).chain((0..surfaces::SQUARES).map(square)).collect();
+/// How many pictures all streets draw with: of every type of street, then of
+/// junctions.
+pub(crate) const PICTURES: usize = PLAIN + surfaces::SQUARES;
+
+pub(crate) fn picture_of(i: usize) -> Vec<u8> {
+    if i < PLAIN { picture(Kind::ALL[i / VARIANTS], i % VARIANTS) } else { square(i - PLAIN) }
+}
+
+/// Holds all of them, uploaded once.
+pub(crate) fn pictures(uploads: &Uploads, pictures: &[Vec<u8>]) -> Result<AssetMesh, String> {
     let mut sample = Mesh::default();
     sample.flat(PLAIN, [Vec3::ZERO, Vec3::Z, Vec3::X], PAINT);
     let (vertices, indices, ranges) = sample.flatten();
-    Ok(uploads.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(&pictures)))?.untraced())
+    Ok(uploads.create_asset_mesh(&vertices, &indices, &ranges, &materials(Some(pictures)))?.untraced())
 }
 
-/// The streets and lamps of `plots` at `level`, drawn with `pictures`.
-pub(crate) fn build(uploads: &Uploads, pictures: &AssetMesh, network: &Network, ground: &Terrain, plots: &[&Plot], level: usize) -> Result<Option<AssetMesh>, String> {
+/// The streets and lamps of `plots` at `level`, for `pictures` to be
+/// shared with.
+pub(crate) fn build(uploads: &Uploads, network: &Network, ground: &Terrain, plots: &[&Plot], level: usize) -> Result<Option<AssetMesh>, String> {
     let mut mesh = Mesh::default();
     for &(index, from, to) in plots.iter().flat_map(|plot| &plot.pieces) {
         if level >= NEAR {
@@ -136,8 +144,7 @@ pub(crate) fn build(uploads: &Uploads, pictures: &AssetMesh, network: &Network, 
             build_lamp(lamp, foot(lamp), level, &mut mesh);
         }
     }
-    let mesh = mesh.build(uploads, &materials(None))?;
-    mesh.map(|mesh| mesh.sharing_materials(pictures)).transpose()
+    mesh.build(uploads, &materials(None))
 }
 
 /// How the lamps of `plots` glow on a tile of `size`.
