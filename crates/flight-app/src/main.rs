@@ -39,6 +39,7 @@ mod menu;
 mod meter;
 mod mouse;
 mod online;
+mod pace;
 mod photo;
 #[cfg_attr(target_arch = "wasm32", path = "socket_web.rs")]
 mod socket;
@@ -122,6 +123,8 @@ const PANEL_FLOOD_INTENSITY: f32 = 2.0e-4;
 const DEBUG_VIEWS: [(u32, &str); 6] = [(0, "LIT"), (1, "BASE COLOUR"), (7, "DIFFUSE LIGHT"), (8, "INDIRECT LIGHT"), (9, "REFLECTIONS"), (11, "GI VOXELS")];
 /// Seconds between window-title telemetry updates.
 const TITLE_INTERVAL: f32 = 0.2;
+/// What `pace` keeps to unless --target-fps says otherwise.
+const TARGET_FPS: f32 = 60.0;
 const TITLE: &str = "Cessna 172 · flight-sim";
 /// How long a frame goes on building the world while it loads. In a browser it
 /// takes one step, as what the next one needs only comes between the frames.
@@ -254,6 +257,13 @@ struct App {
     /// Whether the last headset frame was foveated (eyes tracked).
     foveated: bool,
     meter: meter::Meter,
+    /// Whether --meter has it print.
+    metered: bool,
+    /// Picks the resolution in flight, where the GPU can be timed and
+    /// --render-scale has not.
+    pace: Option<pace::Pace>,
+    /// How many timed frames it has seen.
+    paced: u32,
     /// Which controls the headset's hands hold.
     cockpit_hands: hands::CockpitHands,
     /// F8: which of `DEBUG_VIEWS` the frame shows.
@@ -428,6 +438,9 @@ impl App {
             xr_focused: false,
             foveated: false,
             meter: meter::Meter::default(),
+            metered: has_argument("--meter"),
+            pace: None,
+            paced: 0,
             cockpit_hands: hands::CockpitHands::default(),
             // --view <n>: start on the renderer's view n, one of DEBUG_VIEWS.
             debug_view: argument("--view").map_or(0, |n| {
@@ -531,6 +544,10 @@ impl App {
             pollster::block_on(fit_out(&instance, surface, window.inner_size().into(), window.scale_factor(), async |_| ()))?
         };
         let Screen { renderer, models, people, hud, interface, surface, config } = screen;
+        if renderer.timing.is_some() && argument("--render-scale").is_none() {
+            let frames = argument("--target-fps").map_or(Ok(TARGET_FPS), |frames| frames.parse().map_err(|_| "--target-fps takes a number"))?;
+            self.pace = Some(pace::Pace::new(frames, render_scale(window.scale_factor())));
+        }
         Ok(Opened {
             window,
             renderer,
@@ -930,7 +947,7 @@ impl App {
         let size = opened.window.inner_size();
         (config.width, config.height) = (size.width.max(1), size.height.max(1));
         surface.configure(opened.renderer.device(), config);
-        opened.renderer.set_render_scale(render_scale(opened.window.scale_factor()))?;
+        opened.renderer.set_render_scale(self.pace.as_ref().map_or_else(|| render_scale(opened.window.scale_factor()), pace::Pace::scale))?;
         opened.renderer.resize(config.width, config.height)
     }
 
@@ -1382,7 +1399,10 @@ impl App {
             return Ok(());
         };
         use wgpu::CurrentSurfaceTexture::*;
-        let output = match surface.get_current_texture() {
+        let asked = Instant::now();
+        let acquired = surface.get_current_texture();
+        let waited = asked.elapsed();
+        let output = match acquired {
             Success(output) | Suboptimal(output) => output,
             Occluded | Timeout => {
                 opened.window.request_redraw();
@@ -1467,8 +1487,15 @@ impl App {
         opened.renderer.queue().present(output);
         #[cfg(target_arch = "wasm32")]
         web::reveal();
-        if opened.renderer.timing.is_some() {
+        if self.metered {
             self.meter.frame(cpu, stats, &opened.renderer, false);
+        }
+        if let (Some(pace), Some(timing), true) = (&mut self.pace, &opened.renderer.timing, flying) {
+            let (timed, took) = (timing.completed(), timing.span());
+            if timed != self.paced && pace.frame(took, dt * 1000.0, (self.last.elapsed() - waited).as_secs_f32() * 1000.0) {
+                opened.renderer.set_render_scale(pace.scale())?;
+            }
+            self.paced = timed;
         }
         opened.window.request_redraw();
         Ok(())
@@ -1662,14 +1689,13 @@ async fn fit_out(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, siz
         })
         .await
         .map_err(|e| format!("No GPU adapter: {e}"))?;
-    // --meter times the GPU's passes, where the adapter can.
-    let metered = has_argument("--meter");
+    // The GPU's passes are timed where the adapter can: see `pace`.
     let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             required_limits: Renderer::limits(&adapter.limits()),
             // Two MSAA samples a pixel, where the adapter has them, for supersampling.
-            required_features: (if metered { timestamps } else { wgpu::Features::empty() } | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) & adapter.features(),
+            required_features: (timestamps | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) & adapter.features(),
             ..Default::default()
         })
         .await
@@ -1709,6 +1735,9 @@ async fn fit_out(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, siz
     surface.configure(renderer.device(), &config);
     // The headset sets its own size.
     renderer.set_render_scale(scale)?;
+    if let Some(sharpness) = argument("--sharpness") {
+        renderer.set_sharpness(sharpness.parse().map_err(|_| "--sharpness takes a number, 0 to 1")?);
+    }
     // A browser compiles them meanwhile, and holds up what comes next until then.
     #[cfg(target_arch = "wasm32")]
     web::caught_up(renderer.queue()).await;
@@ -1844,8 +1873,8 @@ fn parked(running: bool) -> FlightSim {
 
 /// The scene's size as a share of the window's: a pixel for each logical one,
 /// whatever the screen's density, stretched over the window. The menu and the
-/// HUD are drawn at the screen's own pixels. --render-scale picks another
-/// (0.25 to 2).
+/// HUD are drawn at the screen's own pixels. In flight `pace` goes on from
+/// there, unless --render-scale picks another (0.25 to 2).
 fn render_scale(scale_factor: f64) -> f32 {
     match argument("--render-scale") {
         Some(chosen) => chosen.parse().expect("--render-scale takes a number"),

@@ -35,7 +35,8 @@ impl Meter {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let mut line = format!(
-            "XR {:.0} FPS · CPU {:.1} ms (worst {:.1}) · {} draws · {}k tris · {}",
+            "{:?} {:.0} FPS · CPU {:.1} ms (worst {:.1}) · {} draws · {}k tris · {}",
+            renderer.scene_size(),
             self.frames as f64 / elapsed.as_secs_f64(),
             ms(self.cpu) / self.frames as f64,
             ms(self.worst),
@@ -60,7 +61,7 @@ impl Meter {
                 .filter(|(_, ms)| *ms > 0.05)
                 .collect();
             passes.sort_by(|a, b| b.1.total_cmp(&a.1));
-            line += &format!(" · GPU {:.1} ms: ", span(timing::FRAME));
+            line += &format!(" · GPU {:.1} ms: ", timing.span());
             line += &passes
                 .iter()
                 .take(if crate::launch::has_argument("--meter") { 16 } else { 4 })
