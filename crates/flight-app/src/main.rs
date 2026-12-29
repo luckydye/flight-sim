@@ -49,7 +49,7 @@ mod web;
 
 use cheet_renderer::{
     wgpu, Sun, Adaptation, AssetInstance, LocalExposure, Camera, Composite, Fog, Frame, Grade, LensDistortion,
-    LiftGammaGain, Light, Options, Overlay, Press, Renderer, RgbCurves, Sky, Spline, Vertex, Vignette,
+    LiftGammaGain, Light, Options, Overlay, Press, Renderer, RgbCurves, Sky, Spline, ToneMap, Vertex, Vignette,
 };
 use flight_audio::FlightAudio;
 use flight_cockpit::geometry::{PLUNGER_TRAVEL, SEAT_EYES};
@@ -129,6 +129,9 @@ const TITLE: &str = "Cessna 172 · flight-sim";
 /// How long a frame goes on building the world while it loads. In a browser it
 /// takes one step, as what the next one needs only comes between the frames.
 const LOAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(if cfg!(target_arch = "wasm32") { 0 } else { 50 });
+/// How much the enlarged picture is sharpened unless --sharpness says
+/// otherwise: more outlines every tree of a forest.
+const SHARPNESS: f32 = 0.2;
 /// Yoke deflection radius in metres for controller grabs.
 const YOKE_RADIUS: f32 = 0.12;
 /// Head yaw limit and pitch limit in radians (in-cockpit).
@@ -329,10 +332,10 @@ impl App {
         // A clear day as an action camera takes it: rich greens, neutral
         // greys, and shadows that stay dark.
         let grade = Grade {
-            vividness: 1.33,
+            vividness: 1.25,
             // A sunlit road comes out grey, its light being warm.
-            lift_gamma_gain: LiftGammaGain { lift: [0.0; 3], gamma: [1.0; 3], gain: [0.98, 1.0, 1.045], factor: 1.0 },
-            display: RgbCurves { combined: Spline::new(&[[0.0, 0.0], [0.25, 0.2], [0.6, 0.605], [1.0, 1.0]]), ..RgbCurves::default() },
+            lift_gamma_gain: LiftGammaGain { lift: [0.0; 3], gamma: [1.0; 3], gain: [0.98, 1.0, 1.0], factor: 1.0 },
+            display: RgbCurves { combined: Spline::new(&[[0.0, 0.0], [0.25, 0.15], [0.6, 0.55], [0.85, 0.88], [1.0, 1.0]]), ..RgbCurves::default() },
             ..Grade::default()
         };
         let mut composite = Composite::default();
@@ -340,6 +343,7 @@ impl App {
         // at its default half, it washes dark surfaces (forest, tyres,
         // shadowed paint) to the sky's grey.
         composite.specular = 0.12;
+        composite.occlusion = 0.6;
 
         let options = Options {
             time: 0.0,
@@ -375,7 +379,13 @@ impl App {
                 // Its own colour; toward the sun it takes the sun's, which the
                 // renderer reddens through the air the light crosses.
                 color: [0.33, 0.40, 0.50],
+                // The Earth's own air at sea level, which turns the far slopes
+                // blue and their snow warm.
+                air: [5.8e-6, 13.5e-6, 33.1e-6],
+                air_falloff: 1.0 / 8_000.0,
             },
+            // Past the cockpit, wide enough for a tree or a house to sit on its ground.
+            ao_widest: 8.0,
             composite,
             bloom_strength: 0.25,
             // Nothing that darkens or blurs the edges: in a headset they are
@@ -384,7 +394,8 @@ impl App {
                 factor: 0.0,
                 ..Default::default()
             },
-            exposure: -0.2,
+            exposure: 0.8,
+            tone_map: ToneMap::Agx,
             // The eye opens up as the view darkens, from a look into the
             // footwell to the night, a dozen stops under the day, where the
             // panel's lamps light what it sees. The key sits under the shade
@@ -1735,9 +1746,8 @@ async fn fit_out(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, siz
     surface.configure(renderer.device(), &config);
     // The headset sets its own size.
     renderer.set_render_scale(scale)?;
-    if let Some(sharpness) = argument("--sharpness") {
-        renderer.set_sharpness(sharpness.parse().map_err(|_| "--sharpness takes a number, 0 to 1")?);
-    }
+    let sharpness = argument("--sharpness").map_or(Ok(SHARPNESS), |sharpness| sharpness.parse().map_err(|_| "--sharpness takes a number, 0 to 1"))?;
+    renderer.set_sharpness(sharpness);
     // A browser compiles them meanwhile, and holds up what comes next until then.
     #[cfg(target_arch = "wasm32")]
     web::caught_up(renderer.queue()).await;
